@@ -3294,6 +3294,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   gpu_commands_adpf_tid_ = 0;
 #endif
   AwaitAllQueueOperationsCompletion();
+  drained_submission_prime_.Reset();
   DrainSubmitWorker();
   StopSubmitWorker();
 
@@ -10465,17 +10466,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                  uint32_t(std::max(0.0f, dynamic_viewport_.y +
                                              std::abs(dynamic_viewport_.height))));
   }
-  uint32_t submission_draws =
-      uint32_t(std::max(cvars::vulkan_mid_frame_submission_draws, 0));
-  if (cvars::vulkan_drained_submission_draws > 0 &&
-      GetCurrentSubmission() < drained_submission_ + 16) {
-    // Right after the GPU was drained: it waits for this submission.
-    const uint32_t drained_draws =
-        uint32_t(cvars::vulkan_drained_submission_draws);
-    submission_draws = submission_draws
-                           ? std::min(submission_draws, drained_draws)
-                           : drained_draws;
-  }
+  const uint32_t submission_draws =
+      drained_submission_prime_.EffectiveSubmissionDrawLimit(
+          GetCurrentSubmission(), cvars::vulkan_mid_frame_submission_draws,
+          cvars::vulkan_drained_submission_draws);
   if (submission_draws && draws_since_submission_ >= submission_draws &&
       submission_open_ && !scratch_buffer_used_ &&
       CanEndSubmissionImmediately()) {
@@ -10996,7 +10990,8 @@ bool VulkanCommandProcessor::IssueCopy() {
         const draw_cuts::UmaReadWatchDecision rw_decision =
             draw_cuts::EvaluateUmaReadWatch(
                 rw, aspect, raw_page_read, frame_current_,
-                written_length >= uma_unread_min_bytes);
+                draw_cuts::IsUmaReadWatchProbeEligible(written_length,
+                                                       uma_arm_min_bytes));
         cpu_read_observed = rw_decision.cpu_read_observed;
         if (rw_decision.clear_and_rearm) {
           ClearResolvePagesRead(written_address, written_length);
@@ -11042,7 +11037,8 @@ bool VulkanCommandProcessor::IssueCopy() {
             VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED, false);
         SubmitBarriers(true);
-        if (!AwaitAllQueueOperationsCompletion()) {
+        if (!AwaitAllQueueOperationsCompletion(
+                /*prime_drained_submissions=*/false)) {
           XELOGE("VulkanCommandProcessor: uma resolve readback drain failed");
           PopDebugMarker();
           return true;
@@ -11161,7 +11157,8 @@ bool VulkanCommandProcessor::IssueCopy() {
       if (stall_after_copy) {
         // host_buffer_ is HOST_COHERENT, so waiting makes the copy visible to
         // the guest CPU before a later read races it.
-        if (!AwaitAllQueueOperationsCompletion()) {
+        if (!AwaitAllQueueOperationsCompletion(
+                /*prime_drained_submissions=*/false)) {
           XELOGE(
               "VulkanCommandProcessor: Failed to complete queue operations for "
               "resolve sync");
@@ -11540,7 +11537,8 @@ bool VulkanCommandProcessor::IssueCopy() {
     if (stall_after_copy) {
       // host_buffer_ is HOST_COHERENT, so waiting makes the copy visible to the
       // guest CPU before a later read races it.
-      if (!AwaitAllQueueOperationsCompletion()) {
+      if (!AwaitAllQueueOperationsCompletion(
+              /*prime_drained_submissions=*/false)) {
         XELOGE(
             "VulkanCommandProcessor: Failed to complete queue operations for "
             "scaled resolve sync");

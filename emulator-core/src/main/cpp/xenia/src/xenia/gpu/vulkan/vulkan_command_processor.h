@@ -810,6 +810,69 @@ inline UmaReadWatchDecision EvaluateUmaReadWatch(
   return decision;
 }
 
+// Every UMA resolve range with an armed physical read-watch (>= uma_arm_min_bytes,
+// 64 KB default) is eligible for periodic CPU-read probe demotion (BUG-09),
+// while unread-skipping remains strictly gated on >= uma_unread_min_bytes
+// (256 KB default). Actively read targets such as Fable II's R22 @ 0x1A385000
+// (216 KB) stay continuously synced via fresh faults during the 32-frame grace
+// window, whereas stale [64, 256) KB targets demote cleanly back to async.
+inline bool IsUmaReadWatchProbeEligible(uint32_t written_length,
+                                        uint32_t uma_arm_min_bytes) {
+  return written_length >= uma_arm_min_bytes;
+}
+
+// Post-drain submission kickstart window and per-frame cooldown (BUG-10):
+// After an infrequent full-queue drain (cold start, flush, savestate restore),
+// slice at most kDrainedSubmissionPrimeWindow (2) subsequent submissions to
+// `vulkan_drained_submission_draws` so the GPU resumes work quickly without
+// locking recurring per-frame UMA/resolve drains (e.g. Fable II R22) into 16
+// micro-submissions and +20 extra render passes/frame.
+constexpr uint64_t kDrainedSubmissionPrimeWindow = 2u;
+
+struct DrainedSubmissionPrimeState {
+  uint64_t primed_submission = 0u;
+  uint64_t last_prime_frame = UINT64_MAX;
+  bool active = false;
+
+  void Reset() {
+    primed_submission = 0u;
+    last_prime_frame = UINT64_MAX;
+    active = false;
+  }
+
+  bool OnQueueDrained(bool prime_drained_submissions,
+                      uint64_t current_submission, uint64_t current_frame) {
+    if (!prime_drained_submissions || last_prime_frame == current_frame) {
+      return false;
+    }
+    primed_submission = current_submission;
+    last_prime_frame = current_frame;
+    active = true;
+    return true;
+  }
+
+  bool IsInKickstartWindow(uint64_t current_submission) const {
+    return active && current_submission >= primed_submission &&
+           (current_submission - primed_submission) <
+               kDrainedSubmissionPrimeWindow;
+  }
+
+  uint32_t EffectiveSubmissionDrawLimit(
+      uint64_t current_submission, int32_t mid_frame_submission_draws,
+      int32_t drained_submission_draws) const {
+    uint32_t limit = mid_frame_submission_draws > 0
+                         ? static_cast<uint32_t>(mid_frame_submission_draws)
+                         : 0u;
+    if (drained_submission_draws > 0 &&
+        IsInKickstartWindow(current_submission)) {
+      const uint32_t drained_limit =
+          static_cast<uint32_t>(drained_submission_draws);
+      limit = limit ? std::min(limit, drained_limit) : drained_limit;
+    }
+    return limit;
+  }
+};
+
 // Bounded cold-pipeline wait gate: waits on color-writing draws and on the
 // first-ever draw of a depth-only (PS 0) vertex shader (e.g. one-shot shadow
 // map baking) while keeping steady-state overhead strictly zero once drawn.
@@ -1782,7 +1845,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // pipeline creation requests.
   bool CanEndSubmissionImmediately() const;
   // Always inlined: VkAwaitSites attributes its waits to the callers.
-  XE_FORCEINLINE bool AwaitAllQueueOperationsCompletion() {
+  // |prime_drained_submissions| defaults to true for cold start / reset /
+  // restore / fatal / flush drains; pass false on recurring per-frame UMA /
+  // resolve readback drains so `vulkan_drained_submission_draws` does not trap
+  // the frame in micro-submissions (BUG-10).
+  XE_FORCEINLINE bool AwaitAllQueueOperationsCompletion(
+      bool prime_drained_submissions = true) {
     if (submission_open_) {
       EndSubmission(false);
     }
@@ -1791,7 +1859,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
     const bool drained = !submission_open_ &&
                          GetCompletedSubmission() + 1u >= GetCurrentSubmission();
     if (drained) {
-      drained_submission_ = GetCurrentSubmission();
+      drained_submission_prime_.OnQueueDrained(
+          prime_drained_submissions, GetCurrentSubmission(), frame_current_);
       ReclaimCommandBuffersAndSemaphoresOnRecorder(GetCompletedSubmission());
     }
     return drained;
@@ -2186,9 +2255,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // vulkan_max_render_passes_per_submission (PPSSPP 382f64ddd).
   uint32_t render_passes_since_submission_ = 0;
   void MaybeSplitSubmissionForRenderPasses();
-  // The first submission after the GPU was last awaited until it had nothing
-  // left to do (vulkan_drained_submission_draws).
-  uint64_t drained_submission_ = 0;
+  // Post-drain kickstart window & per-frame cooldown state for
+  // vulkan_drained_submission_draws (BUG-10).
+  draw_cuts::DrainedSubmissionPrimeState drained_submission_prime_;
   // Host TID of the GPU Commands thread registered as pinned in
   // GuestScheduler's ADPF boost session on Android (BUG-16).
   int32_t gpu_commands_adpf_tid_ = 0;
