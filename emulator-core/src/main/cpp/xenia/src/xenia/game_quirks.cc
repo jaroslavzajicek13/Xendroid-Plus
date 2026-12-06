@@ -566,6 +566,17 @@ static const Quirk kQuirks[] = {
      "white triangle artifacts resolved with host rounding (#149)"},
     {0x53450839, "spirv_nonfinite_safe_fmul", false,
      "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // End of Eternity (Resonance of Fate JP/AS) and regional demo: mirror
+    // 0x53450839 quirks until the BUG-20 soundness fix is verified on hardware
+    // (#149).
+    {0x53450832, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450832, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    {0x5345883C, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x5345883C, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
     // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
     // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
     // under default readback_resolve="uma" (POCO F7 hardware isolation,
