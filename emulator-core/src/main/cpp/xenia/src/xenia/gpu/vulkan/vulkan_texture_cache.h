@@ -11,6 +11,7 @@
 #define XENIA_GPU_VULKAN_VULKAN_TEXTURE_CACHE_H_
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +21,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/hash.h"
 #include "xenia/gpu/texture_cache.h"
+#include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/ui/vulkan/vulkan_mem_alloc.h"
@@ -36,8 +38,10 @@ class VulkanTextureCache final : public TextureCache {
  public:
   // Recorded per resolve so texture uploads can be tested against it.
   struct ResolveDestDescriptor {
-    uint32_t base;          // copy_dest_base_unadjusted & 0x1FFFFFFF
-    uint32_t pitch_div_32;  // copy_dest_coordinate_info.pitch_aligned_div_32
+    uint32_t base;           // copy_dest_base_unadjusted & 0x1FFFFFFF
+    uint32_t extent_start;   // copy_dest_extent_start (0 if unknown)
+    uint32_t extent_length;  // copy_dest_extent_length (0 if unknown)
+    uint32_t pitch_div_32;   // copy_dest_coordinate_info.pitch_aligned_div_32
     uint32_t x0, y0, width, height;
     uint32_t format;    // xenos::ColorFormat
     uint32_t endian;    // copy_dest_info.copy_dest_endian
@@ -45,9 +49,9 @@ class VulkanTextureCache final : public TextureCache {
     // Whether the resolve also stored into the promoted texture. Every resolve
     // is recorded, because promotion decides from this history and cannot store
     // before it has happened, but only a resolve that actually wrote the image
-    // may count towards covering it - one refused for pitch, format or bounds
-    // updates shared memory alone, and serving over it shows the previous
-    // frame's texels.
+    // may count towards covering it - one refused for pitch, format, endian,
+    // bounds or hazard updates shared memory alone and invalidates prior
+    // coverage for the overwritten rows in the same frame.
     uint32_t wrote_texture;
     // Memory is reused across scenes, so coverage must only trust resolves
     // from the frame being served.
@@ -57,15 +61,20 @@ class VulkanTextureCache final : public TextureCache {
   // Storage view of the promoted texture an in-pass resolve to `base` should
   // fill. Large surfaces are resolved in strips, each with its own advancing
   // base, so `base_delta_out` reports how far into the texture this strip
-  // starts - the caller converts it to a row offset.
+  // starts - the caller converts it to a row offset. Filters strictly by pitch,
+  // base format, and endianness (BUG-04) and refuses textures that still need a
+  // WAR/WAW pre-store barrier or were already bound/written in the open render
+  // pass (BUG-02).
   struct ResolveDestTextureInfo {
-    uint32_t width = 0, height = 0, pitch = 0, format = 0;
+    uint32_t width = 0, height = 0, pitch = 0, format = 0, endian = 0;
     // The texture itself, for the calls below (opaque to the caller).
     void* texture = nullptr;
   };
   VkImageView GetResolveDestStorageView(
-      uint32_t base, uint32_t* base_delta_out,
-      ResolveDestTextureInfo* info_out) const;
+      uint32_t base, uint32_t pitch_div_32, xenos::TextureFormat format,
+      uint32_t endian, uint32_t* base_delta_out,
+      ResolveDestTextureInfo* info_out,
+      bool* refused_hazard_out = nullptr) const;
   // The same for a resolve done by a compute dispatch outside render passes,
   // whatever the texture's usage - BeginResolveDestComputeStore transitions it.
   // Memory reused across passes holds textures of several formats at once, so
@@ -80,10 +89,29 @@ class VulkanTextureCache final : public TextureCache {
   // Makes the texture writable by the compute resolve about to be recorded
   // (the barrier is pushed, not submitted).
   void BeginResolveDestComputeStore(const ResolveDestTextureInfo& info);
-  // Stamps the promoted texture at `base` as filled by a resolve this frame.
-  void MarkResolveDestWritten(uint32_t base, uint64_t frame);
+  // Stamps the promoted texture identified by `info` as filled by a resolve
+  // this frame. When `in_pass` is true, records the intra-pass WAW hazard
+  // without pushing a pass-breaking barrier mid-pass.
   void MarkResolveDestWritten(const ResolveDestTextureInfo& info,
-                              uint64_t frame);
+                              uint64_t frame, bool in_pass = false);
+  // BUG-02: Emits a single batched WAR/WAW image memory barrier
+  // (guest_shader_pipeline_stages_ SHADER_READ|SHADER_WRITE ->
+  // FRAGMENT_SHADER SHADER_WRITE, GENERAL -> GENERAL) outside any render pass
+  // for all kResolveDestStorage textures accessed in the ended pass.
+  void FlushResolveDestPreStoreBarriers();
+  // BUG-02: Called by VulkanCommandProcessor::EndRenderPass() right after
+  // ending the pass (in_render_pass_ == false). Advances current_pass_id_ and
+  // flushes pre-store WAR/WAW barriers while preserving pending draw samples.
+  void OnRenderPassEnded();
+  // BUG-02: Called by VulkanCommandProcessor::IssueDraw() once the draw's
+  // actual render pass is open (just before CmdVkDraw) so textures prepared by
+  // RequestTextures commit their read hazard to the pass that executes them.
+  void CommitPendingResolveDestSampleReads();
+  // BUG-03: Clears resolve_dest_written_frame_ on promoted textures overlapping
+  // [start, start + length) when a resolve path overwrites guest memory without
+  // recording a ResolveDestDescriptor (e.g. EDRAM fallback compute resolve).
+  void InvalidateResolveDestWrittenFrameInRange(uint32_t start,
+                                                uint32_t length);
   // Around the resolve's MarkRangeAsResolved when it also stored the texels
   // into the texture: its write then keeps the texture's image valid instead
   // of invalidating it. The rectangle is where the texels landed, in texels of
@@ -167,17 +195,22 @@ class VulkanTextureCache final : public TextureCache {
   static constexpr size_t kResolveDestHistory = 256;
   std::array<ResolveDestDescriptor, kResolveDestHistory> resolve_dests_{};
   size_t resolve_dests_next_ = 0;
+  // Monotonic non-zero pass identifier for BUG-02 intra-pass hazard checks.
+  uint64_t current_pass_id_ = 1;
+  // Promoted textures with committed or pending draw reads/writes awaiting a
+  // pre-store WAR/WAW barrier on render pass end. Entries removed by ~VulkanTexture.
+  std::vector<VulkanTexture*> resolve_dest_pre_store_barrier_textures_;
+  std::vector<VkImageMemoryBarrier> resolve_dest_pre_store_barriers_scratch_;
+  void TrackResolveDestHazardTexture(VulkanTexture& texture);
   // Whether a resolve wrote everything the texture would be uploaded from.
   bool IsResolveDestEligible(const Texture& texture) const;
   // Whether full-width resolves that STORED INTO THE IMAGE have covered every
-  // row of the surface. Format and endian are matched per span: a same-base
-  // resolve in another format was refused the store, so it covers nothing.
+  // row of the surface without being overwritten later in the same frame by a
+  // resolve that did not write into this image (BUG-03).
   bool ResolveDestsCoverSurface(uint32_t base, uint32_t size_bytes,
                                 uint32_t pitch_div_32, uint32_t width,
                                 uint32_t height, xenos::TextureFormat format,
                                 uint32_t endian, uint64_t frame) const;
-  VulkanTexture* FindResolveDestTexture(
-      uint32_t base, uint32_t* base_delta_out = nullptr) const;
   bool ShouldPromoteToResolveDest(const TextureKey& key) const;
   // The format of the image of a texture with the key, and with mutable
   // formats the other one of its unsigned and signed versions.
@@ -522,8 +555,10 @@ class VulkanTextureCache final : public TextureCache {
     // base layer of level 0, which a load of a texture with mips or layers
     // stores through ([level * layers + layer]), created on first use.
     std::vector<VkImageView> load_storage_level_views_;
-    uint64_t resolve_dest_written_frame_ = 0;
+    std::atomic<uint64_t> resolve_dest_written_frame_{0};
     bool pending_storage_write_ = false;
+    resolve_opts::ResolveDestStoreHazardState resolve_dest_hazard_state_{};
+    bool in_hazard_tracking_list_ = false;
     // Whether the image still holds what the guest memory of the base level
     // holds, as this key reads it - so a reload can be skipped. Set by an
     // upload, kept by the direct host resolves that store the same texels into
@@ -570,10 +605,43 @@ class VulkanTextureCache final : public TextureCache {
     // the base layer of level 0), or null if it can't be created.
     VkImageView GetLoadStorageLevelView(uint32_t level, uint32_t layer);
     uint64_t resolve_dest_written_frame() const {
-      return resolve_dest_written_frame_;
+      return resolve_dest_written_frame_.load(std::memory_order_acquire);
     }
     void SetResolveDestWrittenFrame(uint64_t frame) {
-      resolve_dest_written_frame_ = frame;
+      resolve_dest_written_frame_.store(frame, std::memory_order_release);
+    }
+    bool needs_pre_store_barrier() const {
+      return resolve_dest_hazard_state_.needs_pre_store_barrier();
+    }
+    uint64_t last_bound_pass_id() const {
+      return resolve_dest_hazard_state_.last_bound_pass_id;
+    }
+    bool CanInPassStore(uint64_t current_pass_id) const {
+      return resolve_dest_hazard_state_.CanInPassStore(current_pass_id);
+    }
+    void OnGuestShaderSampleRequested(uint64_t current_pass_id,
+                                      uint64_t current_submission) {
+      resolve_dest_hazard_state_.OnGuestShaderSampleRequested(
+          current_pass_id, current_submission);
+    }
+    void OnGuestDrawCommitted(uint64_t current_pass_id) {
+      resolve_dest_hazard_state_.OnGuestDrawCommitted(current_pass_id);
+    }
+    void OnInPassStore(uint64_t current_pass_id, uint64_t current_submission) {
+      resolve_dest_hazard_state_.OnInPassStore(current_pass_id,
+                                               current_submission);
+    }
+    void OnExternalBarrierToResolveDestStorage() {
+      resolve_dest_hazard_state_.OnExternalBarrierToResolveDestStorage();
+    }
+    bool OnRenderPassEnded(uint64_t next_pass_id,
+                           bool is_resolve_dest_storage) {
+      return resolve_dest_hazard_state_.OnRenderPassEnded(
+          next_pass_id, is_resolve_dest_storage);
+    }
+    bool in_hazard_tracking_list() const { return in_hazard_tracking_list_; }
+    void SetInHazardTrackingList(bool tracked) {
+      in_hazard_tracking_list_ = tracked;
     }
     bool store_tracked_valid() const { return store_tracked_valid_; }
     void SetStoreTrackedValid(bool valid) {
@@ -756,7 +824,8 @@ class VulkanTextureCache final : public TextureCache {
   // Transitions a texture for guest-shader use: kResolveDestStorage (GENERAL)
   // for promoted resolve destinations, kGuestShaderSampled otherwise, with a
   // barrier when the usage changes or an in-pass store is pending.
-  void TransitionTextureForGuestShader(VulkanTexture& texture);
+  void TransitionTextureForGuestShader(VulkanTexture& texture,
+                                       bool for_guest_draw = true);
 
   xenos::ClampMode NormalizeClampMode(xenos::ClampMode clamp_mode) const;
 

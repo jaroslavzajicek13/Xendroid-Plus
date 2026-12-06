@@ -14,6 +14,8 @@
 #include <climits>
 #include <cstdint>
 
+#include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
+
 namespace xe {
 namespace gpu {
 namespace vulkan {
@@ -1185,7 +1187,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint64_t inpass_store_refused_ = 0;
   uint64_t inpass_refuse_pitch_ = 0;
   uint64_t inpass_refuse_format_ = 0;
+  uint64_t inpass_refuse_endian_ = 0;
   uint64_t inpass_refuse_bounds_ = 0;
+  uint64_t inpass_refuse_hazard_ = 0;
   uint64_t inpass_format_hist_[16] = {};
   static constexpr uint32_t kInPassRejectReasons = 24;
   const char* inpass_reject_reasons_[kInPassRejectReasons] = {};

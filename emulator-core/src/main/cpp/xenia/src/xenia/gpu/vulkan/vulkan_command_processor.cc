@@ -7437,6 +7437,9 @@ void VulkanCommandProcessor::EndRenderPass() {
   current_transfer_dest_view_ = VK_NULL_HANDLE;
   current_render_pass_minimal_rasterizer_discard_ = false;
   in_render_pass_ = false;
+  if (texture_cache_) {
+    texture_cache_->OnRenderPassEnded();
+  }
   ClosePassTimestamp();
 }
 
@@ -10202,6 +10205,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                         placeholder_pixel_shader)) {
       return false;
     }
+  }
+  if (texture_cache_) {
+    texture_cache_->CommitPendingResolveDestSampleReads();
   }
 
   // Track for device-lost diagnostics.

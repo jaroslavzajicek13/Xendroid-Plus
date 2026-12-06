@@ -719,6 +719,9 @@ void VulkanTextureCache::BeginSubmission(uint64_t new_submission_index) {
     }
   }
   TextureCache::BeginSubmission(new_submission_index);
+  // Flush any remaining committed WAR/WAW pre-store barriers outside any pass
+  // at submission start (safe fallback even if a pass ended across submissions).
+  FlushResolveDestPreStoreBarriers();
 
   if (!null_images_cleared_) {
     VkImage null_images[] = {null_image_2d_array_cube_, null_image_3d_};
@@ -759,8 +762,95 @@ void VulkanTextureCache::BeginSubmission(uint64_t new_submission_index) {
   }
 }
 
-void VulkanTextureCache::TransitionTextureForGuestShader(
+void VulkanTextureCache::TrackResolveDestHazardTexture(
     VulkanTexture& texture) {
+  if (!texture.in_hazard_tracking_list()) {
+    texture.SetInHazardTrackingList(true);
+    resolve_dest_pre_store_barrier_textures_.push_back(&texture);
+  }
+}
+
+void VulkanTextureCache::FlushResolveDestPreStoreBarriers() {
+  if (resolve_dest_pre_store_barrier_textures_.empty()) {
+    return;
+  }
+  if (!command_processor_.submission_open() ||
+      command_processor_.in_render_pass()) {
+    return;
+  }
+  const VkImageSubresourceRange subresource_range =
+      ui::vulkan::util::InitializeSubresourceRange();
+  resolve_dest_pre_store_barriers_scratch_.clear();
+  size_t keep_count = 0;
+  for (size_t i = 0; i < resolve_dest_pre_store_barrier_textures_.size(); ++i) {
+    VulkanTexture* texture = resolve_dest_pre_store_barrier_textures_[i];
+    const bool is_storage =
+        texture->usage() == VulkanTexture::Usage::kResolveDestStorage;
+    if (texture->OnRenderPassEnded(current_pass_id_, is_storage)) {
+      VkImageMemoryBarrier barrier = {};
+      barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+      barrier.srcAccessMask =
+          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.image = texture->image();
+      barrier.subresourceRange = subresource_range;
+      resolve_dest_pre_store_barriers_scratch_.push_back(barrier);
+    }
+    if (texture->needs_pre_store_barrier()) {
+      resolve_dest_pre_store_barrier_textures_[keep_count++] = texture;
+    } else {
+      texture->SetInHazardTrackingList(false);
+    }
+  }
+  resolve_dest_pre_store_barrier_textures_.resize(keep_count);
+  if (!resolve_dest_pre_store_barriers_scratch_.empty()) {
+    command_processor_.deferred_command_buffer().CmdVkPipelineBarrier(
+        guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+        uint32_t(resolve_dest_pre_store_barriers_scratch_.size()),
+        resolve_dest_pre_store_barriers_scratch_.data());
+  }
+}
+
+void VulkanTextureCache::OnRenderPassEnded() {
+  current_pass_id_ = resolve_opts::AdvanceRenderPassId(current_pass_id_);
+  FlushResolveDestPreStoreBarriers();
+}
+
+void VulkanTextureCache::CommitPendingResolveDestSampleReads() {
+  for (VulkanTexture* texture : resolve_dest_pre_store_barrier_textures_) {
+    texture->OnGuestDrawCommitted(current_pass_id_);
+  }
+}
+
+void VulkanTextureCache::InvalidateResolveDestWrittenFrameInRange(
+    uint32_t start, uint32_t length) {
+  if (!length || resolve_dest_textures_.empty()) {
+    return;
+  }
+  const uint64_t range_begin = uint64_t(start);
+  const uint64_t range_end = range_begin + uint64_t(length);
+  for (const auto& pair : resolve_dest_textures_) {
+    VulkanTexture* texture = pair.second;
+    if (!texture) {
+      continue;
+    }
+    const uint64_t tex_begin = uint64_t(pair.first);
+    const uint64_t tex_end =
+        tex_begin +
+        uint64_t(std::max(texture->GetGuestBaseSize(), uint32_t(1)));
+    if (tex_begin < range_end && tex_end > range_begin) {
+      texture->SetResolveDestWrittenFrame(0);
+    }
+  }
+}
+
+void VulkanTextureCache::TransitionTextureForGuestShader(
+    VulkanTexture& texture, bool for_guest_draw) {
   texture.MarkAsUsed();
   // A promoted resolve destination parks in GENERAL, sampleable and storable,
   // so the in-pass store never needs a mid-pass layout transition.
@@ -776,7 +866,8 @@ void VulkanTextureCache::TransitionTextureForGuestShader(
   // An unchanged usage still needs a barrier when an in-pass store happened:
   // nothing else orders the fragment's imageStore before the sampled read.
   bool pending_store = texture.ConsumePendingStorageWrite();
-  if (old_usage != new_usage || pending_store) {
+  const bool pushed_barrier = (old_usage != new_usage || pending_store);
+  if (pushed_barrier) {
     VkPipelineStageFlags src_stage_mask;
     VkAccessFlags src_access_mask;
     VkImageLayout old_layout;
@@ -788,6 +879,18 @@ void VulkanTextureCache::TransitionTextureForGuestShader(
         src_stage_mask, dst_stage_mask, src_access_mask, dst_access_mask,
         old_layout, new_layout, VK_QUEUE_FAMILY_IGNORED,
         VK_QUEUE_FAMILY_IGNORED, false);
+  }
+  if (new_usage == VulkanTexture::Usage::kResolveDestStorage) {
+    if (pushed_barrier && !command_processor_.in_render_pass()) {
+      // Transition into kResolveDestStorage already orders prior access before
+      // SHADER_READ | SHADER_WRITE once pending barriers submit pre-pass.
+      texture.OnExternalBarrierToResolveDestStorage();
+    }
+    if (for_guest_draw) {
+      texture.OnGuestShaderSampleRequested(
+          current_pass_id_, command_processor_.GetCurrentSubmission());
+      TrackResolveDestHazardTexture(texture);
+    }
   }
 }
 
@@ -1735,11 +1838,22 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
   return std::unique_ptr<Texture>(vulkan_texture);
 }
 
-VulkanTextureCache::VulkanTexture*
-VulkanTextureCache::FindResolveDestTexture(uint32_t base,
-                                           uint32_t* base_delta_out) const {
-  // Strips advance the base and ranges overlap; take the closest preceding
-  // base deterministically.
+VkImageView VulkanTextureCache::GetResolveDestStorageView(
+    uint32_t base, uint32_t pitch_div_32, xenos::TextureFormat format,
+    uint32_t endian, uint32_t* base_delta_out,
+    ResolveDestTextureInfo* info_out, bool* refused_hazard_out) const {
+  if (refused_hazard_out) {
+    *refused_hazard_out = false;
+  }
+  if (base_delta_out) {
+    *base_delta_out = 0;
+  }
+  if (endian >= 4 || format == xenos::TextureFormat::k_10_11_11) {
+    return VK_NULL_HANDLE;
+  }
+  // BUG-04: Mirror GetResolveDestStorageViewForCompute by filtering on pitch,
+  // base format, and endianness inside the containment scan so overlapping
+  // textures with other pitches/formats cannot shadow a valid target.
   VulkanTexture* best = nullptr;
   uint32_t best_base = 0;
   for (const auto& pair : resolve_dest_textures_) {
@@ -1747,43 +1861,55 @@ VulkanTextureCache::FindResolveDestTexture(uint32_t base,
     if (!texture) {
       continue;
     }
-    uint32_t texture_size = std::max(texture->GetGuestBaseSize(), uint32_t(1));
-    if (base >= pair.first && base < pair.first + texture_size) {
-      if (!best || pair.first > best_base) {
-        best = texture;
-        best_base = pair.first;
-      }
+    const TextureKey& key = texture->key();
+    const uint32_t texture_size =
+        std::max(texture->GetGuestBaseSize(), uint32_t(1));
+    if (!resolve_opts::MatchesInPassResolveDestCandidate(
+            base, pitch_div_32, uint32_t(format), endian, pair.first,
+            texture_size, key.pitch, uint32_t(key.format),
+            uint32_t(key.endianness))) {
+      continue;
+    }
+    if (!best || pair.first > best_base ||
+        (pair.first == best_base &&
+         best->usage() != VulkanTexture::Usage::kResolveDestStorage &&
+         texture->usage() == VulkanTexture::Usage::kResolveDestStorage)) {
+      best = texture;
+      best_base = pair.first;
     }
   }
-  if (base_delta_out) {
-    *base_delta_out = best ? base - best_base : 0;
-  }
-  return best;
-}
-
-
-VkImageView VulkanTextureCache::GetResolveDestStorageView(
-    uint32_t base, uint32_t* base_delta_out,
-    ResolveDestTextureInfo* info_out) const {
-  VulkanTexture* texture = FindResolveDestTexture(base, base_delta_out);
-  if (!texture) {
+  if (!best) {
     return VK_NULL_HANDLE;
   }
   // A layout transition is illegal inside the render pass, so the store is
   // only offered once the image is parked in GENERAL - its next guest bind
   // does that, and until then the refusal leaves a coverage gap that routes
   // the texture through the ordinary upload.
-  if (texture->usage() != VulkanTexture::Usage::kResolveDestStorage) {
+  if (best->usage() != VulkanTexture::Usage::kResolveDestStorage) {
     return VK_NULL_HANDLE;
   }
+  // BUG-02: Refuse imageStore if this texture still has an unsynchronized read
+  // or write awaiting an EndRenderPass WAR/WAW barrier, or was already read or
+  // written during the currently open render pass.
+  if (!best->CanInPassStore(current_pass_id_)) {
+    if (refused_hazard_out) {
+      *refused_hazard_out = true;
+    }
+    return VK_NULL_HANDLE;
+  }
+  if (base_delta_out) {
+    *base_delta_out = base - best_base;
+  }
   if (info_out) {
-    const TextureKey& key = texture->key();
+    const TextureKey& key = best->key();
     info_out->width = key.GetWidth();
     info_out->height = key.GetHeight();
     info_out->pitch = key.pitch;
     info_out->format = uint32_t(key.format);
+    info_out->endian = uint32_t(key.endianness);
+    info_out->texture = best;
   }
-  return texture->resolve_dest_storage_view();
+  return best->resolve_dest_storage_view();
 }
 
 VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
@@ -1830,6 +1956,7 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
     info_out->height = key.GetHeight();
     info_out->pitch = key.pitch;
     info_out->format = uint32_t(key.format);
+    info_out->endian = uint32_t(key.endianness);
     info_out->texture = best;
   }
   return best->resolve_dest_storage_view();
@@ -1861,33 +1988,28 @@ void VulkanTextureCache::BeginResolveDestComputeStore(
       false);
 }
 
-void VulkanTextureCache::MarkResolveDestWritten(uint32_t base,
-                                                uint64_t frame) {
-  if (VulkanTexture* texture = FindResolveDestTexture(base)) {
+void VulkanTextureCache::MarkResolveDestWritten(
+    const ResolveDestTextureInfo& info, uint64_t frame, bool in_pass) {
+  if (VulkanTexture* texture = static_cast<VulkanTexture*>(info.texture)) {
     // The store keeps the image in use by this submission - without this, a
     // texture only written in-pass while sampled through other keys ages out
     // of the LRU and is destroyed with stores into it still in flight.
     texture->MarkAsUsed();
     texture->SetResolveDestWrittenFrame(frame);
-    // The fragment's imageStore is only ordered before later sampled reads by
-    // the barrier the next bind emits for this flag.
+    // Ordered before later sampled reads by the barrier the next bind emits
+    // for this flag.
     texture->SetPendingStorageWrite();
-  }
-}
-
-void VulkanTextureCache::MarkResolveDestWritten(
-    const ResolveDestTextureInfo& info, uint64_t frame) {
-  if (VulkanTexture* texture = static_cast<VulkanTexture*>(info.texture)) {
-    texture->MarkAsUsed();
-    texture->SetResolveDestWrittenFrame(frame);
-    // The compute store is ordered before later sampled reads by the barrier
-    // the next bind emits for this flag.
-    texture->SetPendingStorageWrite();
-    if (cvars::vulkan_resolve_draw_barriers_at_resolve) {
+    if (in_pass) {
+      // BUG-02: track WAW hazard against any subsequent in-pass imageStore
+      // until the open render pass ends and emits its pre-store barrier.
+      texture->OnInPassStore(current_pass_id_,
+                             command_processor_.GetCurrentSubmission());
+      TrackResolveDestHazardTexture(*texture);
+    } else if (cvars::vulkan_resolve_draw_barriers_at_resolve) {
       // Or by that barrier now, while the resolve has the render pass ended
       // anyway: pushed at the next bind, it would end the pass that samples
       // the texture first (and the pass is usually reopened right after).
-      TransitionTextureForGuestShader(*texture);
+      TransitionTextureForGuestShader(*texture, /*for_guest_draw=*/false);
     }
   }
 }
@@ -1939,6 +2061,7 @@ void VulkanTextureCache::InvalidateResolveStoreTracking() {
   for (const auto& pair : resolve_dest_textures_) {
     if (pair.second) {
       pair.second->SetStoreTrackedValid(false);
+      pair.second->SetResolveDestWrittenFrame(0);
       pair.second->SetStoreInvalidation(kStoreInvalidationWholesale);
     }
   }
@@ -2019,7 +2142,8 @@ void VulkanTextureCache::EndResolveLink(
   for (const ResolveLinkTarget& target : targets) {
     if (target.texture) {
       TransitionTextureForGuestShader(
-          *static_cast<VulkanTexture*>(target.texture));
+          *static_cast<VulkanTexture*>(target.texture),
+          /*for_guest_draw=*/false);
     }
   }
 }
@@ -2047,6 +2171,7 @@ void VulkanTextureCache::ResolveStoreWatchCallback(
   if (!invalidated_by_gpu ||
       texture_cache.resolve_store_in_flight_ != &texture) {
     texture.SetStoreTrackedValid(false);
+    texture.SetResolveDestWrittenFrame(0);
     if (cvars::vulkan_resolve_dest_diag) {
       const VulkanTexture* other = texture_cache.resolve_store_in_flight_;
       if (!invalidated_by_gpu) {
@@ -2417,61 +2542,38 @@ bool VulkanTextureCache::IsResolveDestEligible(const Texture& texture) const {
 }
 
 // A byte union misses the unwritten columns of sub-rectangle resolves, so
-// require full-width resolves to cover every row.
+// require full-width resolves to cover every row, walked chronologically so
+// later overlapping overwrites with wrote_texture == 0 (or mismatched format /
+// pitch / endian) invalidate prior same-frame coverage (BUG-03).
 bool VulkanTextureCache::ResolveDestsCoverSurface(
     uint32_t base, uint32_t size_bytes, uint32_t pitch_div_32, uint32_t width,
     uint32_t height, xenos::TextureFormat format, uint32_t endian,
     uint64_t frame) const {
-  if (!width || !height) {
-    return false;
-  }
-  struct Span {
-    uint32_t begin, end;
-  };
-  Span spans[kResolveDestHistory];
-  uint32_t span_count = 0;
-  for (const auto& d : resolve_dests_) {
-    if (!d.width || !d.height || d.frame != frame) {
-      continue;
-    }
-    // Only a resolve that stored into the image covers it. One refused for
-    // pitch, format or bounds still wrote shared memory, so counting it would
-    // serve the previous frame's texels over the rows it never touched.
-    if (!d.wrote_texture) {
-      continue;
-    }
-    // Strips advance the base, so accept any resolve inside the surface.
-    if (d.base < base || d.base >= base + size_bytes ||
-        d.pitch_div_32 != pitch_div_32) {
-      continue;
-    }
-    if (format != GetBaseFormat(xenos::TextureFormat(d.format)) ||
-        d.endian >= 4 || endian != d.endian) {
-      continue;
-    }
-    // Partial width leaves columns unwritten - it can never contribute.
-    if (d.x0 != 0 || d.width < width) {
-      continue;
-    }
-    Span span{d.y0, d.y0 + d.height};
-    uint32_t i = 0;
-    while (i < span_count && spans[i].begin < span.begin) {
-      ++i;
-    }
-    for (uint32_t j = span_count; j > i; --j) {
-      spans[j] = spans[j - 1];
-    }
-    spans[i] = span;
-    ++span_count;
-  }
-  uint32_t covered_to = 0;
-  for (uint32_t i = 0; i < span_count && covered_to < height; ++i) {
-    if (spans[i].begin > covered_to) {
-      return false;  // gap
-    }
-    covered_to = std::max(covered_to, spans[i].end);
-  }
-  return covered_to >= height;
+  return resolve_opts::EvaluateResolveDestsCoverSurface<kResolveDestHistory>(
+      resolve_dests_next_, base, size_bytes, pitch_div_32, width, height,
+      uint32_t(format), endian, frame,
+      [this, frame](size_t idx) -> resolve_opts::ResolveDestCoverageEntry {
+        const ResolveDestDescriptor& d = resolve_dests_[idx];
+        resolve_opts::ResolveDestCoverageEntry entry;
+        entry.base = d.base;
+        entry.extent_start = d.extent_start;
+        entry.extent_length = d.extent_length;
+        entry.pitch_div_32 = d.pitch_div_32;
+        entry.x0 = d.x0;
+        entry.y0 = d.y0;
+        entry.width = d.width;
+        entry.height = d.height;
+        entry.frame = d.frame;
+        if (!d.width || !d.height || d.frame < frame) {
+          return entry;
+        }
+        entry.base_format =
+            uint32_t(GetBaseFormat(xenos::TextureFormat(d.format)));
+        entry.endian = d.endian;
+        entry.is_array = d.is_array;
+        entry.wrote_texture = d.wrote_texture;
+        return entry;
+      });
 }
 
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
@@ -3530,6 +3632,9 @@ VulkanTextureCache::VulkanTexture::Usage
 VulkanTextureCache::VulkanTexture::SetUsage(Usage new_usage) {
   Usage old_usage = usage_;
   if (old_usage != new_usage) {
+    if (old_usage == Usage::kResolveDestStorage) {
+      resolve_dest_hazard_state_.OnLeftResolveDestStorage();
+    }
     usage_ = new_usage;
     static_cast<VulkanTextureCache&>(texture_cache())
         .IncrementTextureUsageGeneration();
@@ -3597,6 +3702,18 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
   if (load_storage_view_ != VK_NULL_HANDLE &&
       load_storage_view_ != resolve_dest_storage_view_) {
     dfn.vkDestroyImageView(device, load_storage_view_, nullptr);
+  }
+  if (in_hazard_tracking_list_) {
+    auto& mutable_cache = const_cast<VulkanTextureCache&>(vulkan_texture_cache);
+    auto& list = mutable_cache.resolve_dest_pre_store_barrier_textures_;
+    for (size_t i = 0; i < list.size(); ++i) {
+      if (list[i] == this) {
+        list[i] = list.back();
+        list.pop_back();
+        break;
+      }
+    }
+    in_hazard_tracking_list_ = false;
   }
   if (resolve_dest_storage_view_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, resolve_dest_storage_view_, nullptr);

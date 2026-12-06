@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -57,6 +58,9 @@ DECLARE_bool(vulkan_resolve_dest_diag);
 DECLARE_bool(rt_cache_ownership_claim_memo);
 DECLARE_bool(vulkan_dynamic_rendering);
 DECLARE_path(storage_root);
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+DECLARE_string(turnip_debug);
+#endif
 
 DEFINE_bool(
     vulkan_msaa_4x_as_2x2, true,
@@ -1081,9 +1085,33 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
 
   use_dynamic_rendering_ =
       cvars::vulkan_dynamic_rendering && device_properties.dynamicRendering;
+  const char* env_tu_debug = std::getenv("TU_DEBUG");
+  const char* cvar_turnip_debug = nullptr;
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+  cvar_turnip_debug = cvars::turnip_debug.c_str();
+#endif
+  const bool turnip_sysmem = resolve_opts::IsTurnipSysmemActive(
+      device_properties.driverID == VK_DRIVER_ID_MESA_TURNIP, env_tu_debug,
+      cvar_turnip_debug);
+  // BUG-01: ROAA requires the blend-state bit on BOTH writer (guest) pipelines
+  // and the reader (in-pass resolve) pipeline. VulkanPipelineCache does not
+  // emit RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT on guest pipelines, and
+  // Turnip TU_DEBUG=sysmem needs explicit BY_REGION CCU->UCHE barriers either
+  // way.
+  constexpr bool kGuestPipelinesEnableRoaa = false;
   rasterization_order_color_access_ =
-      cvars::vulkan_rasterization_order_attachment_access &&
-      device_properties.rasterizationOrderColorAttachmentAccess;
+      resolve_opts::ShouldEnableRasterizationOrderColorAccess(
+          cvars::vulkan_rasterization_order_attachment_access,
+          device_properties.rasterizationOrderColorAttachmentAccess,
+          kGuestPipelinesEnableRoaa, turnip_sysmem);
+  if (cvars::vulkan_rasterization_order_attachment_access &&
+      device_properties.rasterizationOrderColorAttachmentAccess &&
+      !rasterization_order_color_access_) {
+    XELOGI(
+        "VulkanRenderTargetCache: disabling in-pass ROAA (forcing BY_REGION "
+        "barriers; guest_roaa={} turnip_sysmem={})",
+        kGuestPipelinesEnableRoaa, turnip_sysmem);
+  }
   const MaliDriverQuirks mali_quirks = ComputeMaliQuirks(
       !device_properties.isPanvk &&
           IsProprietaryMaliDriver(device_properties.vendorID,
@@ -3302,14 +3330,33 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
 
   // Resolve-to-texture: if a promoted texture is registered for this
   // destination, the shader also stores the packed texel straight into it.
+  // BUG-04: match pitch, base format, and endianness inside the lookup loop
+  // (mirroring GetResolveDestStorageViewForCompute) so an unrelated overlapping
+  // texture cannot shadow a matching one or cause silent byte-swap corruption.
+  // BUG-02: refuse writes_texture when the texture still needs a WAR/WAW
+  // pre-store barrier or was already read/written in the active render pass.
+  const uint32_t resolve_dest_base =
+      resolve_info.copy_dest_base_unadjusted & 0x1FFFFFFF;
+  const uint32_t resolve_dest_pitch =
+      resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32;
+  const xenos::TextureFormat resolve_dest_base_format = GetBaseFormat(
+      xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format));
+  const uint32_t resolve_dest_endian =
+      uint32_t(resolve_info.copy_dest_info.copy_dest_endian);
   uint32_t resolve_dest_base_delta = 0;
+  bool resolve_dest_refused_hazard = false;
   VulkanTextureCache::ResolveDestTextureInfo resolve_dest_texture_info;
   VkImageView resolve_dest_storage_view =
       cvars::vulkan_resolve_to_texture
           ? texture_cache.GetResolveDestStorageView(
-                resolve_info.copy_dest_base_unadjusted & 0x1FFFFFFF,
-                &resolve_dest_base_delta, &resolve_dest_texture_info)
+                resolve_dest_base, resolve_dest_pitch, resolve_dest_base_format,
+                resolve_dest_endian, &resolve_dest_base_delta,
+                &resolve_dest_texture_info, &resolve_dest_refused_hazard)
           : VK_NULL_HANDLE;
+  if (resolve_dest_refused_hazard) {
+    ++inpass_store_refused_;
+    ++inpass_refuse_hazard_;
+  }
   int32_t dest_delta_x = 0, dest_delta_y = 0;
   if (resolve_dest_storage_view != VK_NULL_HANDLE &&
       !GetResolveDestTextureDelta(resolve_info, resolve_dest_base_delta,
@@ -3319,33 +3366,35 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
   }
   if (resolve_dest_storage_view != VK_NULL_HANDLE) {
     // Containment alone can match an unrelated texture over reused memory.
+    // A k_10_11_11 texture holds its upload's 16-bit-per-component expansion,
+    // which only the compute store variant making it may write.
+    // imageStore discards out-of-range writes, so overhang is harmless; only an
+    // origin outside the texture means the match was wrong.
     const int32_t dest_origin_x =
         int32_t(resolve_info.copy_dest_x0) + dest_delta_x;
     const int32_t dest_origin_y =
         int32_t(resolve_info.copy_dest_y0) + dest_delta_y;
-    const bool pitch_bad =
-        resolve_dest_texture_info.pitch !=
-        resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32;
-    // A k_10_11_11 texture holds its upload's 16-bit-per-component expansion,
-    // which only the compute store variant making it may write.
-    const bool format_bad =
-        resolve_dest_texture_info.format !=
-            uint32_t(GetBaseFormat(xenos::TextureFormat(
-                resolve_info.copy_dest_info.copy_dest_format))) ||
-        resolve_dest_texture_info.format ==
-            uint32_t(xenos::TextureFormat::k_10_11_11);
-    // imageStore discards out-of-range writes, so overhang is harmless.
-    // Only an origin outside the texture means the match was wrong.
-    const bool bounds_bad =
-        uint32_t(dest_origin_x) >= resolve_dest_texture_info.width ||
-        uint32_t(dest_origin_y) >= resolve_dest_texture_info.height;
-    if (pitch_bad || format_bad || bounds_bad) {
+    const resolve_opts::InPassResolveDestValidation validation =
+        resolve_opts::ValidateInPassResolveDestMatch(
+            resolve_dest_pitch, uint32_t(resolve_dest_base_format),
+            resolve_dest_endian,
+            resolve_dest_texture_info.format ==
+                uint32_t(xenos::TextureFormat::k_10_11_11),
+            dest_origin_x, dest_origin_y, resolve_dest_texture_info.width,
+            resolve_dest_texture_info.height, resolve_dest_texture_info.pitch,
+            resolve_dest_texture_info.format, resolve_dest_texture_info.endian);
+    if (!validation.ok()) {
       resolve_dest_storage_view = VK_NULL_HANDLE;
       ++inpass_store_refused_;
-      inpass_refuse_pitch_ += uint32_t(pitch_bad);
-      inpass_refuse_format_ += uint32_t(!pitch_bad && format_bad);
-      inpass_refuse_bounds_ +=
-          uint32_t(!pitch_bad && !format_bad && bounds_bad);
+      inpass_refuse_pitch_ += uint32_t(validation.pitch_bad);
+      inpass_refuse_format_ +=
+          uint32_t(!validation.pitch_bad && validation.format_bad);
+      inpass_refuse_endian_ += uint32_t(
+          !validation.pitch_bad && !validation.format_bad &&
+          validation.endian_bad);
+      inpass_refuse_bounds_ += uint32_t(
+          !validation.pitch_bad && !validation.format_bad &&
+          !validation.endian_bad && validation.bounds_bad);
     } else {
       ++inpass_stores_;
     }
@@ -3523,13 +3572,15 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
   command_buffer.CmdVkSetRenderingInputAttachmentIndices(
       color_attachment_count, input_attachment_indices);
   if (writes_texture) {
-    texture_cache.MarkResolveDestWritten(
-        resolve_info.copy_dest_base_unadjusted & 0x1FFFFFFF,
-        command_processor_.GetCurrentFrame());
+    texture_cache.MarkResolveDestWritten(resolve_dest_texture_info,
+                                         command_processor_.GetCurrentFrame(),
+                                         /*in_pass=*/true);
   }
   {
     VulkanTextureCache::ResolveDestDescriptor dest_desc = {};
-    dest_desc.base = resolve_info.copy_dest_base_unadjusted & 0x1FFFFFFF;
+    dest_desc.base = resolve_dest_base;
+    dest_desc.extent_start = resolve_info.copy_dest_extent_start;
+    dest_desc.extent_length = resolve_info.copy_dest_extent_length;
     dest_desc.pitch_div_32 =
         resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32;
     // Where the texels actually land: a strip resolve advances its BASE while
@@ -3550,10 +3601,22 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
   shared_memory.MarkInPassWrite(
       std::make_pair(resolve_info.copy_dest_extent_start,
                      resolve_info.copy_dest_extent_length));
+  // BUG-03: wrap MarkRangeAsResolved with Begin/EndResolveStoreRangeWrite (just
+  // like TryDirectHostResolveCopy) so store_tracked_valid stays intact for the
+  // target texture while invalidating any other overlapping texture.
+  if (writes_texture) {
+    texture_cache.BeginResolveStoreRangeWrite(
+        resolve_dest_texture_info,
+        int32_t(resolve_info.copy_dest_x0) + dest_delta_x,
+        int32_t(resolve_info.copy_dest_y0) + dest_delta_y, width, height);
+  }
   // In-pass resolves refuse scaling outright.
   texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                     resolve_info.copy_dest_extent_length,
                                     false);
+  if (writes_texture) {
+    texture_cache.EndResolveStoreRangeWrite();
+  }
   written_address_out = resolve_info.copy_dest_extent_start;
   written_length_out = resolve_info.copy_dest_extent_length;
   return true;
@@ -4408,6 +4471,8 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
     // by the other resolve paths, so wrote_texture stays 0.
     VulkanTextureCache::ResolveDestDescriptor dest_desc = {};
     dest_desc.base = dest_base_unadjusted;
+    dest_desc.extent_start = resolve_info.copy_dest_extent_start;
+    dest_desc.extent_length = resolve_info.copy_dest_extent_length;
     dest_desc.pitch_div_32 =
         resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32;
     // Where the texels land in the texture (strips advance the base).
@@ -4425,6 +4490,10 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
     dest_desc.wrote_texture = 0;
     dest_desc.frame = command_processor_.GetCurrentFrame();
     texture_cache.NoteResolveDestination(dest_desc);
+  } else if (!to_texture) {
+    texture_cache.InvalidateResolveDestWrittenFrameInRange(
+        resolve_info.copy_dest_extent_start,
+        resolve_info.copy_dest_extent_length);
   }
 
   if (scaled_buffer_ready) {
@@ -4770,10 +4839,11 @@ bool VulkanRenderTargetCache::Resolve(
         if ((inpass_attempts_ % 512) == 0) {
           XELOGI(
               "VkInPass: {}/{} in-pass | stores {} refused {} "
-              "(pitch {} format {} bounds {})",
+              "(pitch {} format {} endian {} bounds {} hazard {})",
               inpass_taken_, inpass_attempts_, inpass_stores_,
               inpass_store_refused_, inpass_refuse_pitch_,
-              inpass_refuse_format_, inpass_refuse_bounds_);
+              inpass_refuse_format_, inpass_refuse_endian_,
+              inpass_refuse_bounds_, inpass_refuse_hazard_);
           {
             char fmt_line[256];
             int fmt_len = 0;
@@ -5075,7 +5145,12 @@ bool VulkanRenderTargetCache::Resolve(
           }
 
           // Mark the range as scaled only if that's where the data actually
-          // went.
+          // went. Clear stale in-pass written frames for any overlapping
+          // promoted texture (this EDRAM fallback path does not push a
+          // ResolveDestDescriptor).
+          texture_cache.InvalidateResolveDestWrittenFrameInRange(
+              resolve_info.copy_dest_extent_start,
+              resolve_info.copy_dest_extent_length);
           texture_cache.MarkRangeAsResolved(
               resolve_info.copy_dest_extent_start,
               resolve_info.copy_dest_extent_length, scaled_buffer_ready);
