@@ -221,7 +221,8 @@ void TestSourceContracts(const fs::path& cpp_root) {
                   std::string::npos ||
               cpu_flags_cc.find("DEFINE_bool(accurate_fpscr_status, false,") !=
                   std::string::npos);
-  WAVE6_CHECK(cpu_flags_cc.find("UPDATE_from_") == std::string::npos);
+  WAVE6_CHECK(cpu_flags_cc.find("UPDATE_from_bool(accurate_fpscr_status") ==
+              std::string::npos);
 
   const std::string hir_h =
       ReadSourceText(xenia / "cpu/ppc/ppc_hir_builder.h");

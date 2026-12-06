@@ -837,10 +837,10 @@ void TestBlockCWiring(const std::filesystem::path& cpp_dir) {
   WAVE2_CHECK(cpu_flags_h.find("DECLARE_bool(adpf_cpu_performance_hint);") !=
               std::string::npos);
   WAVE2_CHECK(
-      cpu_flags_cc.find("DEFINE_bool(adpf_cpu_performance_hint, false") !=
+      cpu_flags_cc.find("DEFINE_bool(adpf_cpu_performance_hint, true") !=
           std::string::npos ||
       cpu_flags_cc.find(
-          "DEFINE_bool(\n    adpf_cpu_performance_hint, false") !=
+          "DEFINE_bool(\n    adpf_cpu_performance_hint, true") !=
           std::string::npos);
 
   WAVE2_CHECK(scheduler_h.find("GuestCpuTidRegistry cpu_tid_registry_;") !=

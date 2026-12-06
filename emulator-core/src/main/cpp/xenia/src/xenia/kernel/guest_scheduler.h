@@ -478,8 +478,16 @@ class GuestScheduler {
   const GuestCpuTidRegistry& cpu_tid_registry() const {
     return cpu_tid_registry_;
   }
+  void SetAdpfTargetFps(uint32_t target_fps) {
+    adpf_target_fps_.store(target_fps, std::memory_order_relaxed);
+  }
+  uint32_t adpf_target_fps() const {
+    return adpf_target_fps_.load(std::memory_order_relaxed);
+  }
   void TickAdpfHint(bool enabled, uint64_t frame_duration_ns) {
-    adpf_session_.OnFrameTick(enabled, frame_duration_ns, cpu_tid_registry_);
+    adpf_session_.OnFrameTick(
+        enabled, frame_duration_ns, cpu_tid_registry_,
+        adpf_target_fps_.load(std::memory_order_relaxed));
   }
 
  private:
@@ -787,6 +795,7 @@ class GuestScheduler {
 
   GuestCpuTidRegistry cpu_tid_registry_;
   CpuPerformanceHintSession adpf_session_;
+  std::atomic<uint32_t> adpf_target_fps_{0};
 };
 
 #endif  // !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)

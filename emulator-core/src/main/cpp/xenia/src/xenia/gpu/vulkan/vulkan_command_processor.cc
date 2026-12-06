@@ -44,7 +44,9 @@
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/threading.h"
 #include "xenia/base/xxhash.h"
+#include "xenia/cpu/cpu_flags.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/gpu_live_options.h"
@@ -65,6 +67,7 @@
 #include "xenia/gpu/vulkan/vulkan_zpd_query_pool.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/ui/vulkan/vulkan_instance.h"
@@ -1669,6 +1672,20 @@ bool VulkanCommandProcessor::SetupContext() {
   guest_vblank_pull_enabled_ = cvars::zerofg_guest_vblank_pull;
   guest_pacing_live_ = &xe::ui::vulkan::ZeroFGGuestPacingLive();
 
+#if defined(__ANDROID__)
+  // Pin the GPU Commands thread in GuestScheduler's ADPF hint session so it
+  // stays off little cores under heavy CPU/GPU load (BUG-16).
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    const int32_t gpu_tid =
+        static_cast<int32_t>(xe::threading::current_thread_system_id());
+    if (gpu_tid > 0) {
+      gpu_commands_adpf_tid_ = gpu_tid;
+      kernel_state_->guest_scheduler()->cpu_tid_registry().RegisterPinnedTid(
+          gpu_tid);
+    }
+  }
+#endif
+
   // Check if debug markers should be enabled (CVAR or RenderDoc detection).
   UpdateDebugMarkersEnabled();
   if (debug_markers_enabled_) {
@@ -3268,6 +3285,14 @@ void VulkanCommandProcessor::OnResume() {
 }
 
 void VulkanCommandProcessor::ShutdownContext() {
+#if defined(__ANDROID__)
+  if (gpu_commands_adpf_tid_ > 0 && kernel_state_ &&
+      kernel_state_->guest_scheduler()) {
+    kernel_state_->guest_scheduler()->cpu_tid_registry().UnregisterTid(
+        gpu_commands_adpf_tid_);
+  }
+  gpu_commands_adpf_tid_ = 0;
+#endif
   AwaitAllQueueOperationsCompletion();
   DrainSubmitWorker();
   StopSubmitWorker();
@@ -5084,6 +5109,32 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   PollDebugPropertyOverrides(*this);
   PollFrameDump();
   ReassertGpuPowerControlIfDue();
+
+#if defined(__ANDROID__)
+  // Publish the effective frame-cap deadline and keep GPU Commands pinned
+  // before CommandProcessor::FrameHintEndFrame() runs (BUG-16).
+  if (kernel_state_ && kernel_state_->guest_scheduler() &&
+      __atomic_load_n(&cvars::adpf_cpu_performance_hint, __ATOMIC_RELAXED)) {
+    auto* guest_scheduler = kernel_state_->guest_scheduler();
+    if (gpu_commands_adpf_tid_ <= 0) {
+      gpu_commands_adpf_tid_ =
+          static_cast<int32_t>(xe::threading::current_thread_system_id());
+    }
+    if (gpu_commands_adpf_tid_ > 0) {
+      guest_scheduler->cpu_tid_registry().RegisterPinnedTid(
+          gpu_commands_adpf_tid_);
+    }
+    const uint32_t active_zerofg_fps =
+        (guest_pacing_live_ &&
+         guest_pacing_live_->load(std::memory_order_relaxed))
+            ? cvars::zerofg_fps_limit
+            : 0u;
+    guest_scheduler->SetAdpfTargetFps(
+        xe::kernel::ComputeEffectiveAdpfTargetFps(
+            cvars::framerate_limit, active_zerofg_fps, GetGuestVblankRateHz(),
+            cvars::guest_display_refresh_cap));
+  }
+#endif
 
   if (cvars::vulkan_auto_vrs_thermal) {
     const uint64_t now_ms = Clock::QueryHostUptimeMillis();

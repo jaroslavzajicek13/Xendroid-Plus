@@ -228,7 +228,7 @@ class SettingsSchemaTest {
         }
         assertWave2Bool("GPU|vulkan_defer_resolve_clears", true)
         assertWave2Bool("GPU|vulkan_auto_vrs_thermal", false)
-        assertWave2Bool("CPU|adpf_cpu_performance_hint", false)
+        assertWave2Bool("CPU|adpf_cpu_performance_hint", true)
         assertNull(SettingsSchema.byKey["Kernel|kernel_delay0_backoff"])
     }
 

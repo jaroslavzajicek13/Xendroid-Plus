@@ -2189,6 +2189,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // The first submission after the GPU was last awaited until it had nothing
   // left to do (vulkan_drained_submission_draws).
   uint64_t drained_submission_ = 0;
+  // Host TID of the GPU Commands thread registered as pinned in
+  // GuestScheduler's ADPF boost session on Android (BUG-16).
+  int32_t gpu_commands_adpf_tid_ = 0;
   VkBuffer frame_timestamp_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory frame_timestamp_buffer_memory_ = VK_NULL_HANDLE;
   VkDeviceSize frame_timestamp_buffer_size_ = 0;
