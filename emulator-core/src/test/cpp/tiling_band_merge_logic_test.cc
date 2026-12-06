@@ -154,6 +154,7 @@ struct SimHarness {
     bool participates = false;
     bool per_band_only = false;
     bool from_later_band = false;
+    DeferredKind deferred_kind = DeferredKind::kNone;
     uint32_t physical_band = 0;
     uint32_t y_offset = 0;
   };
@@ -169,19 +170,32 @@ struct SimHarness {
       return out;
     }
     const DrawEvalResult eval = state.EvaluateDraw(in);
+    out.deferred_kind = eval.deferred_kind;
     if (eval.status == DrawEvalStatus::kDisable) {
       state.merge_ok = false;
       return out;
     }
     if (eval.status == DrawEvalStatus::kDefer) {
-      if (state.band_rows > 0u && state.active_y_offset == 0u &&
-          state.band0_resolved_target_count > 0u &&
+      if (eval.deferred_kind == DeferredKind::kUnboundedBand0 &&
+          state.band_rows > 0u && state.band0_resolved_target_count > 0u &&
           state.ClassifyBand0PostResolveDraw(
               0u, touches_depth, modifies_depth, depth_base,
               color_write_slot_mask, color_bases,
               /*allow_record_per_band=*/false) ==
               Band0PostResolveAction::kDisableMerge) {
         state.merge_ok = false;
+      } else if (eval.deferred_kind == DeferredKind::kUnboundedLaterBand &&
+                 state.band_rows > 0u &&
+                 state.band0_resolved_target_count > 0u &&
+                 state.ClassifyBand0PostResolveDraw(
+                     0u, touches_depth, modifies_depth, depth_base,
+                     color_write_slot_mask, color_bases,
+                     /*allow_record_per_band=*/false) ==
+                     Band0PostResolveAction::kDisableMerge) {
+        ++stat_draws;
+        ++stat_skipped;
+        out.execute = false;
+        return out;
       }
       return out;
     }
@@ -970,7 +984,7 @@ void TestP01Ac1PostResolvePerBandExecution() {
     ac1.MarkBand0ResolveIfActive(/*is_depth=*/false, kColor0Base);
     TBM2_CHECK(ac1.state.IsBand0ResolvedTarget(false, kColor0Base));
     // D 1720: deferred 4xMSAA ws=8192x8192 stencilzpass=kReplace on depth@0 ->
-    // disables merge immediately!
+    // kUnboundedBand0 + kDisableMerge disables merge immediately!
     DrawEvalInput d1720_in = MakeDraw(0u, 8192u, 0);
     d1720_in.msaa_samples = 2u;
     d1720_in.surface_pitch = 640u;
@@ -978,7 +992,9 @@ void TestP01Ac1PostResolvePerBandExecution() {
                                      ac1_d1720.touches_depth,
                                      ac1_d1720.modifies_depth, kDepthBase, 0u,
                                      kColorBases);
-    TBM2_CHECK(d1720.execute && !d1720.participates && !ac1.state.merge_ok);
+    TBM2_CHECK(d1720.execute && !d1720.participates &&
+               d1720.deferred_kind == DeferredKind::kUnboundedBand0 &&
+               !ac1.state.merge_ok);
     TBM2_CHECK(!ac1.state.is_resolve_active());
     // Band 1: every draw runs natively (execute=true, participates=false) and
     // QueryResolveRows()==0 so R 9 clear & D 2456 stencil clear stay aligned!
@@ -1044,8 +1060,31 @@ void TestP01Ac1PostResolvePerBandExecution() {
     gta.MarkBand0ResolveIfActive(false, 1024u);
     gta.MarkBand0ResolveIfActive(false, 1536u);
 
-    // Band 1 (wo=-256): all 16 scene draws SKIP; D 5356 runs per-band at +256!
-    gta.WriteBinSelectLo(0x2u);
+    // Band 1 (sel=0xC, active_y_offset STILL 0 before D 4216!):
+    // P0-C: D 4215 is a 4xMSAA pitch=640 ws=8192x8192 wo=0 depth clear quad
+    // (depthcontrol=0x76 -> z_write=1 on resolved depth@0). It MUST classify as
+    // kUnboundedLaterBand and SKIP (execute=false) WITHOUT disabling merge_ok,
+    // preserving depth@0 (2xMSAA pitch=1280) ownership for R 15!
+    gta.WriteBinSelectLo(0xCu);
+    DrawEvalInput d4215_in = MakeDraw(0u, 8192u, 0);
+    d4215_in.msaa_samples = 2u;
+    d4215_in.surface_pitch = 640u;
+    const auto d4215 =
+        gta.IssueDraw(0xC0000u - 8u, d4215_in, /*touches_depth=*/true,
+                      /*modifies_depth=*/true, kDepth, 0u, kGbuf);
+    TBM2_CHECK(!d4215.execute && !d4215.participates &&
+               d4215.deferred_kind == DeferredKind::kUnboundedLaterBand &&
+               gta.state.merge_ok);
+    // An unbounded draw in Band 1 targeting an UNRESOLVED RT still executes.
+    const std::array<uint32_t, 4> kUnresolvedColor = {1800u, 0u, 0u, 0u};
+    const auto aux_unbounded =
+        gta.IssueDraw(0xC0000u - 4u, d4215_in, false, false, 999u, 0b0001u,
+                      kUnresolvedColor);
+    TBM2_CHECK(aux_unbounded.execute && !aux_unbounded.participates &&
+               aux_unbounded.deferred_kind ==
+                   DeferredKind::kUnboundedLaterBand &&
+               gta.state.merge_ok);
+    // All 16 scene draws SKIP; D 5356 runs per-band at +256!
     for (uint32_t i = 0; i < 16u; ++i) {
       const auto d = gta.IssueDraw(0xC0000u + i * 8u, MakeDraw(256u, 512u, -256),
                                    true, true, kDepth, 0b0111u, kGbuf);
@@ -1065,8 +1104,16 @@ void TestP01Ac1PostResolvePerBandExecution() {
         AdjustMergedBandScissorY(0, 256u, 256u, 256, 720u, /*expand=*/true);
     TBM2_CHECK(sc3_exp.offset_y == 256 && sc3_exp.extent_height == 464u);
 
-    // Band 2 (wo=-512): all 16 scene draws SKIP; D 6522 runs per-band at +512!
-    gta.WriteBinSelectLo(0x4u);
+    // Band 2 (sel=0x30): D 5381 (4xMSAA ws=8192x8192 depth@0 clear quad) MUST
+    // ALSO classify as kUnboundedLaterBand and SKIP without disabling merge!
+    gta.WriteBinSelectLo(0x30u);
+    const auto d5381 =
+        gta.IssueDraw(0xC0000u - 8u, d4215_in, /*touches_depth=*/true,
+                      /*modifies_depth=*/true, kDepth, 0u, kGbuf);
+    TBM2_CHECK(!d5381.execute && !d5381.participates &&
+               d5381.deferred_kind == DeferredKind::kUnboundedLaterBand &&
+               gta.state.merge_ok);
+    // All 16 scene draws SKIP; D 6522 runs per-band at +512!
     for (uint32_t i = 0; i < 16u; ++i) {
       const auto d = gta.IssueDraw(0xC0000u + i * 8u, MakeDraw(512u, 720u, -512),
                                    true, true, kDepth, 0b0111u, kGbuf);
@@ -1079,7 +1126,32 @@ void TestP01Ac1PostResolvePerBandExecution() {
                d6522.from_later_band && d6522.physical_band == 2u &&
                d6522.y_offset == 512u);
     TBM2_CHECK(gta.QueryResolveRows() == 512u);
-    TBM2_CHECK(gta.stat_skipped == 32u);
+    TBM2_CHECK(gta.stat_skipped == 34u);
+  }
+
+  // 3b) P0-C1: Empty-scissor draw (eff.height == 0) at the very start of Band 1
+  // (while active_y_offset is still 0) MUST return DeferredKind::kNone and
+  // NEVER disable merge_ok or skip!
+  {
+    SimHarness empty_sc;
+    const std::array<uint32_t, 4> kColor = {0x200u, 0u, 0u, 0u};
+    empty_sc.WriteBinSelectLo(0x1u);
+    TBM2_CHECK(empty_sc.IssueDraw(0xD0000u, MakeDraw(0u, 256u, 0), true, true,
+                                  0u, 0b0001u, kColor)
+                   .participates);
+    empty_sc.MarkBand0ResolveIfActive(true, 0u);
+    empty_sc.MarkBand0ResolveIfActive(false, 0x200u);
+    empty_sc.WriteBinSelectLo(0x2u);
+    TBM2_CHECK(empty_sc.state.active_y_offset == 0u);
+    const auto empty_b1 = empty_sc.IssueDraw(
+        0xD0004u, MakeDraw(256u, 256u, -256), true, true, 0u, 0b0001u, kColor);
+    TBM2_CHECK(empty_b1.execute && !empty_b1.participates &&
+               empty_b1.deferred_kind == DeferredKind::kNone &&
+               empty_sc.state.merge_ok);
+    const auto next_b1 = empty_sc.IssueDraw(
+        0xD0000u, MakeDraw(256u, 512u, -256), true, true, 0u, 0b0001u, kColor);
+    TBM2_CHECK(!next_b1.execute && next_b1.physical_band == 1u &&
+               next_b1.y_offset == 256u && empty_sc.state.merge_ok);
   }
 
   // 4) 3-band single-pass regression (Forza Horizon): when Band 0 resolves
@@ -1362,6 +1434,9 @@ void TestSourceContracts(const fs::path& cpp_dir) {
   TBM2_CHECK(cp_cc.find("Band0PostResolveAction::kDisableMerge") !=
              std::string::npos);
   TBM2_CHECK(cp_cc.find("Band0PostResolveAction::kPerBandOnly") !=
+             std::string::npos);
+  TBM2_CHECK(cp_cc.find("DeferredKind::kUnboundedBand0") != std::string::npos);
+  TBM2_CHECK(cp_cc.find("DeferredKind::kUnboundedLaterBand") !=
              std::string::npos);
   TBM2_CHECK(cp_cc.find("ContainsEarlierBand(") != std::string::npos);
   TBM2_CHECK(cp_cc.find("eval_in.msaa_samples =") != std::string::npos);

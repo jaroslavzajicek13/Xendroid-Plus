@@ -1466,16 +1466,36 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   };
 
   if (eval.status == tiling_bands::DrawEvalStatus::kDefer) {
-    // P0-B: A deferred Band 0 draw (e.g. AC1 D 1720 4xMSAA aliased stencil
-    // clear with ws=8192x8192 after R 4/R 5) that mutates a Band-0-resolved
-    // target must disable band merge so Band 1 runs natively.
-    if (tiling_band_state_.band_rows > 0u &&
-        tiling_band_state_.active_y_offset == 0u &&
+    // P0-B / P0-C: Handle unbounded (eff.height >= 720) deferred draws after
+    // Band 0 has resolved targets:
+    // - kUnboundedBand0 (e.g. AC1 D 1720 4xMSAA aliased stencil clear): a real
+    //   mutation of a Band-0-resolved target disables merge cleanly so Band 1
+    //   runs natively.
+    // - kUnboundedLaterBand (e.g. GTA IV D 4215 / D 5381 4xMSAA depth clear
+    //   quads at the start of Band 1/2): skip the aliased clear so merge stays
+    //   active and depth ownership stays on the merged 2xMSAA target for
+    //   R 15 / R 20.
+    // - kNone (empty scissor eff.height == 0, 16x16 dummies, pre-latch):
+    //   execute normally without disabling merge or skipping.
+    if (eval.deferred_kind == tiling_bands::DeferredKind::kUnboundedBand0 &&
+        tiling_band_state_.band_rows > 0u &&
         tiling_band_state_.band0_resolved_target_count > 0u &&
         classify_band0_post_resolve(/*physical_band=*/0u,
                                     /*allow_record_per_band=*/false) ==
             tiling_bands::Band0PostResolveAction::kDisableMerge) {
       DisableTilingBandMerge();
+    } else if (eval.deferred_kind ==
+                   tiling_bands::DeferredKind::kUnboundedLaterBand &&
+               tiling_band_state_.band_rows > 0u &&
+               tiling_band_state_.band0_resolved_target_count > 0u &&
+               classify_band0_post_resolve(/*physical_band=*/0u,
+                                           /*allow_record_per_band=*/false) ==
+                   tiling_bands::Band0PostResolveAction::kDisableMerge) {
+      if (cvars::merge_tiling_bands_log) {
+        ++tiling_band_stat_draws_;
+        ++tiling_band_stat_skipped_;
+      }
+      return false;
     }
     return true;
   }

@@ -319,8 +319,15 @@ struct DrawEvalInput {
   uint32_t merged_height = kMergedTilingBandsHeight;
 };
 
+enum class DeferredKind : uint8_t {
+  kNone,
+  kUnboundedBand0,
+  kUnboundedLaterBand,
+};
+
 struct DrawEvalResult {
   DrawEvalStatus status = DrawEvalStatus::kDefer;
+  DeferredKind deferred_kind = DeferredKind::kNone;
   uint32_t physical_band = 0;
   uint32_t y_offset = 0;
   uint32_t band_rows = 0;
@@ -704,6 +711,13 @@ struct TilingBandSequenceState {
         }
         if (!latched_from_hint && eff.tl_y == 0u &&
             eff.height >= in.merged_height) {
+          if (active_y_offset == 0u &&
+              HasCommonBinBits(current_select, latched_band0_select_mask)) {
+            out.deferred_kind = DeferredKind::kUnboundedBand0;
+          } else if (!HasCommonBinBits(current_select,
+                                       latched_band0_select_mask)) {
+            out.deferred_kind = DeferredKind::kUnboundedLaterBand;
+          }
           return out;
         }
         if (!uses_window_y_offset) {
