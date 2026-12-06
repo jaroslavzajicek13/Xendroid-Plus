@@ -161,8 +161,8 @@ struct NonFiniteAnalyzer {
       case AluVectorOpcode::kFrc: {
         std::array<NonFiniteClass, 4> out{};
         for (uint32_t c = 0; c < 4u; ++c) {
-          out[c] = nonfinite::EvalFrcOrTrig(
-              OperandComp(instr.vector_operands[0], c));
+          out[c] =
+              nonfinite::EvalFrc(OperandComp(instr.vector_operands[0], c));
         }
         return out;
       }
@@ -277,9 +277,11 @@ struct NonFiniteAnalyzer {
         return nonfinite::Join(Operand(op0, 0b0001u), Operand(op0, 0b0010u));
 
       case AluScalarOpcode::kFrcs:
+        return nonfinite::EvalFrc(Operand(op0, 0b0001u));
+
       case AluScalarOpcode::kSin:
       case AluScalarOpcode::kCos:
-        return nonfinite::EvalFrcOrTrig(Operand(op0, 0b0001u));
+        return nonfinite::EvalTrig(Operand(op0, 0b0001u));
 
       case AluScalarOpcode::kTruncs:
       case AluScalarOpcode::kFloors:

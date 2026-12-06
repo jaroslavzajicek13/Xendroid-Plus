@@ -26,10 +26,11 @@ class Shader;
 
 // 2-bit abstract domain per register component (total order, join = max):
 //   kBounded (0): proven finite with |x| <= 1.0 (e.g. literal 0/1 swizzles,
-//                 _sat via GLSLstd450NClamp [0,1], comparisons 0/1, frc/sin/cos
-//                 of finite inputs). Closed under mul (|a*b| <= 1.0); single
-//                 add/sub/mad/dp*/cube of kBounded inputs cannot overflow
-//                 IEEE-754 float32 and yields kFiniteUnbounded.
+//                 _sat via GLSLstd450NClamp [0,1], comparisons 0/1, frc of
+//                 finite inputs, sin/cos of bounded inputs). Closed under mul
+//                 (|a*b| <= 1.0); single add/sub/mad/dp*/cube of kBounded
+//                 inputs cannot overflow IEEE-754 float32 and yields
+//                 kFiniteUnbounded.
 //   kFiniteUnbounded (1): proven finite (not +-Inf / NaN), arbitrary magnitude
 //                         up to FLT_MAX. Safe as a product operand with 0
 //                         (0 * finite == 0 in IEEE-754), but arithmetic ops
@@ -105,11 +106,17 @@ inline constexpr NonFiniteClass EvalCube(NonFiniteClass a, NonFiniteClass b) {
              : NonFiniteClass::kMayBeNonFinite;
 }
 
-// frc(+-Inf) = NaN, sin(+-Inf) = NaN, cos(+-Inf) = NaN; finite inputs map into
-// [-1, 1] (kBounded).
-inline constexpr NonFiniteClass EvalFrcOrTrig(NonFiniteClass a) {
+// frc(+-Inf) = NaN; finite inputs map into [0, 1) (kBounded).
+inline constexpr NonFiniteClass EvalFrc(NonFiniteClass a) {
   return MayBeNonFinite(a) ? NonFiniteClass::kMayBeNonFinite
                            : NonFiniteClass::kBounded;
+}
+
+// sin/cos via GLSLstd450Sin/Cos only guarantee finite range reduction on
+// bounded arguments; mobile SFUs can produce NaN near |x| ~ FLT_MAX.
+inline constexpr NonFiniteClass EvalTrig(NonFiniteClass a) {
+  return a == NonFiniteClass::kBounded ? NonFiniteClass::kBounded
+                                       : NonFiniteClass::kMayBeNonFinite;
 }
 
 // floor/trunc preserve finiteness and keep [-1, 1] within {-1, 0, 1}.
@@ -172,8 +179,11 @@ struct DomainState {
   // Initializes shader entry registers:
   // - Pixel shader: interpolants r0..r(ps_interpolant_count-1) (up to r15)
   //   may arrive non-finite from degenerate triangles / VS RTZ overflow.
-  // - Vertex shader: r0.x holds the vertex index (finite, magnitude may exceed
-  //   1.0 -> kFiniteUnbounded); vertex data arrives via vfetch.
+  // - Vertex shader (including Xenos tessellation domain shaders such as
+  //   kQuadDomainCPIndexed / kTriangleDomain*, which run as kVertex):
+  //   r0.x holds the vertex index and r0.xyz / r1.xyz receive finite
+  //   control-point and patch indices whose magnitude may exceed 1.0
+  //   (kFiniteUnbounded); vertex attributes arrive via vfetch.
   void InitializeForEntry(bool is_pixel_shader,
                           uint32_t ps_interpolant_count =
                               kMaxPsInterpolantRegisters) {
@@ -187,7 +197,8 @@ struct DomainState {
         temps[r] = kAllComponentsMayBeNonFinite;
       }
     } else {
-      SetTempComp(0u, 0u, NonFiniteClass::kFiniteUnbounded);
+      temps[0] = kAllComponentsFiniteUnbounded;
+      temps[1] = kAllComponentsFiniteUnbounded;
     }
   }
 

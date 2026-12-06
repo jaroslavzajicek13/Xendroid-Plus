@@ -727,7 +727,9 @@ void TestBug20SpirvNonFiniteDomainAndQuirks(const fs::path& repo_root) {
   constexpr uint8_t kSwizXYZ0[4] = {0u, 1u, 2u, 4u};
 
   // (a) PS entry initializes interpolants r0..r15 to kMayBeNonFinite; r16..63
-  //     start kBounded. VS entry initializes r0.x to kFiniteUnbounded.
+  //     start kBounded. VS / tessellation domain entry initializes r0..r1
+  //     (vertex index r0.x + control-point/patch indices r0.xyz, r1.xyz) to
+  //     kFiniteUnbounded and r2..63 to kBounded.
   {
     nf::DomainState ps{};
     ps.InitializeForEntry(/*is_pixel_shader=*/true);
@@ -745,12 +747,19 @@ void TestBug20SpirvNonFiniteDomainAndQuirks(const fs::path& repo_root) {
 
     nf::DomainState vs{};
     vs.InitializeForEntry(/*is_pixel_shader=*/false);
-    WAVEA_CHECK(vs.GetTempComp(0u, 0u) == NonFiniteClass::kFiniteUnbounded);
-    WAVEA_CHECK(vs.GetTempComp(0u, 1u) == NonFiniteClass::kBounded);
+    for (uint32_t c = 0u; c < 4u; ++c) {
+      WAVEA_CHECK(vs.GetTempComp(0u, c) == NonFiniteClass::kFiniteUnbounded);
+      WAVEA_CHECK(vs.GetTempComp(1u, c) == NonFiniteClass::kFiniteUnbounded);
+      WAVEA_CHECK(vs.GetTempComp(2u, c) == NonFiniteClass::kBounded);
+    }
     WAVEA_CHECK(!nf::MayBeNonFinite(
-        vs.ReadOperand(true, false, 0u, true, kSwizXYZW, 0b0001u)));
-    // r0.x * r0.x (unbounded * unbounded) overflows to kMayBeNonFinite!
+        vs.ReadOperand(true, false, 0u, true, kSwizXYZW, 0b1111u)));
+    WAVEA_CHECK(!nf::MayBeNonFinite(
+        vs.ReadOperand(true, false, 1u, true, kSwizXYZW, 0b1111u)));
+    // r0.x * r0.x and domain-shader r0.z * r1.x overflow to kMayBeNonFinite!
     WAVEA_CHECK(nf::EvalMul(vs.GetTempComp(0u, 0u), vs.GetTempComp(0u, 0u)) ==
+                NonFiniteClass::kMayBeNonFinite);
+    WAVEA_CHECK(nf::EvalMul(vs.GetTempComp(0u, 2u), vs.GetTempComp(1u, 0u)) ==
                 NonFiniteClass::kMayBeNonFinite);
   }
 
@@ -822,12 +831,20 @@ void TestBug20SpirvNonFiniteDomainAndQuirks(const fs::path& repo_root) {
               NonFiniteClass::kFiniteUnbounded);
   WAVEA_CHECK(nf::EvalExp(NonFiniteClass::kFiniteUnbounded) ==
               NonFiniteClass::kMayBeNonFinite);
-  // frc/sin/cos of +-Inf is NaN; of finite inputs is in [-1, 1] (kBounded).
-  WAVEA_CHECK(nf::EvalFrcOrTrig(NonFiniteClass::kBounded) ==
+  // frc(+-Inf) = NaN; finite inputs map into [0, 1) (kBounded).
+  WAVEA_CHECK(nf::EvalFrc(NonFiniteClass::kBounded) ==
               NonFiniteClass::kBounded);
-  WAVEA_CHECK(nf::EvalFrcOrTrig(NonFiniteClass::kFiniteUnbounded) ==
+  WAVEA_CHECK(nf::EvalFrc(NonFiniteClass::kFiniteUnbounded) ==
               NonFiniteClass::kBounded);
-  WAVEA_CHECK(nf::EvalFrcOrTrig(NonFiniteClass::kMayBeNonFinite) ==
+  WAVEA_CHECK(nf::EvalFrc(NonFiniteClass::kMayBeNonFinite) ==
+              NonFiniteClass::kMayBeNonFinite);
+  // sin/cos only preserve kBounded on bounded inputs (unbounded |x|~FLT_MAX
+  // can produce NaN on mobile SFU range reduction -> kMayBeNonFinite).
+  WAVEA_CHECK(nf::EvalTrig(NonFiniteClass::kBounded) ==
+              NonFiniteClass::kBounded);
+  WAVEA_CHECK(nf::EvalTrig(NonFiniteClass::kFiniteUnbounded) ==
+              NonFiniteClass::kMayBeNonFinite);
+  WAVEA_CHECK(nf::EvalTrig(NonFiniteClass::kMayBeNonFinite) ==
               NonFiniteClass::kMayBeNonFinite);
   WAVEA_CHECK(nf::EvalFloorOrTrunc(NonFiniteClass::kFiniteUnbounded) ==
               NonFiniteClass::kFiniteUnbounded);
@@ -883,6 +900,8 @@ void TestBug20SpirvNonFiniteDomainAndQuirks(const fs::path& repo_root) {
   WAVEA_CHECK(nf_cc.find("InitializeForEntry(is_pixel_shader,") !=
               std::string::npos);
   WAVEA_CHECK(nf_cc.find("case AluScalarOpcode::kRcpf:") != std::string::npos);
+  WAVEA_CHECK(nf_cc.find("nonfinite::EvalFrc(") != std::string::npos);
+  WAVEA_CHECK(nf_cc.find("nonfinite::EvalTrig(") != std::string::npos);
   WAVEA_CHECK(nf_cc.find("if ((sequence & 1) || address >= address_count)") ==
               std::string::npos);
 
