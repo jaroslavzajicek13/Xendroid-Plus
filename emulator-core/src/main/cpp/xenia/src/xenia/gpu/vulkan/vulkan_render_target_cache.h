@@ -14,6 +14,7 @@
 #include <climits>
 #include <cstdint>
 
+#include "xenia/gpu/tiling_band_merge_logic.h"
 #include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
 
 namespace xe {
@@ -745,28 +746,30 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   }
 
   // merge_tiling_bands (CommandProcessor::OnBinSelectWritten): the
-  // multisampled render targets the first band draws into, and the rows of the
-  // band being resolved below the first one - the resolves read them there.
-  void ResetTilingBandRenderTargets() {
-    tiling_band_color_key_ = 0;
-    tiling_band_depth_key_ = 0;
-  }
+  // multisampled render targets (depth + up to 4 color MRTs) the first band
+  // draws into, and the rows of the band being resolved below the first one -
+  // the resolves read them there.
+  void ResetTilingBandRenderTargets() { tiling_band_targets_.Reset(); }
   void SetTilingBandResolveRows(uint32_t rows) {
     tiling_band_resolve_rows_ = rows;
   }
+  // Returns whether the last Update()'s bound depth or color0..3 targets match
+  // any tracked tiling-band render target (used while paused on UINT64_MAX).
+  bool IsLastUpdateDrawingIntoTilingBandTargets() const;
   // For the draw just updated: while drawing the first band, records its
-  // multisampled render targets not recorded yet (returned - 1 color, 2 depth -
-  // to be replicated before the draw, unless the draw replaces all of their
-  // screen); whether it draws into the recorded ones.
+  // multisampled render targets not recorded yet (returns a 5-bit mask:
+  // bit 0 = depth rts[0], bits 1..4 = color0..3 rts[1..4] to be replicated
+  // before the draw, unless the draw replaces all of their screen); sets
+  // |into_band_targets_out| when drawing into any recorded target.
   uint32_t NoteTilingBandDraw(bool first_band,
                               reg::RB_DEPTHCONTROL normalized_depth_control,
                               uint32_t normalized_color_mask,
                               const Shader& vertex_shader,
                               bool& into_band_targets_out);
   // Copies the first band_rows rows of the render targets of the last update
-  // (1 color, 2 depth) into the rows below them - each band starts with what
-  // the first one starts with. Records the barriers and the copies, ending the
-  // render pass.
+  // (bit 0 = depth, bits 1..4 = color0..3) into the rows below them - each band
+  // starts with what the first one starts with. Records the barriers and the
+  // copies, ending the render pass.
   void ReplicateTilingBandRows(uint32_t render_targets, uint32_t band_rows);
   VkRenderPass last_update_render_pass() const {
     return last_update_render_pass_;
@@ -1164,12 +1167,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // pass.
   RenderPassKey last_update_render_pass_key_;
 
-  // merge_tiling_bands.
+  // merge_tiling_bands (BUG-07: depth + all 4 color MRTs).
   uint32_t GetTilingBandSourceTileOffset(RenderTargetKey key) const;
   void ReplicateTilingBandRenderTargetRows(RenderTarget* render_target,
                                            uint32_t band_rows);
-  uint32_t tiling_band_color_key_ = 0;
-  uint32_t tiling_band_depth_key_ = 0;
+  tiling_bands::TilingBandTargetTracker tiling_band_targets_;
   uint32_t tiling_band_resolve_rows_ = 0;
   VkRenderPass last_update_render_pass_ = VK_NULL_HANDLE;
   // The pitch is not used on the fragment shader interlock path.

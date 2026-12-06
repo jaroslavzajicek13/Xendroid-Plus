@@ -1,0 +1,976 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Unit & source-contract tests for merge_tiling_bands fixes (v0.5.1 Wave B):
+// - BUG-05: Asymmetric 2-band splits (Fable II 576+144, AC1 384+336, GoW1
+//   512+208), rejection of >= 720 / tiny / unaligned heights, and per-band
+//   bounds validation + scissor clamping.
+// - BUG-06: Lazy band-row latch (deferring preliminary 8192x8192 clears, 720p
+//   Z-prepasses, 16x16 dummy flush draws, 1x MSAA passes, empty clipped
+//   scissors), screen_scissor / RT-hint / -window_y_offset / VPORT_YOFFSET
+//   fallbacks, non-destructive UINT64_MAX/0xFFFFFFFF pause across inter-band
+//   resolves, Fable II nested bin_select mapping onto 2 physical Y strips
+//   (0 and 576) via -window_y_offset, and Forza Horizon / FH2 regression
+//   (first_band + call_sites + outermost pending_call_depth).
+// - BUG-07: Full 4-MRT color0..3 + depth tracking (5-bit replicate mask and
+//   GetTilingBandSourceTileOffset per slot, slot rebinding without duplicate).
+// - BUG-08: 64-bit bin_select (bits 32..63 preserved), atomic lazy commit of
+//   PM4_SET_BIN_SELECT_LO + PM4_SET_BIN_SELECT_HI, RoF unpredicated no-op, and
+//   production source contracts (including BUG-02 VCP cross-hooks).
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "xenia/gpu/tiling_band_draw_set.h"
+#include "xenia/gpu/tiling_band_merge_logic.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace xe::gpu;
+using namespace xe::gpu::tiling_bands;
+using InsertResult = TilingBandDrawSet::InsertResult;
+
+#define TBM2_CHECK(cond)                                                \
+  do {                                                                  \
+    if (!(cond)) {                                                      \
+      std::fprintf(stderr,                                              \
+                   "tiling_band_merge_logic_test failed (%s:%d): %s\n", \
+                   __FILE__, __LINE__, #cond);                          \
+      std::abort();                                                     \
+    }                                                                   \
+  } while (false)
+
+fs::path ResolveCppDir(int argc, char** argv) {
+  auto is_cpp_dir = [](const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p / "xenia/src/xenia/gpu/command_processor.cc", ec);
+  };
+  if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
+    fs::path arg(argv[1]);
+    if (is_cpp_dir(arg)) {
+      return arg;
+    }
+    if (is_cpp_dir(arg / "emulator-core/src/main/cpp")) {
+      return arg / "emulator-core/src/main/cpp";
+    }
+  }
+  fs::path cur = fs::current_path();
+  for (int depth = 0; depth < 8; ++depth) {
+    if (is_cpp_dir(cur)) {
+      return cur;
+    }
+    if (is_cpp_dir(cur / "emulator-core/src/main/cpp")) {
+      return cur / "emulator-core/src/main/cpp";
+    }
+    if (!cur.has_parent_path() || cur.parent_path() == cur) {
+      break;
+    }
+    cur = cur.parent_path();
+  }
+  std::fprintf(stderr, "Could not locate emulator-core/src/main/cpp\n");
+  std::abort();
+}
+
+std::string ReadNormalizedFile(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  TBM2_CHECK(in.good());
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string raw = ss.str();
+  std::string out;
+  out.reserve(raw.size());
+  for (char c : raw) {
+    if (c != '\r') {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+std::string ExtractFunctionBody(const std::string& src,
+                                const std::string& signature) {
+  const size_t pos = src.find(signature);
+  TBM2_CHECK(pos != std::string::npos);
+  const size_t end = src.find("\n}", pos);
+  TBM2_CHECK(end != std::string::npos);
+  return src.substr(pos, end - pos + 2);
+}
+
+// Mirrors CommandProcessor::PrepareTilingBandDraw() call-site hashing & dedup.
+struct SimHarness {
+  TilingBandSequenceState state;
+  TilingBandDrawSet draws;
+  uint64_t bin_select = UINT64_C(0xFFFFFFFF);
+  bool merge_enabled = true;
+  bool call_sites_enabled = true;
+  uint32_t ib_call_depth = 0;
+  std::array<uint32_t, 16> ib_call_sites{};
+  uint32_t stat_draws = 0;
+  uint32_t stat_skipped = 0;
+
+  void WriteBinSelectLo(uint32_t lo) {
+    bin_select = (bin_select & UINT64_C(0xFFFFFFFF00000000)) | lo;
+    OnBinSelectWritten();
+  }
+  void WriteBinSelectHi(uint32_t hi) {
+    bin_select =
+        (bin_select & UINT64_C(0xFFFFFFFF)) | (uint64_t(hi) << 32);
+    OnBinSelectWritten();
+  }
+  void WriteBinSelect64(uint64_t val) {
+    bin_select = val;
+    OnBinSelectWritten();
+  }
+  void OnBinSelectWritten() {
+    if (!merge_enabled) {
+      state.EndSequence(/*reset_learned_hint=*/true);
+      draws.Clear();
+      return;
+    }
+    state.MarkBinSelectDirty(ib_call_depth, bin_select);
+  }
+  BinSelectAction CommitIfDirty() {
+    if (!state.select_dirty) {
+      return BinSelectAction::kNone;
+    }
+    const auto action = state.CommitBinSelect(bin_select, merge_enabled);
+    if (action == BinSelectAction::kStartedNewSequence ||
+        action == BinSelectAction::kEndedSequence) {
+      draws.Clear();
+      stat_draws = 0;
+      stat_skipped = 0;
+    }
+    return action;
+  }
+
+  struct DrawOutcome {
+    bool execute = true;
+    bool participates = false;
+    bool from_later_band = false;
+    uint32_t physical_band = 0;
+    uint32_t y_offset = 0;
+  };
+
+  DrawOutcome IssueDraw(uint32_t guest_post_addr, const DrawEvalInput& in) {
+    DrawOutcome out{};
+    CommitIfDirty();
+    if (!state.is_active()) {
+      return out;
+    }
+    const DrawEvalResult eval = state.EvaluateDraw(in);
+    if (eval.status != DrawEvalStatus::kParticipate) {
+      return out;
+    }
+    uint64_t key = guest_post_addr;
+    if (call_sites_enabled) {
+      const uint32_t depth = std::min<uint32_t>(ib_call_depth, 16u);
+      for (uint32_t i = state.call_depth + 1u; i < depth; ++i) {
+        key = ((key ^ ib_call_sites[i]) * UINT64_C(0x9E3779B97F4A7C15)) |
+              (UINT64_C(1) << 63);
+      }
+    }
+    ++stat_draws;
+    const InsertResult res = draws.Insert(key, eval.physical_band);
+    if (res == InsertResult::kEarlierBand) {
+      ++stat_skipped;
+      out.execute = false;
+      out.physical_band = eval.physical_band;
+      out.y_offset = eval.y_offset;
+      return out;
+    }
+    out.execute = true;
+    out.participates = true;
+    out.from_later_band = eval.physical_band > 0u;
+    out.physical_band = eval.physical_band;
+    out.y_offset = eval.y_offset;
+    return out;
+  }
+
+  uint32_t QueryResolveRows() {
+    CommitIfDirty();
+    if (state.is_resolve_active() && state.band_rows > 0u &&
+        state.active_y_offset > 0u &&
+        state.active_y_offset < kMergedTilingBandsHeight) {
+      return state.active_y_offset;
+    }
+    return 0u;
+  }
+
+  void EndFrame() {
+    state.EndSequence(/*reset_learned_hint=*/false);
+    draws.Clear();
+  }
+};
+
+DrawEvalInput MakeDraw(uint32_t ws_tl_y, uint32_t ws_br_y, int32_t wo_y,
+                       bool msaa = true, bool wo_disable = false,
+                       uint32_t ss_tl_y = 0u, uint32_t ss_br_y = 8192u,
+                       float vp_scale = -360.0f, float vp_offset = 360.0f) {
+  DrawEvalInput in{};
+  in.window_scissor_tl_y = ws_tl_y;
+  in.window_scissor_br_y = ws_br_y;
+  in.window_offset_disable = wo_disable;
+  in.window_y_offset = wo_y;
+  in.screen_scissor_tl_y = ss_tl_y;
+  in.screen_scissor_br_y = ss_br_y;
+  in.vport_y_scale = vp_scale;
+  in.vport_y_offset = vp_offset;
+  in.is_multisampled = msaa;
+  return in;
+}
+
+void TestBug05AsymmetricBandsAndBounds() {
+  // Asymmetric 2-band splits previously rejected by rows * 2 > 720.
+  TBM2_CHECK(IsValidTilingBandRows(576u));  // Fable II 576+144
+  TBM2_CHECK(IsValidTilingBandRows(384u));  // AC1 384+336
+  TBM2_CHECK(IsValidTilingBandRows(512u));  // GoW1 512+208
+  TBM2_CHECK(IsValidTilingBandRows(256u));  // GTA IV 256+256+208
+  TBM2_CHECK(IsValidTilingBandRows(360u));  // Forza 360+360
+  TBM2_CHECK(IsValidTilingBandRows(240u));  // 240+240+240
+  TBM2_CHECK(IsValidTilingBandRows(192u));  // 192+192+192+144
+  TBM2_CHECK(IsValidTilingBandRows(144u));
+  TBM2_CHECK(IsValidTilingBandRows(32u));   // Minimum valid band height
+  TBM2_CHECK(IsValidTilingBandRows(712u));  // Max aligned < 720
+
+  // Rejected values: >= 720, zero, tiny dummy flushes (< 32), unaligned.
+  TBM2_CHECK(!IsValidTilingBandRows(0u));
+  TBM2_CHECK(!IsValidTilingBandRows(8u));
+  TBM2_CHECK(!IsValidTilingBandRows(16u));  // 16x16 dummy flush
+  TBM2_CHECK(!IsValidTilingBandRows(24u));
+  TBM2_CHECK(!IsValidTilingBandRows(255u));
+  TBM2_CHECK(!IsValidTilingBandRows(300u));
+  TBM2_CHECK(!IsValidTilingBandRows(575u));
+  TBM2_CHECK(!IsValidTilingBandRows(720u));
+  TBM2_CHECK(!IsValidTilingBandRows(728u));
+  TBM2_CHECK(!IsValidTilingBandRows(1080u));
+  TBM2_CHECK(!IsValidTilingBandRows(8192u));
+
+  // Per-band bounds validation.
+  TBM2_CHECK(IsBandYOffsetInBounds(0u, 576u, 0u, 576u));
+  TBM2_CHECK(IsBandYOffsetInBounds(576u, 576u, 0u, 144u));   // Fable II
+  TBM2_CHECK(IsBandYOffsetInBounds(384u, 384u, 0u, 336u));   // AC1
+  TBM2_CHECK(IsBandYOffsetInBounds(512u, 512u, 0u, 208u));   // GoW1
+  TBM2_CHECK(IsBandYOffsetInBounds(256u, 256u, 0u, 256u));   // GTA IV B1
+  TBM2_CHECK(IsBandYOffsetInBounds(512u, 256u, 0u, 208u));   // GTA IV B2
+  TBM2_CHECK(IsBandYOffsetInBounds(576u, 576u, 16u, 64u));   // Sub-band
+  TBM2_CHECK(IsBandYOffsetInBounds(512u, 256u, 0u, 8192u));  // Unbounded
+
+  // Out-of-bounds / 1080p / unaligned rejections.
+  TBM2_CHECK(!IsBandYOffsetInBounds(720u, 256u, 0u, 144u));
+  TBM2_CHECK(!IsBandYOffsetInBounds(768u, 256u, 0u, 144u));
+  TBM2_CHECK(!IsBandYOffsetInBounds(252u, 256u, 0u, 200u));
+  TBM2_CHECK(!IsBandYOffsetInBounds(576u, 576u, 0u, 504u));  // 1080p 576+504
+  TBM2_CHECK(!IsBandYOffsetInBounds(512u, 256u, 0u, 256u));  // 512+256=768>720
+  TBM2_CHECK(!IsBandYOffsetInBounds(576u, 576u, 100u, 64u)); // 740>720
+
+  // Scissor adjustment & clamping.
+  {
+    const auto s0 = AdjustMergedBandScissorY(0, 576u, 576u, 0);
+    TBM2_CHECK(s0.offset_y == 0 && s0.extent_height == 720u);
+    const auto s1 = AdjustMergedBandScissorY(0, 256u, 256u, 256);
+    TBM2_CHECK(s1.offset_y == 256 && s1.extent_height == 464u);
+    const auto sf = AdjustMergedBandScissorY(0, 144u, 576u, 576);
+    TBM2_CHECK(sf.offset_y == 576 && sf.extent_height == 144u);
+    const auto sg = AdjustMergedBandScissorY(0, 208u, 512u, 512);
+    TBM2_CHECK(sg.offset_y == 512 && sg.extent_height == 208u);
+    const auto sa = AdjustMergedBandScissorY(0, 336u, 384u, 384);
+    TBM2_CHECK(sa.offset_y == 384 && sa.extent_height == 336u);
+    const auto sc = AdjustMergedBandScissorY(20, 200u, 576u, 576);
+    TBM2_CHECK(sc.offset_y == 596 && sc.extent_height == 124u);
+  }
+}
+
+void TestBug06GtaIvAc1Gow1LazyLatch() {
+  // GTA IV: 3 bands (256+256+208), draw #0 with ws=8192x8192 + 1170 scene draws
+  // per band under sel=80000003, C, 30 -> 2,340 skipped draws!
+  {
+    SimHarness sim;
+    constexpr uint32_t kSceneDraws = 1170u;
+
+    // Band 0 (sel=80000003)
+    sim.WriteBinSelectLo(0x80000003u);
+    // Draw #0: 4xMSAA aliased clear with ws=8192x8192 (must defer, NOT disable!)
+    const auto clr0 = sim.IssueDraw(0x10000000u, MakeDraw(0u, 8192u, 0));
+    TBM2_CHECK(clr0.execute && !clr0.participates);
+    TBM2_CHECK(sim.state.merge_ok && sim.state.band_rows == 0u);
+    // Dummy 16x16 flush draw (must also defer!)
+    const auto dum0 = sim.IssueDraw(0x10000010u, MakeDraw(0u, 16u, 0));
+    TBM2_CHECK(dum0.execute && !dum0.participates);
+    TBM2_CHECK(sim.state.merge_ok && sim.state.band_rows == 0u);
+    // 1170 real scene draws with ws=(0,0)-(1280,256)
+    for (uint32_t i = 0; i < kSceneDraws; ++i) {
+      const auto d =
+          sim.IssueDraw(0x1FA50000u + i * 16u, MakeDraw(0u, 256u, 0));
+      TBM2_CHECK(d.execute && d.participates && !d.from_later_band);
+      TBM2_CHECK(d.physical_band == 0u && d.y_offset == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 256u);
+    TBM2_CHECK(sim.QueryResolveRows() == 0u);
+
+    // Band 1 (sel=C, wo=-256)
+    sim.WriteBinSelectLo(0xCu);
+    const auto clr1 = sim.IssueDraw(0x10001000u, MakeDraw(0u, 8192u, 0));
+    TBM2_CHECK(clr1.execute && !clr1.participates);
+    for (uint32_t i = 0; i < kSceneDraws; ++i) {
+      const auto d =
+          sim.IssueDraw(0x1FA50000u + i * 16u, MakeDraw(256u, 512u, -256));
+      TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 256u);
+    }
+    // Even with 100% of Band 1 scene draws skipped, resolve offset MUST be 256!
+    TBM2_CHECK(sim.QueryResolveRows() == 256u);
+
+    // Band 2 (sel=30, wo=-512, height=208 -> 512+208=720)
+    sim.WriteBinSelectLo(0x30u);
+    const auto clr2 = sim.IssueDraw(0x10002000u, MakeDraw(0u, 8192u, 0));
+    TBM2_CHECK(clr2.execute && !clr2.participates);
+    for (uint32_t i = 0; i < kSceneDraws; ++i) {
+      const auto d =
+          sim.IssueDraw(0x1FA50000u + i * 16u, MakeDraw(512u, 720u, -512));
+      TBM2_CHECK(!d.execute && d.physical_band == 2u && d.y_offset == 512u);
+    }
+    TBM2_CHECK(sim.QueryResolveRows() == 512u);
+    TBM2_CHECK(sim.stat_skipped == kSceneDraws * 2u);  // 2,340 skipped!
+    TBM2_CHECK(sim.state.physical_y_count == 3u);
+  }
+
+  // AC1 (384+336) with repeated sel=80000003 writes inside Band 0.
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x80000003u);
+    TBM2_CHECK(!sim.IssueDraw(0x2000u, MakeDraw(0u, 8192u, 0)).participates);
+    sim.WriteBinSelectLo(0x80000003u);  // Redundant write
+    const auto b0 = sim.IssueDraw(0x2100u, MakeDraw(0u, 384u, 0));
+    TBM2_CHECK(b0.execute && b0.participates && sim.state.band_rows == 384u);
+    sim.WriteBinSelectLo(0xCu);
+    TBM2_CHECK(!sim.IssueDraw(0x2200u, MakeDraw(0u, 8192u, 0)).participates);
+    const auto b1 = sim.IssueDraw(0x2100u, MakeDraw(384u, 720u, -384));
+    TBM2_CHECK(!b1.execute && b1.physical_band == 1u && b1.y_offset == 384u);
+    TBM2_CHECK(sim.QueryResolveRows() == 384u);
+  }
+
+  // GoW1 (512+208).
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x80000003u);
+    TBM2_CHECK(!sim.IssueDraw(0x3000u, MakeDraw(0u, 8192u, 0)).participates);
+    const auto b0 = sim.IssueDraw(0x3100u, MakeDraw(0u, 512u, 0));
+    TBM2_CHECK(b0.execute && b0.participates && sim.state.band_rows == 512u);
+    sim.WriteBinSelectLo(0xCu);
+    const auto b1 = sim.IssueDraw(0x3100u, MakeDraw(512u, 720u, -512));
+    TBM2_CHECK(!b1.execute && b1.physical_band == 1u && b1.y_offset == 512u);
+    TBM2_CHECK(sim.QueryResolveRows() == 512u);
+  }
+}
+
+void TestBug06FallbacksAndEdgeCases() {
+  // 1. screen_scissor fallback when window_scissor is unbounded 8192x8192.
+  {
+    BandLatchInput in{};
+    in.window_scissor_tl_y = 0u;
+    in.window_scissor_br_y = 8192u;
+    in.screen_scissor_tl_y = 0u;
+    in.screen_scissor_br_y = 256u;
+    uint32_t rows = 0u;
+    TBM2_CHECK(TryLatchTilingBandRows(in, rows) ==
+               BandLatchStatus::kLatchedFromScissor);
+    TBM2_CHECK(rows == 256u);
+  }
+
+  // 2. rt_allocated_height_hint fallback when both scissors are >= 720,
+  //    but NOT triggered on 16x16 dummy draws.
+  {
+    BandLatchInput in{};
+    in.window_scissor_tl_y = 0u;
+    in.window_scissor_br_y = 8192u;
+    in.screen_scissor_tl_y = 0u;
+    in.screen_scissor_br_y = 8192u;
+    in.rt_allocated_height_hint = 384u;
+    uint32_t rows = 0u;
+    TBM2_CHECK(TryLatchTilingBandRows(in, rows) ==
+               BandLatchStatus::kLatchedFromRtHint);
+    TBM2_CHECK(rows == 384u);
+
+    in.window_scissor_br_y = 16u;
+    TBM2_CHECK(TryLatchTilingBandRows(in, rows) == BandLatchStatus::kDefer);
+    TBM2_CHECK(rows == 0u);
+  }
+
+  // 3. Resolution scale != 1x disables merge.
+  {
+    BandLatchInput in{};
+    in.window_scissor_br_y = 256u;
+    in.draw_scale_x = 2u;
+    uint32_t rows = 0u;
+    TBM2_CHECK(TryLatchTilingBandRows(in, rows) == BandLatchStatus::kDisable);
+  }
+
+  // 4. -window_y_offset fallback across frames when ALL Band 0 draws leave
+  //    scissors at 8192x8192.
+  {
+    SimHarness sim;
+    // Frame 0: Band 0 unbounded -> Band 1 reveals wo=-256 -> safely disables
+    // frame 0 while learning hint=256.
+    sim.WriteBinSelectLo(0x1u);
+    TBM2_CHECK(!sim.IssueDraw(0x4000u, MakeDraw(0u, 8192u, 0)).participates);
+    sim.WriteBinSelectLo(0x2u);
+    const auto f0_b1 = sim.IssueDraw(0x4000u, MakeDraw(0u, 8192u, -256));
+    TBM2_CHECK(f0_b1.execute && !f0_b1.participates);
+    TBM2_CHECK(!sim.state.merge_ok);
+    TBM2_CHECK(sim.state.learned_band_rows_hint == 256u);
+    sim.EndFrame();
+    TBM2_CHECK(sim.state.learned_band_rows_hint == 256u);
+
+    // Frame 1: Band 0 latches 256 from learned hint and merges Band 1 cleanly!
+    sim.WriteBinSelectLo(0x1u);
+    const auto f1_b0 = sim.IssueDraw(0x4000u, MakeDraw(0u, 8192u, 0));
+    TBM2_CHECK(f1_b0.execute && f1_b0.participates &&
+               sim.state.band_rows == 256u);
+    sim.WriteBinSelectLo(0x2u);
+    const auto f1_b1 = sim.IssueDraw(0x4000u, MakeDraw(0u, 8192u, -256));
+    TBM2_CHECK(!f1_b1.execute && f1_b1.physical_band == 1u &&
+               f1_b1.y_offset == 256u);
+    TBM2_CHECK(sim.QueryResolveRows() == 256u);
+  }
+
+  // 5. Empty clipped scissor in Band 0 defers so visible Band 1 draw runs.
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x1u);
+    TBM2_CHECK(sim.IssueDraw(0x5000u, MakeDraw(0u, 256u, 0)).participates);
+    // Culled sub-scissor [300, 400) against screen_scissor [0, 256) -> empty!
+    const auto culled =
+        sim.IssueDraw(0x5010u, MakeDraw(300u, 400u, 0, true, false, 0u, 256u));
+    TBM2_CHECK(culled.execute && !culled.participates);
+    sim.WriteBinSelectLo(0x2u);
+    const auto vis = sim.IssueDraw(
+        0x5010u, MakeDraw(300u, 400u, -256, true, false, 0u, 256u));
+    TBM2_CHECK(vis.execute && vis.participates && vis.from_later_band &&
+               vis.y_offset == 256u);
+  }
+
+  // 6. PA_CL_VPORT_YOFFSET fallback + NaN safety.
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x1u);
+    TBM2_CHECK(sim.IssueDraw(0x6000u, MakeDraw(0u, 256u, 0, true, false, 0u,
+                                               8192u, -360.0f, 360.0f))
+                   .participates);
+    sim.WriteBinSelectLo(0x2u);
+    const auto b1 = sim.IssueDraw(
+        0x6000u,
+        MakeDraw(0u, 256u, 0, true, false, 0u, 8192u, -360.0f, 104.0f));
+    TBM2_CHECK(!b1.execute && b1.physical_band == 1u && b1.y_offset == 256u);
+
+    // NaN viewport offset never triggers UB or bogus band offset.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const auto bn = sim.IssueDraw(
+        0x6010u,
+        MakeDraw(0u, 256u, 0, true, false, 0u, 8192u, -360.0f, qnan));
+    TBM2_CHECK(bn.execute && bn.physical_band == 0u && bn.y_offset == 0u);
+  }
+}
+
+void TestBug06NonDestructivePause() {
+  SimHarness sim;
+  sim.WriteBinSelect64(0x1ull);
+  const auto b0 = sim.IssueDraw(0x7000u, MakeDraw(0u, 256u, 0));
+  TBM2_CHECK(b0.execute && b0.participates);
+  const uint32_t seq1 = sim.state.sequence;
+
+  // Pause with 0xFFFFFFFF between Band 0 and Band 1 (e.g. for resolve).
+  sim.WriteBinSelect64(UINT64_C(0xFFFFFFFF));
+  TBM2_CHECK(sim.CommitIfDirty() == BinSelectAction::kPaused);
+  TBM2_CHECK(sim.state.paused && !sim.state.is_active() &&
+             sim.state.is_resolve_active());
+  TBM2_CHECK(sim.QueryResolveRows() == 0u);
+
+  // Resume with disjoint Band 1 select -> keeps draw set & sequence!
+  sim.WriteBinSelect64(0x2ull);
+  const auto b1 = sim.IssueDraw(0x7000u, MakeDraw(256u, 512u, -256));
+  TBM2_CHECK(sim.state.sequence == seq1 && !sim.state.paused);
+  TBM2_CHECK(!b1.execute && b1.physical_band == 1u && b1.y_offset == 256u);
+
+  // Pause with UINT64_MAX for Band 1 resolve -> resolve rows MUST stay 256!
+  sim.WriteBinSelect64(UINT64_MAX);
+  TBM2_CHECK(sim.QueryResolveRows() == 256u);
+  TBM2_CHECK(sim.state.paused && sim.state.is_resolve_active());
+
+  // Resume with disjoint Band 2 select -> still same sequence!
+  sim.WriteBinSelect64(0x4ull);
+  const auto b2 = sim.IssueDraw(0x7000u, MakeDraw(512u, 720u, -512));
+  TBM2_CHECK(sim.state.sequence == seq1 && !b2.execute && b2.y_offset == 512u);
+
+  // Pause with UINT64_MAX for Band 2 resolve -> resolve rows MUST stay 512!
+  sim.WriteBinSelect64(UINT64_MAX);
+  TBM2_CHECK(sim.QueryResolveRows() == 512u);
+
+  // Next tiling pass reuses bit 0x1 while paused -> MUST start a new sequence!
+  sim.WriteBinSelect64(0x1ull);
+  const auto next_b0 = sim.IssueDraw(0x7000u, MakeDraw(0u, 256u, 0));
+  TBM2_CHECK(sim.state.sequence == seq1 + 1u);
+  TBM2_CHECK(next_b0.execute && next_b0.participates &&
+             next_b0.physical_band == 0u && next_b0.y_offset == 0u);
+  TBM2_CHECK(sim.QueryResolveRows() == 0u);
+
+  // EndFrame resets cleanly (even while paused).
+  sim.WriteBinSelect64(UINT64_MAX);
+  sim.CommitIfDirty();
+  sim.EndFrame();
+  TBM2_CHECK(sim.state.logical_band == -1 && !sim.state.paused &&
+             !sim.state.is_resolve_active());
+}
+
+void TestBug06FableIINestedBinSelect() {
+  // Exact Fable II BinTrace nested sequence without 0xFFFFFFFF between bands:
+  // 80000003 [0d] -> 80000001 [625d Z-prepass] -> 80000003 [0d] ->
+  // 2 [657d: clear + 29d 1xMSAA + 627d 2xMSAA 576] ->
+  // 80000003 [210d 2xMSAA 576] -> C [0d] ->
+  // 8 [24 dummy 16x16 + 603d 2xMSAA wo=-576 144] ->
+  // C [234d 2xMSAA wo=-576 144] -> FFFFFFFF
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x80000003u);  // 0 draws -> absorbed by lazy commit
+    sim.WriteBinSelectLo(0x80000001u);
+    // Draw #0: 8192x8192 clear
+    TBM2_CHECK(!sim.IssueDraw(0x800000u, MakeDraw(0u, 8192u, 0)).participates);
+    // 625 Z-prepass draws at 1120x720 (full screen -> deferred, NOT inserted!)
+    for (uint32_t i = 0; i < 625u; ++i) {
+      const auto z =
+          sim.IssueDraw(0x810000u + i * 8u, MakeDraw(0u, 720u, 0, true));
+      TBM2_CHECK(z.execute && !z.participates);
+    }
+    TBM2_CHECK(sim.state.merge_ok && sim.state.band_rows == 0u);
+
+    sim.WriteBinSelectLo(0x80000003u);  // 0 draws
+    sim.WriteBinSelectLo(0x2u);
+    TBM2_CHECK(!sim.IssueDraw(0x800010u, MakeDraw(0u, 8192u, 0)).participates);
+    // 29 1xMSAA R10 draws (deferred even if scissor < 720!)
+    for (uint32_t i = 0; i < 29u; ++i) {
+      TBM2_CHECK(
+          !sim.IssueDraw(0x801000u + i * 8u, MakeDraw(0u, 576u, 0, false))
+               .participates);
+    }
+    TBM2_CHECK(sim.state.band_rows == 0u);
+
+    // 627 color draws in Band 0 (sharing addresses with Z-prepass must still
+    // execute because Z-prepass was deferred!).
+    for (uint32_t i = 0; i < 627u; ++i) {
+      const auto d = sim.IssueDraw(0x810000u + i * 8u, MakeDraw(0u, 576u, 0));
+      TBM2_CHECK(d.execute && d.participates && !d.from_later_band);
+      TBM2_CHECK(d.physical_band == 0u && d.y_offset == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 576u);
+
+    // Nested sel=80000003 still in Band 0 (wo=0): replay of 0x810000 MUST get
+    // kSameBand and execute; 210 new draws record with first_band = 0!
+    sim.WriteBinSelectLo(0x80000003u);
+    const auto replay_b0 = sim.IssueDraw(0x810000u, MakeDraw(0u, 576u, 0));
+    TBM2_CHECK(replay_b0.execute && replay_b0.participates &&
+               replay_b0.physical_band == 0u && replay_b0.y_offset == 0u);
+    for (uint32_t i = 0; i < 210u; ++i) {
+      const auto d = sim.IssueDraw(0x820000u + i * 8u, MakeDraw(0u, 576u, 0));
+      TBM2_CHECK(d.execute && d.participates && d.physical_band == 0u &&
+                 d.y_offset == 0u);
+    }
+    // Resolve R11 (Band 0): offset 0.
+    TBM2_CHECK(sim.QueryResolveRows() == 0u);
+    TBM2_CHECK(sim.state.physical_y_count == 1u);
+
+    // Band 1: C [0d] -> 8 [24 dummy 16x16 wo=0 + 603d wo=-576] -> C [234d wo=-576]
+    sim.WriteBinSelectLo(0xCu);  // 0 draws
+    sim.WriteBinSelectLo(0x8u);
+    for (uint32_t i = 0; i < 24u; ++i) {
+      const auto dum = sim.IssueDraw(0x830000u + i * 8u, MakeDraw(0u, 16u, 0));
+      TBM2_CHECK(dum.execute && !dum.participates);
+    }
+    // 600 replayed draws from sel=2 -> skipped as kEarlierBand!
+    for (uint32_t i = 0; i < 600u; ++i) {
+      const auto d =
+          sim.IssueDraw(0x810000u + i * 8u, MakeDraw(576u, 720u, -576));
+      TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 576u);
+    }
+    // 3 draws unique to Band 1 under sel=8 -> executed with first_band = 1!
+    for (uint32_t i = 0; i < 3u; ++i) {
+      const auto d =
+          sim.IssueDraw(0x840000u + i * 8u, MakeDraw(576u, 720u, -576));
+      TBM2_CHECK(d.execute && d.participates && d.from_later_band &&
+                 d.physical_band == 1u && d.y_offset == 576u);
+    }
+
+    // Nested sel=C inside Band 1 (wo=-576): STILL physical_band == 1!
+    sim.WriteBinSelectLo(0xCu);
+    // Replay of draw first seen in sel=8 (same physical band 1!) MUST execute!
+    const auto replay_b1 =
+        sim.IssueDraw(0x840000u, MakeDraw(576u, 720u, -576));
+    TBM2_CHECK(replay_b1.execute && replay_b1.participates &&
+               replay_b1.from_later_band && replay_b1.physical_band == 1u &&
+               replay_b1.y_offset == 576u);
+    // 210 duplicates from Band 0's sel=80000003 -> skipped as kEarlierBand!
+    for (uint32_t i = 0; i < 210u; ++i) {
+      const auto d =
+          sim.IssueDraw(0x820000u + i * 8u, MakeDraw(576u, 720u, -576));
+      TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 576u);
+    }
+    // 23 new draws in sel=C -> executed at y_offset = 576.
+    for (uint32_t i = 0; i < 23u; ++i) {
+      const auto d =
+          sim.IssueDraw(0x850000u + i * 8u, MakeDraw(576u, 720u, -576));
+      TBM2_CHECK(d.execute && d.participates && d.from_later_band &&
+                 d.physical_band == 1u && d.y_offset == 576u);
+    }
+    // Resolve R12 (Band 1): offset 576, strictly 2 physical bands (NOT 5)!
+    TBM2_CHECK(sim.QueryResolveRows() == 576u);
+    TBM2_CHECK(sim.state.logical_band == 4);  // 5 logical selects
+    TBM2_CHECK(sim.state.physical_y_count == 2u);
+    TBM2_CHECK(sim.state.physical_y_offsets[0] == 0u);
+    TBM2_CHECK(sim.state.physical_y_offsets[1] == 576u);
+    TBM2_CHECK(sim.stat_skipped == 810u);
+  }
+
+  // Nested 80000003->80000001->80000003->2->C->8->C when all draws have bounded
+  // 576/144 scissors: still maps to strictly 2 physical Y strips (0 and 576).
+  {
+    SimHarness sim;
+    sim.WriteBinSelectLo(0x80000003u);
+    TBM2_CHECK(sim.IssueDraw(0x100u, MakeDraw(0u, 576u, 0)).physical_band ==
+               0u);
+    sim.WriteBinSelectLo(0x80000001u);
+    TBM2_CHECK(sim.IssueDraw(0x104u, MakeDraw(0u, 576u, 0)).physical_band ==
+               0u);
+    sim.WriteBinSelectLo(0x80000003u);
+    TBM2_CHECK(sim.IssueDraw(0x108u, MakeDraw(0u, 576u, 0)).physical_band ==
+               0u);
+    sim.WriteBinSelectLo(0x2u);
+    TBM2_CHECK(sim.IssueDraw(0x10Cu, MakeDraw(0u, 576u, 0)).physical_band ==
+               0u);
+    sim.WriteBinSelectLo(0xCu);
+    TBM2_CHECK(sim.IssueDraw(0x110u, MakeDraw(576u, 720u, -576))
+                   .physical_band == 1u);
+    sim.WriteBinSelectLo(0x8u);
+    TBM2_CHECK(sim.IssueDraw(0x114u, MakeDraw(576u, 720u, -576))
+                   .physical_band == 1u);
+    sim.WriteBinSelectLo(0xCu);
+    TBM2_CHECK(sim.IssueDraw(0x118u, MakeDraw(576u, 720u, -576))
+                   .physical_band == 1u);
+    TBM2_CHECK(sim.state.physical_y_count == 2u);
+    TBM2_CHECK(sim.QueryResolveRows() == 576u);
+  }
+}
+
+void TestBug06ForzaHorizonRegression() {
+  // Preserves e2e69a3c4 semantics:
+  // 1) Lazy commit preserves outermost ib_call_depth (0) even if a redundant
+  //    bin_select is written after entering scene_ib (depth 1).
+  // 2) Different top-level ringbuffer call sites (ib_call_sites[0]) still match
+  //    across bands, while nested object IB call sites (ib_call_sites[1])
+  //    rescue distinct objects in Band 1!
+  // 3) Intra-band replays in Band 1 (first_band == 1) execute via kSameBand,
+  //    then skip in Band 2 via kEarlierBand.
+  SimHarness sim;
+  sim.ib_call_depth = 0u;
+  sim.WriteBinSelect64(0x1ull);
+  // Enter scene_ib from Band 0 ringbuffer site 0xAA00.
+  sim.ib_call_sites[0] = 0xAA00u;
+  sim.ib_call_depth = 1u;
+  sim.WriteBinSelect64(0x1ull);  // Redundant inside scene_ib before 1st draw
+  // Call object IB from site 0x1000.
+  sim.ib_call_sites[1] = 0x1000u;
+  sim.ib_call_depth = 2u;
+  const auto b0_obj1 = sim.IssueDraw(0x5000u, MakeDraw(0u, 256u, 0));
+  TBM2_CHECK(b0_obj1.execute && b0_obj1.participates &&
+             sim.state.call_depth == 0u);
+
+  // Band 1: enter scene_ib from DIFFERENT ringbuffer site 0xBB00.
+  sim.ib_call_depth = 0u;
+  sim.WriteBinSelect64(0x2ull);
+  sim.ib_call_sites[0] = 0xBB00u;
+  sim.ib_call_depth = 2u;
+  // Same object IB call site 0x1000 -> skipped!
+  sim.ib_call_sites[1] = 0x1000u;
+  const auto b1_obj1 = sim.IssueDraw(0x5000u, MakeDraw(256u, 512u, -256));
+  TBM2_CHECK(!b1_obj1.execute);
+  // Different object IB call site 0x2000 (same packet addr 0x5000) -> RESCUED!
+  sim.ib_call_sites[1] = 0x2000u;
+  const auto b1_obj2_pass1 = sim.IssueDraw(0x5000u, MakeDraw(256u, 512u, -256));
+  const auto b1_obj2_pass2 = sim.IssueDraw(0x5000u, MakeDraw(256u, 512u, -256));
+  TBM2_CHECK(b1_obj2_pass1.execute && b1_obj2_pass1.from_later_band &&
+             b1_obj2_pass1.y_offset == 256u);
+  TBM2_CHECK(b1_obj2_pass2.execute && b1_obj2_pass2.from_later_band &&
+             b1_obj2_pass2.y_offset == 256u);
+
+  // Band 2: both obj1 (first_band=0) and obj2 (first_band=1) skipped!
+  sim.ib_call_depth = 0u;
+  sim.WriteBinSelect64(0x4ull);
+  sim.ib_call_sites[0] = 0xCC00u;
+  sim.ib_call_depth = 2u;
+  sim.ib_call_sites[1] = 0x1000u;
+  TBM2_CHECK(!sim.IssueDraw(0x5000u, MakeDraw(512u, 720u, -512)).execute);
+  sim.ib_call_sites[1] = 0x2000u;
+  TBM2_CHECK(!sim.IssueDraw(0x5000u, MakeDraw(512u, 720u, -512)).execute);
+}
+
+void TestBug07MrtTrackerAndTileOffsets() {
+  static_assert(kTilingBandReplicateDepthBit == 0b00001u);
+  static_assert(TilingBandReplicateColorBit(0u) == 0b00010u);
+  static_assert(TilingBandReplicateColorBit(1u) == 0b00100u);
+  static_assert(TilingBandReplicateColorBit(2u) == 0b01000u);
+  static_assert(TilingBandReplicateColorBit(3u) == 0b10000u);
+  static_assert(kTilingBandReplicateAllMask == 0b11111u);
+
+  TilingBandTargetTracker tracker;
+  constexpr uint32_t kDepth = 0xD0000001u;
+  constexpr uint32_t kColor0 = 0xC0000200u;  // GTA IV 512t
+  constexpr uint32_t kColor1 = 0xC0000400u;  // GTA IV 1024t
+  constexpr uint32_t kColor2 = 0xC0000600u;  // GTA IV 1536t
+  constexpr uint32_t kColor3 = 0xC0000700u;  // 4th MRT
+  constexpr uint32_t kColor4 = 0xC0000780u;  // 5th distinct (overflow)
+
+  tracker.depth_key = kDepth;
+  TBM2_CHECK(tracker.CanRecordColorKey(kColor0));
+  TBM2_CHECK(tracker.TryRecordColorKey(0u, kColor0));
+  TBM2_CHECK(tracker.TryRecordColorKey(1u, kColor1));
+  TBM2_CHECK(tracker.TryRecordColorKey(2u, kColor2));
+
+  // Rebinding kColor1 into slot 0 (e.g. GTA IV D4190) MUST NOT duplicate!
+  TBM2_CHECK(!tracker.CanRecordColorKey(kColor1));
+  TBM2_CHECK(!tracker.TryRecordColorKey(0u, kColor1));
+  TBM2_CHECK(tracker.color_keys[3] == 0u);
+
+  // Recording a 4th distinct RT at slot hint 0 places it in free slot 3.
+  TBM2_CHECK(tracker.CanRecordColorKey(kColor3));
+  TBM2_CHECK(tracker.TryRecordColorKey(0u, kColor3));
+  TBM2_CHECK(tracker.color_keys[3] == kColor3);
+
+  // A 5th distinct color RT is cleanly rejected without overwriting slots 0..3.
+  TBM2_CHECK(!tracker.CanRecordColorKey(kColor4));
+  TBM2_CHECK(!tracker.TryRecordColorKey(0u, kColor4));
+  TBM2_CHECK(!tracker.ContainsKey(kColor4));
+
+  // IsDrawingIntoTrackedTargets matches any slot or depth.
+  TBM2_CHECK(tracker.IsDrawingIntoTrackedTargets(0u, {kColor2, 0u, 0u, 0u}));
+  TBM2_CHECK(tracker.IsDrawingIntoTrackedTargets(0u, {0u, 0u, 0u, kColor3}));
+  TBM2_CHECK(tracker.IsDrawingIntoTrackedTargets(kDepth, {0u, 0u, 0u, 0u}));
+  TBM2_CHECK(!tracker.IsDrawingIntoTrackedTargets(0u, {kColor4, 0u, 0u, 0u}));
+
+  // Per-slot source tile offsets (2x MSAA -> msaa_samples = 1, tile height = 16).
+  for (uint32_t key : {kDepth, kColor0, kColor1, kColor2, kColor3}) {
+    // GTA IV Band 1 (256 rows, pitch 16): (256*2/16)*16 = 512 tiles.
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 256u, 1u, 16u) == 512u);
+    // GTA IV Band 2 / GoW1 Band 1 (512 rows, pitch 16): 1024 tiles.
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 512u, 1u, 16u) == 1024u);
+    // AC1 Band 1 (384 rows, pitch 16): 768 tiles.
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 384u, 1u, 16u) == 768u);
+    // Fable II Band 1 (576 rows, pitch 14): (576*2/16)*14 = 1008 tiles.
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 576u, 1u, 14u) == 1008u);
+    // Out-of-bounds / zero resolve rows return 0.
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 0u, 1u, 16u) == 0u);
+    TBM2_CHECK(tracker.ComputeSourceTileOffset(key, 720u, 1u, 16u) == 0u);
+  }
+  TBM2_CHECK(tracker.ComputeSourceTileOffset(kColor4, 256u, 1u, 16u) == 0u);
+  TBM2_CHECK(tracker.ComputeSourceTileOffset(0u, 256u, 1u, 16u) == 0u);
+
+  tracker.Reset();
+  TBM2_CHECK(tracker.depth_key == 0u);
+  for (uint32_t i = 0; i < kMaxColorRenderTargets; ++i) {
+    TBM2_CHECK(tracker.color_keys[i] == 0u);
+  }
+}
+
+void TestBug08BinSelect64BitAndLazyCommit() {
+  // 64-bit classification preserves upper 32 bits.
+  TBM2_CHECK(IsUnpredicatedBinSelect(UINT64_MAX));
+  TBM2_CHECK(IsUnpredicatedBinSelect(UINT64_C(0x00000000FFFFFFFF)));
+  TBM2_CHECK(!IsUnpredicatedBinSelect(UINT64_C(0x00000001FFFFFFFF)));
+  TBM2_CHECK(!IsUnpredicatedBinSelect(UINT64_C(0xFFFFFFFF00000000)));
+  TBM2_CHECK(!IsUnpredicatedBinSelect(UINT64_C(0x0000000100000000)));
+  TBM2_CHECK(IsPausedOrInactiveBinSelect(0ull));
+
+  // Atomic lazy commit of PM4_SET_BIN_SELECT_LO + PM4_SET_BIN_SELECT_HI pairs
+  // for bins 32..63 (previously truncated to 0 and HI ignored!).
+  SimHarness sim;
+  sim.bin_select = UINT64_MAX;
+  // Enter Band 0 = bit 32 (0x00000001_00000000) via LO then HI.
+  sim.WriteBinSelectLo(0x00000000u);  // Transient 0xFFFFFFFF_00000000
+  sim.WriteBinSelectHi(0x00000001u);  // Final     0x00000001_00000000
+  const auto b0 = sim.IssueDraw(0x9000u, MakeDraw(0u, 256u, 0));
+  TBM2_CHECK(b0.execute && b0.participates);
+  TBM2_CHECK(sim.state.logical_band == 0);
+  TBM2_CHECK(sim.state.current_select == UINT64_C(0x0000000100000000));
+
+  // Transition to Band 1 = bit 33 (0x00000002_00000000) via LO(0) + HI(2).
+  // Must count as ONE transition, not pause on transient LO=0!
+  sim.WriteBinSelectLo(0x00000000u);
+  sim.WriteBinSelectHi(0x00000002u);
+  const auto b1 = sim.IssueDraw(0x9000u, MakeDraw(256u, 512u, -256));
+  TBM2_CHECK(!b1.execute && b1.physical_band == 1u && b1.y_offset == 256u);
+  TBM2_CHECK(sim.state.logical_band == 1);
+  TBM2_CHECK(sim.state.current_select == UINT64_C(0x0000000200000000));
+
+  // Pause via split LO(0xFFFFFFFF) + HI(0xFFFFFFFF) -> single pause!
+  sim.WriteBinSelectLo(0xFFFFFFFFu);  // Transient 0x00000002_FFFFFFFF
+  sim.WriteBinSelectHi(0xFFFFFFFFu);  // Final     0xFFFFFFFF_FFFFFFFF
+  TBM2_CHECK(sim.QueryResolveRows() == 256u);
+  TBM2_CHECK(sim.state.paused && sim.state.current_select == UINT64_MAX);
+
+  // Resume with bit 34 (disjoint upper bit) -> continues same sequence!
+  const uint32_t seq = sim.state.sequence;
+  sim.WriteBinSelectLo(0x00000000u);
+  sim.WriteBinSelectHi(0x00000004u);
+  const auto b2 = sim.IssueDraw(0x9000u, MakeDraw(512u, 720u, -512));
+  TBM2_CHECK(sim.state.sequence == seq && !b2.execute && b2.y_offset == 512u);
+
+  // 0x00000001_FFFFFFFF is NOT treated as unpredicated when committed!
+  sim.WriteBinSelectLo(0xFFFFFFFFu);
+  sim.WriteBinSelectHi(0x00000008u);
+  TBM2_CHECK(sim.CommitIfDirty() == BinSelectAction::kContinuedSequence);
+  TBM2_CHECK(!sim.state.paused);
+  TBM2_CHECK(sim.state.current_select == UINT64_C(0x00000008FFFFFFFF));
+
+  // Pause then repeat upper bit 32 -> starts new sequence!
+  sim.WriteBinSelect64(UINT64_MAX);
+  sim.CommitIfDirty();
+  sim.WriteBinSelect64(UINT64_C(0x0000000100000000));
+  TBM2_CHECK(sim.CommitIfDirty() == BinSelectAction::kStartedNewSequence);
+  TBM2_CHECK(sim.state.sequence == seq + 1u);
+
+  // Resonance of Fate: 100% of draws under sel=0xFFFFFFFF stays inactive.
+  SimHarness rof;
+  rof.WriteBinSelectLo(0xFFFFFFFFu);
+  const auto rd = rof.IssueDraw(0xA000u, MakeDraw(0u, 720u, 0));
+  TBM2_CHECK(rd.execute && !rd.participates && rof.state.logical_band == -1);
+}
+
+void TestSourceContracts(const fs::path& cpp_dir) {
+  const fs::path xenia_dir = cpp_dir / "xenia/src/xenia";
+  const fs::path gpu_dir = xenia_dir / "gpu";
+  const fs::path vk_dir = gpu_dir / "vulkan";
+
+  const std::string cp_h = ReadNormalizedFile(gpu_dir / "command_processor.h");
+  const std::string cp_cc = ReadNormalizedFile(gpu_dir / "command_processor.cc");
+  const std::string pm4_h =
+      ReadNormalizedFile(gpu_dir / "pm4_command_processor_implement.h");
+  const std::string rtc_h =
+      ReadNormalizedFile(gpu_dir / "render_target_cache.h");
+  const std::string rtc_cc =
+      ReadNormalizedFile(gpu_dir / "render_target_cache.cc");
+  const std::string vcp_cc =
+      ReadNormalizedFile(vk_dir / "vulkan_command_processor.cc");
+  const std::string vrtc_h =
+      ReadNormalizedFile(vk_dir / "vulkan_render_target_cache.h");
+  const std::string vrtc_cc =
+      ReadNormalizedFile(vk_dir / "vulkan_render_target_cache.cc");
+  const std::string quirks_cc =
+      ReadNormalizedFile(xenia_dir / "game_quirks.cc");
+
+  // Default global merge_tiling_bands and vulkan_in_pass_resolve remain false.
+  TBM2_CHECK(cp_cc.find("merge_tiling_bands, false,") != std::string::npos);
+  TBM2_CHECK(vrtc_cc.find("vulkan_in_pass_resolve, false,") !=
+             std::string::npos);
+  // Forza Horizon 1 & 2 keep merge_tiling_bands=true via game_quirks.cc.
+  TBM2_CHECK(quirks_cc.find("{0x4D5309C9, \"merge_tiling_bands\", true,") !=
+             std::string::npos);
+  TBM2_CHECK(quirks_cc.find("{0x4D530AA4, \"merge_tiling_bands\", true,") !=
+             std::string::npos);
+
+  // BUG-02 cross-hooks in vulkan_command_processor.cc (#517).
+  const std::string end_rp =
+      ExtractFunctionBody(vcp_cc, "void VulkanCommandProcessor::EndRenderPass()");
+  const size_t irp_pos = end_rp.find("in_render_pass_ = false;");
+  const size_t hook_rp = end_rp.find("texture_cache_->OnRenderPassEnded();");
+  const size_t close_ts = end_rp.find("ClosePassTimestamp();");
+  TBM2_CHECK(irp_pos != std::string::npos && hook_rp != std::string::npos &&
+             close_ts != std::string::npos && irp_pos < hook_rp &&
+             hook_rp < close_ts);
+  const size_t rep_pos = vcp_cc.find("if (tiling_band_replicate_) {");
+  const size_t commit_reads =
+      vcp_cc.find("texture_cache_->CommitPendingResolveDestSampleReads();");
+  const size_t draw_cnt = vcp_cc.find("++submission_in_progress_.draw_count;");
+  TBM2_CHECK(rep_pos != std::string::npos && commit_reads != std::string::npos &&
+             draw_cnt != std::string::npos && rep_pos < commit_reads &&
+             commit_reads < draw_cnt);
+
+  // BUG-05: no rows * 2 > kMergedTilingBandsHeight guard left in vcp.cc.
+  TBM2_CHECK(vcp_cc.find("tiling_band_rows_ * 2 >") == std::string::npos);
+  TBM2_CHECK(vcp_cc.find("AdjustMergedBandScissorY(") != std::string::npos);
+  TBM2_CHECK(vcp_cc.find("tiling_band_paused()") != std::string::npos);
+  TBM2_CHECK(vcp_cc.find("tiling_band_resolve_active()") != std::string::npos);
+  TBM2_CHECK(vcp_cc.find("CommitPendingBinSelectIfDirty();") !=
+             std::string::npos);
+
+  // BUG-06 + BUG-08: 64-bit tiling_band_select_, lazy commit, HI callback,
+  // swap reset.
+  TBM2_CHECK(cp_h.find("#include \"xenia/gpu/tiling_band_merge_logic.h\"") !=
+             std::string::npos);
+  TBM2_CHECK(cp_h.find("uint64_t tiling_band_select_ = 0;") !=
+             std::string::npos);
+  TBM2_CHECK(cp_h.find("bool tiling_band_paused_ = false;") !=
+             std::string::npos);
+  TBM2_CHECK(cp_h.find("bool tiling_band_select_dirty_ = false;") !=
+             std::string::npos);
+  TBM2_CHECK(cp_cc.find("uint32_t(bin_select_)") == std::string::npos);
+  TBM2_CHECK(cp_cc.find("void CommandProcessor::CommitPendingBinSelect()") !=
+             std::string::npos);
+  TBM2_CHECK(cp_cc.find("void CommandProcessor::OnTilingBandEndFrame()") !=
+             std::string::npos);
+
+  for (const char* tag : {"case IbOpKind::kBinSelectLo:",
+                          "case IbOpKind::kBinSelectHi:",
+                          "case IbOpKind::kBinSelect:"}) {
+    const size_t p = pm4_h.find(tag);
+    TBM2_CHECK(p != std::string::npos);
+    const size_t e = pm4_h.find("break;", p);
+    TBM2_CHECK(e != std::string::npos);
+    TBM2_CHECK(pm4_h.substr(p, e - p).find(
+                   "COMMAND_PROCESSOR::OnBinSelectWritten();") !=
+               std::string::npos);
+  }
+  for (const char* tag : {"case PM4_SET_BIN_SELECT_LO: {",
+                          "case PM4_SET_BIN_SELECT_HI: {",
+                          "case PM4_SET_BIN_SELECT: {"}) {
+    const size_t p = pm4_h.find(tag);
+    TBM2_CHECK(p != std::string::npos);
+    const size_t e = pm4_h.find("} break;", p);
+    TBM2_CHECK(e != std::string::npos);
+    TBM2_CHECK(pm4_h.substr(p, e - p).find(
+                   "COMMAND_PROCESSOR::OnBinSelectWritten();") !=
+               std::string::npos);
+  }
+  TBM2_CHECK(pm4_h.find("tiling_band_ >= 0 || tiling_band_select_dirty_") !=
+             std::string::npos);
+  TBM2_CHECK(pm4_h.find("COMMAND_PROCESSOR::OnTilingBandEndFrame();") !=
+             std::string::npos);
+
+  // BUG-07: 4-MRT tracker + 5-bit replicate mask + color_rt_index.
+  TBM2_CHECK(vrtc_h.find("TilingBandTargetTracker tiling_band_targets_;") !=
+             std::string::npos);
+  TBM2_CHECK(vrtc_h.find("IsLastUpdateDrawingIntoTilingBandTargets() const;") !=
+             std::string::npos);
+  TBM2_CHECK(vrtc_cc.find("TilingBandReplicateColorBit(") != std::string::npos);
+  TBM2_CHECK(vrtc_cc.find("kTilingBandReplicateDepthBit") != std::string::npos);
+  TBM2_CHECK(vrtc_cc.find("while (y < height)") != std::string::npos);
+  TBM2_CHECK(rtc_h.find("uint32_t color_rt_index = 0") != std::string::npos);
+  TBM2_CHECK(rtc_cc.find("rt_register_indices[color_rt_index]") !=
+             std::string::npos);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  TestBug05AsymmetricBandsAndBounds();
+  TestBug06GtaIvAc1Gow1LazyLatch();
+  TestBug06FallbacksAndEdgeCases();
+  TestBug06NonDestructivePause();
+  TestBug06FableIINestedBinSelect();
+  TestBug06ForzaHorizonRegression();
+  TestBug07MrtTrackerAndTileOffsets();
+  TestBug08BinSelect64BitAndLazyCommit();
+  TestSourceContracts(ResolveCppDir(argc, argv));
+  std::puts("tiling_band_merge_logic_test: PASS");
+  return 0;
+}

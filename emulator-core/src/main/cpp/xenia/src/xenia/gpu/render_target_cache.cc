@@ -782,7 +782,7 @@ bool RenderTargetCache::IsTransferSourceResolveCleared(
 bool RenderTargetCache::DrawReplacesArea(
     bool depth, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader,
-    uint32_t width, uint32_t height) {
+    uint32_t width, uint32_t height, uint32_t color_rt_index) {
   const RegisterFile& regs = register_file();
   // The same conditions as SkipTransfersOverwrittenByDraw.
   if (draw_pixel_shader_kills_) {
@@ -816,11 +816,13 @@ bool RenderTargetCache::DrawReplacesArea(
       return false;
     }
   } else {
-    if ((normalized_color_mask & 0b1111) != 0b1111) {
+    if (color_rt_index >= xenos::kMaxColorRenderTargets ||
+        ((normalized_color_mask >> (color_rt_index * 4u)) & 0b1111u) !=
+            0b1111u) {
       return false;
     }
     auto blend = regs.Get<reg::RB_BLENDCONTROL>(
-        reg::RB_BLENDCONTROL::rt_register_indices[0]);
+        reg::RB_BLENDCONTROL::rt_register_indices[color_rt_index]);
     if (blend.color_srcblend != xenos::BlendFactor::kOne ||
         blend.color_destblend != xenos::BlendFactor::kZero ||
         blend.color_comb_fcn != xenos::BlendOp::kAdd ||

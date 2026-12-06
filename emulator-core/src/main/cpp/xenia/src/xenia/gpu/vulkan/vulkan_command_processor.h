@@ -2829,8 +2829,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // the buffer infos in current_constant_buffer_infos_ point to them.
   uint32_t current_constant_buffers_up_to_date_;
   // merge_tiling_bands: the band sequence the state below is for, the rows of
-  // a band, the render targets to replicate before the draw (1 - color, 2 -
-  // depth), and the row offset and the scissor expansion of the draw.
+  // a band, the 5-bit render target mask to replicate before the draw (bit 0 =
+  // depth, bits 1..4 = color0..3), and the row offset and scissor expansion.
   uint32_t tiling_band_sequence_seen_ = UINT32_MAX;
   uint32_t tiling_band_rows_ = 0;
   uint32_t tiling_band_replicate_ = 0;

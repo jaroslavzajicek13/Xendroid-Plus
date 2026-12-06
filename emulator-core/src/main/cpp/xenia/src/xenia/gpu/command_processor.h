@@ -36,6 +36,7 @@
 #include "xenia/gpu/recent_resolve_sig_set.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/tiling_band_draw_set.h"
+#include "xenia/gpu/tiling_band_merge_logic.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
@@ -156,19 +157,39 @@ class CommandProcessor {
   // skipped, and the backend draws the first band's into render targets as
   // tall as the screen and resolves each band from its rows.
   void OnBinSelectWritten();
+  void CommitPendingBinSelect();
+  void CommitPendingBinSelectIfDirty() {
+    if (tiling_band_select_dirty_) {
+      CommitPendingBinSelect();
+    }
+  }
+  void EndTilingBandSequence(bool reset_learned_hint = false);
+  void OnTilingBandEndFrame();
+  void FlushTilingBandStats();
+  void SyncTilingBandStateMirrors();
   // Whether to issue the draw packet just read (false - drawn in an earlier
   // band).
   bool PrepareTilingBandDraw();
-  // The band being executed: 0 for the first, -1 outside the bands.
+  // Full state machine (64-bit lazy bin_select, non-destructive pause, lazy
+  // band-row latch, physical Y-band indexing via -window_y_offset).
+  tiling_bands::TilingBandSequenceState tiling_band_state_;
+  // Hot-path mirrors of tiling_band_state_ read by PM4 decoder templates:
+  // logical band index (0 for the first, -1 outside any tiling sequence).
   int32_t tiling_band_ = -1;
-  uint32_t tiling_band_select_ = 0;
-  // Incremented when the first band starts.
+  uint64_t tiling_band_select_ = 0;
+  bool tiling_band_select_dirty_ = false;
+  bool tiling_band_paused_ = false;
+  // Incremented when a new band sequence starts.
   uint32_t tiling_band_sequence_ = 0;
   // Cleared by the backend (DisableTilingBandMerge) when the bands of this
   // frame can't be merged.
   bool tiling_band_merge_ok_ = false;
-  // The current draw is first executed in tiling_band_ > 0.
+  // Per-draw outputs computed by PrepareTilingBandDraw() and consumed by the
+  // backend (preserved across recursive async-pipeline IssueDraw retries).
   bool tiling_band_draw_from_later_band_ = false;
+  bool tiling_band_draw_participates_ = false;
+  uint32_t tiling_band_draw_physical_band_ = 0;
+  uint32_t tiling_band_draw_y_offset_cp_ = 0;
   // The draws of the current band sequence: open addressing with the
   // sequence's epoch and first_band beside each key (tiling_band_draw_set.h),
   // so a new sequence clears in O(1) and intra-band replays in later bands
@@ -225,14 +246,36 @@ class CommandProcessor {
 
  public:
   bool tiling_band_merge_active() const {
+    return tiling_band_ >= 0 && !tiling_band_paused_ && tiling_band_merge_ok_;
+  }
+  bool tiling_band_paused() const {
+    return tiling_band_ >= 0 && tiling_band_paused_;
+  }
+  bool tiling_band_resolve_active() const {
     return tiling_band_ >= 0 && tiling_band_merge_ok_;
   }
   int32_t tiling_band() const { return tiling_band_; }
   uint32_t tiling_band_sequence() const { return tiling_band_sequence_; }
+  uint32_t tiling_band_rows() const { return tiling_band_state_.band_rows; }
+  uint32_t tiling_band_resolve_y_offset() const {
+    return tiling_band_state_.active_y_offset;
+  }
   bool tiling_band_draw_from_later_band() const {
     return tiling_band_draw_from_later_band_;
   }
-  void DisableTilingBandMerge() { tiling_band_merge_ok_ = false; }
+  bool tiling_band_draw_participates() const {
+    return tiling_band_draw_participates_;
+  }
+  uint32_t tiling_band_draw_physical_band() const {
+    return tiling_band_draw_physical_band_;
+  }
+  uint32_t tiling_band_draw_y_offset() const {
+    return tiling_band_draw_y_offset_cp_;
+  }
+  void DisableTilingBandMerge() {
+    tiling_band_merge_ok_ = false;
+    tiling_band_state_.merge_ok = false;
+  }
 
  public:
   enum class SwapPostEffect {

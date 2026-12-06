@@ -3295,6 +3295,13 @@ void VulkanCommandProcessor::ShutdownContext() {
 #endif
   AwaitAllQueueOperationsCompletion();
   drained_submission_prime_.Reset();
+  tiling_band_sequence_seen_ = UINT32_MAX;
+  tiling_band_rows_ = 0;
+  tiling_band_replicate_ = 0;
+  if (render_target_cache_) {
+    render_target_cache_->ResetTilingBandRenderTargets();
+    render_target_cache_->SetTilingBandResolveRows(0);
+  }
   DrainSubmitWorker();
   StopSubmitWorker();
 
@@ -5110,6 +5117,12 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   PollDebugPropertyOverrides(*this);
   PollFrameDump();
   ReassertGpuPowerControlIfDue();
+  if (render_target_cache_ &&
+      (tiling_band_rows_ != 0 || tiling_band_resolve_active())) {
+    render_target_cache_->ResetTilingBandRenderTargets();
+    render_target_cache_->SetTilingBandResolveRows(0);
+    tiling_band_rows_ = 0;
+  }
 
 #if defined(__ANDROID__)
   // Publish the effective frame-cap deadline and keep GPU Commands pinned
@@ -8721,36 +8734,47 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   if (!issue_draw_pipeline_retry_) {
     tiling_band_replicate_ = 0;
   }
-  if (tiling_band_merge_active()) {
+  if (tiling_band_paused()) {
+    // BUG-06: While paused on UINT64_MAX/0xFFFFFFFF between bands, keep band
+    // state alive across inter-band resolves (EdramMode::kCopy) and end the
+    // sequence once a rasterizing draw targets non-band render targets.
+    if (!render_target_cache_->IsLastUpdateDrawingIntoTilingBandTargets()) {
+      EndTilingBandSequence(/*reset_learned_hint=*/false);
+      render_target_cache_->ResetTilingBandRenderTargets();
+      tiling_band_rows_ = 0;
+    }
+  } else if (tiling_band_merge_active()) {
+    static_assert(tiling_bands::kMergedTilingBandsHeight ==
+                      RenderTargetCache::kMergedTilingBandsHeight,
+                  "kMergedTilingBandsHeight mismatch");
     if (tiling_band_sequence_seen_ != tiling_band_sequence()) {
       tiling_band_sequence_seen_ = tiling_band_sequence();
       render_target_cache_->ResetTilingBandRenderTargets();
-      // The rows of a band - the first band's window scissor.
-      auto window_scissor_tl = regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
-      auto window_scissor_br = regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
-      tiling_band_rows_ =
-          window_scissor_br.br_y > window_scissor_tl.tl_y
-              ? window_scissor_br.br_y - window_scissor_tl.tl_y
-              : 0;
-      if (tiling_band() != 0 || window_scissor_tl.tl_y != 0 ||
-          !tiling_band_rows_ || (tiling_band_rows_ & 7) ||
-          tiling_band_rows_ * 2 > RenderTargetCache::kMergedTilingBandsHeight ||
-          render_target_cache_->GetDrawScaleX() != 1 ||
+      tiling_band_rows_ = 0;
+      if (render_target_cache_->GetDrawScaleX() != 1 ||
           render_target_cache_->GetDrawScaleY() != 1) {
         DisableTilingBandMerge();
       }
     }
-    bool into_band_targets = false;
-    if (tiling_band_merge_active()) {
+    if (tiling_band_merge_active() && tiling_band_draw_participates()) {
+      // BUG-05 + BUG-06: tiling_band_rows_ is lazily latched in
+      // CommandProcessor::PrepareTilingBandDraw() via TryLatchTilingBandRows
+      // (rejecting >= kMergedTilingBandsHeight instead of * 2 > 720, deferring
+      // preliminary 8192x8192 clears / 720p Z-prepasses / 16x16 dummies).
+      tiling_band_rows_ = tiling_band_rows();
+      bool into_band_targets = false;
       tiling_band_replicate_ |= render_target_cache_->NoteTilingBandDraw(
-          tiling_band() == 0, normalized_depth_control, normalized_color_mask,
-          *vertex_shader, into_band_targets);
-    }
-    if (into_band_targets) {
-      tiling_band_draw_expand_scissor_ = true;
-      if (tiling_band_draw_from_later_band()) {
-        tiling_band_draw_y_offset_ =
-            int32_t(uint32_t(tiling_band()) * tiling_band_rows_);
+          tiling_band_draw_physical_band() == 0, normalized_depth_control,
+          normalized_color_mask, *vertex_shader, into_band_targets);
+      if (into_band_targets) {
+        const bool expand_ok =
+            tiling_band_draw_physical_band() == 0
+                ? (tiling_band_resolve_y_offset() == 0)
+                : true;
+        tiling_band_draw_expand_scissor_ = expand_ok;
+        if (tiling_band_draw_from_later_band()) {
+          tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
+        }
       }
     }
   }
@@ -10843,11 +10867,18 @@ bool VulkanCommandProcessor::IssueCopy() {
   uint32_t written_address = 0, written_length = 0;
   reg::RB_COPY_DEST_INFO copy_dest_info = {};
   bool is_scaled = false;
-  // merge_tiling_bands: a later band is resolved from its rows.
+  // Flush any pending lazy 64-bit bin_select commit before querying the band.
+  CommitPendingBinSelectIfDirty();
+  // merge_tiling_bands: a later band is resolved from its physical Y rows
+  // (also honored while paused on UINT64_MAX/0xFFFFFFFF between bands, and even
+  // when every scene draw of the later band was skipped as kEarlierBand).
+  const uint32_t resolve_y_offset = tiling_band_resolve_y_offset();
   render_target_cache_->SetTilingBandResolveRows(
-      tiling_band_merge_active() && tiling_band() > 0 &&
-              tiling_band_sequence_seen_ == tiling_band_sequence()
-          ? uint32_t(tiling_band()) * tiling_band_rows_
+      tiling_band_resolve_active() &&
+              tiling_band_sequence_seen_ == tiling_band_sequence() &&
+              tiling_band_rows_ > 0 && resolve_y_offset > 0 &&
+              resolve_y_offset < RenderTargetCache::kMergedTilingBandsHeight
+          ? resolve_y_offset
           : 0);
   const bool resolve_succeeded = render_target_cache_->Resolve(
       *memory_, *shared_memory_, *texture_cache_, written_address,
@@ -14024,15 +14055,17 @@ void VulkanCommandProcessor::UpdateDynamicState(
   scissor_rect.offset.y = int32_t(scissor.offset[1]);
   scissor_rect.extent.width = scissor.extent[0];
   scissor_rect.extent.height = scissor.extent[1];
-  // merge_tiling_bands: a scissor covering the whole band covers the whole
-  // screen (the other bands' draws of the same geometry aren't executed).
+  // merge_tiling_bands: a scissor covering the whole band covers the remaining
+  // screen from draw_y_offset down (the other bands' draws of the same geometry
+  // aren't executed); last/partial-band scissors shift and clamp to 720 rows.
   if (tiling_band_draw_expand_scissor_) {
-    if (scissor_rect.offset.y == 0 &&
-        scissor_rect.extent.height >= tiling_band_rows_) {
-      scissor_rect.extent.height = RenderTargetCache::kMergedTilingBandsHeight;
-    } else {
-      scissor_rect.offset.y += tiling_band_draw_y_offset_;
-    }
+    const tiling_bands::AdjustedScissorY adjusted =
+        tiling_bands::AdjustMergedBandScissorY(
+            scissor_rect.offset.y, scissor_rect.extent.height,
+            tiling_band_rows_, tiling_band_draw_y_offset_,
+            RenderTargetCache::kMergedTilingBandsHeight);
+    scissor_rect.offset.y = adjusted.offset_y;
+    scissor_rect.extent.height = adjusted.extent_height;
   }
   SetScissor(scissor_rect);
 

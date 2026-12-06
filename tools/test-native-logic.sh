@@ -149,6 +149,13 @@ done
 # RC 0.5.0 root fix: Forza Horizon 1 & 2 (#65) merge_tiling_bands intra-band replay & 64-bit bin select.
 "${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_tiling_band_merge_test.cc" -o "$build/gpu_tiling_band_merge_test"
 "$build/gpu_tiling_band_merge_test" "$cpp"
+# v0.5.1 Wave A & B: UMA/ADPF/SPIR-V non-finite (BUG-09/10/16/20), in-pass resolve (BUG-01..04/12), merge_tiling_bands (BUG-05..08).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/v051_wave_a_logic_test.cc" -o "$build/v051_wave_a_logic_test"
+"$build/v051_wave_a_logic_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Werror "$test/in_pass_resolve_logic_test.cc" -o "$build/in_pass_resolve_logic_test"
+"$build/in_pass_resolve_logic_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Werror "$test/tiling_band_merge_logic_test.cc" -o "$build/tiling_band_merge_logic_test"
+"$build/tiling_band_merge_logic_test" "$cpp"
 # RC 0.5.0 root fix: XmaContextNew concurrency/atomics/parser & GuestScheduler XMA fiber fairness (#66/#167/COD).
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/xma_context_concurrency_test.cc" -o "$build/xma_context_concurrency_test"
 "$build/xma_context_concurrency_test" "$cpp"

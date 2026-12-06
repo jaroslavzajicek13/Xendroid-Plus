@@ -2848,18 +2848,35 @@ VkPipeline VulkanRenderTargetCache::GetDirectHostFormatResolvePipeline(
 
 uint32_t VulkanRenderTargetCache::GetTilingBandSourceTileOffset(
     RenderTargetKey key) const {
-  if (!tiling_band_resolve_rows_ || !key.key ||
-      (key.key != tiling_band_color_key_ &&
-       key.key != tiling_band_depth_key_)) {
-    return 0;
-  }
+  static_assert(uint32_t(xenos::MsaaSamples::k2X) == 1u,
+                "TilingBandTargetTracker expects Xenos MsaaSamples encoding");
+  static_assert(tiling_bands::kMaxColorRenderTargets ==
+                    xenos::kMaxColorRenderTargets,
+                "TilingBandTargetTracker color MRT count mismatch");
+  static_assert(tiling_bands::kMergedTilingBandsHeight ==
+                    kMergedTilingBandsHeight,
+                "kMergedTilingBandsHeight mismatch");
   // The rows in whole tiles (the bands are multiples of the tile height),
   // subtracted from the base of the source like a negative (wrapping) offset -
   // the shaders take the tile index relative to it without wrapping.
-  uint32_t sample_rows =
-      tiling_band_resolve_rows_
-      << uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
-  return sample_rows / xenos::kEdramTileHeightSamples * key.GetPitchTiles();
+  return tiling_band_targets_.ComputeSourceTileOffset(
+      key.key, tiling_band_resolve_rows_, uint32_t(key.msaa_samples),
+      key.GetPitchTiles(), xenos::kEdramTileHeightSamples,
+      kMergedTilingBandsHeight);
+}
+
+bool VulkanRenderTargetCache::IsLastUpdateDrawingIntoTilingBandTargets() const {
+  RenderTarget* const* rts = last_update_accumulated_render_targets();
+  const uint32_t used = last_update_render_pass_key_.depth_and_color_used;
+  const uint32_t depth_key = ((used & 0b1u) && rts[0]) ? rts[0]->key().key : 0u;
+  std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> color_keys{};
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((used & (UINT32_C(1) << (1u + i))) && rts[1 + i]) {
+      color_keys[i] = rts[1 + i]->key().key;
+    }
+  }
+  return tiling_band_targets_.IsDrawingIntoTrackedTargets(depth_key,
+                                                          color_keys);
 }
 
 uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
@@ -2868,11 +2885,16 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
     bool& into_band_targets_out) {
   RenderTarget* const* rts = last_update_accumulated_render_targets();
   const uint32_t used = last_update_render_pass_key_.depth_and_color_used;
-  RenderTargetKey color_key, depth_key;
-  if ((used & 0b10) && rts[1]) {
-    color_key = rts[1]->key();
+  std::array<RenderTargetKey, xenos::kMaxColorRenderTargets> color_keys{};
+  std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> raw_color_keys{};
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((used & (UINT32_C(1) << (1u + i))) && rts[1 + i]) {
+      color_keys[i] = rts[1 + i]->key();
+      raw_color_keys[i] = color_keys[i].key;
+    }
   }
-  if ((used & 0b1) && rts[0]) {
+  RenderTargetKey depth_key;
+  if ((used & 0b1u) && rts[0]) {
     depth_key = rts[0]->key();
   }
   uint32_t replicate = 0;
@@ -2887,28 +2909,35 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
     // A draw replacing the whole screen (a clear by a quad, drawn with the
     // scissor of the screen) leaves no rows of the earlier frame to replace.
     bool grew_band_target = false;
-    if (!tiling_band_color_key_ && is_band_target(color_key)) {
-      const uint32_t prev_height =
-          static_cast<VulkanRenderTarget*>(rts[1])->allocated_guest_height();
-      if (!EnsureRenderTargetHeight(rts[1], kMergedTilingBandsHeight)) {
-        XELOGW(
-            "NoteTilingBandDraw: failed to grow color RT {} to {} rows (OOM); "
-            "skipping band merge for color target",
-            color_key.GetDebugName(), kMergedTilingBandsHeight);
-      } else {
-        if (static_cast<VulkanRenderTarget*>(rts[1])
-                ->allocated_guest_height() != prev_height) {
-          grew_band_target = true;
-        }
-        tiling_band_color_key_ = color_key.key;
-        if (!DrawReplacesArea(false, normalized_depth_control,
-                              normalized_color_mask, vertex_shader,
-                              color_key.GetWidth(), kMergedTilingBandsHeight)) {
-          replicate |= 0b1;
+    // BUG-07: Track, grow, and replicate all 4 color MRTs (color0..3).
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      const RenderTargetKey color_key = color_keys[i];
+      if (is_band_target(color_key) &&
+          tiling_band_targets_.CanRecordColorKey(color_key.key)) {
+        const uint32_t prev_height =
+            static_cast<VulkanRenderTarget*>(rts[1 + i])
+                ->allocated_guest_height();
+        if (!EnsureRenderTargetHeight(rts[1 + i], kMergedTilingBandsHeight)) {
+          XELOGW(
+              "NoteTilingBandDraw: failed to grow color{} RT {} to {} rows "
+              "(OOM); skipping band merge for color target",
+              i, color_key.GetDebugName(), kMergedTilingBandsHeight);
+        } else {
+          if (static_cast<VulkanRenderTarget*>(rts[1 + i])
+                  ->allocated_guest_height() != prev_height) {
+            grew_band_target = true;
+          }
+          if (tiling_band_targets_.TryRecordColorKey(i, color_key.key) &&
+              !DrawReplacesArea(false, normalized_depth_control,
+                                normalized_color_mask, vertex_shader,
+                                color_key.GetWidth(), kMergedTilingBandsHeight,
+                                i)) {
+            replicate |= tiling_bands::TilingBandReplicateColorBit(i);
+          }
         }
       }
     }
-    if (!tiling_band_depth_key_ && is_band_target(depth_key)) {
+    if (!tiling_band_targets_.depth_key && is_band_target(depth_key)) {
       const uint32_t prev_height =
           static_cast<VulkanRenderTarget*>(rts[0])->allocated_guest_height();
       if (!EnsureRenderTargetHeight(rts[0], kMergedTilingBandsHeight)) {
@@ -2921,11 +2950,11 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
                 ->allocated_guest_height() != prev_height) {
           grew_band_target = true;
         }
-        tiling_band_depth_key_ = depth_key.key;
+        tiling_band_targets_.depth_key = depth_key.key;
         if (!DrawReplacesArea(true, normalized_depth_control,
                               normalized_color_mask, vertex_shader,
                               depth_key.GetWidth(), kMergedTilingBandsHeight)) {
-          replicate |= 0b10;
+          replicate |= tiling_bands::kTilingBandReplicateDepthBit;
         }
       }
     }
@@ -2940,19 +2969,21 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
       StageDeferredResolveClearsForLastUpdate();
     }
   }
-  into_band_targets_out =
-      (color_key.key && color_key.key == tiling_band_color_key_) ||
-      (depth_key.key && depth_key.key == tiling_band_depth_key_);
+  into_band_targets_out = tiling_band_targets_.IsDrawingIntoTrackedTargets(
+      depth_key.key, raw_color_keys);
   return replicate;
 }
 
 void VulkanRenderTargetCache::ReplicateTilingBandRows(uint32_t render_targets,
                                                       uint32_t band_rows) {
   RenderTarget* const* rts = last_update_accumulated_render_targets();
-  if ((render_targets & 0b1) && rts[1]) {
-    ReplicateTilingBandRenderTargetRows(rts[1], band_rows);
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((render_targets & tiling_bands::TilingBandReplicateColorBit(i)) &&
+        rts[1 + i]) {
+      ReplicateTilingBandRenderTargetRows(rts[1 + i], band_rows);
+    }
   }
-  if ((render_targets & 0b10) && rts[0]) {
+  if ((render_targets & tiling_bands::kTilingBandReplicateDepthBit) && rts[0]) {
     ReplicateTilingBandRenderTargetRows(rts[0], band_rows);
   }
 }
@@ -3011,22 +3042,24 @@ void VulkanRenderTargetCache::ReplicateTilingBandRenderTargetRows(
   rt.SetUsage(kCopyStageMask, kCopyAccessMask, VK_IMAGE_LAYOUT_GENERAL);
   command_processor_.SubmitBarriers(true);
   VkImageCopy regions[8];
-  uint32_t region_count = 0;
-  for (uint32_t y = band_rows; y < height && region_count < 8;
-       y += band_rows) {
-    VkImageCopy& region = regions[region_count++];
-    region.srcSubresource.aspectMask = aspect;
-    region.srcSubresource.mipLevel = 0;
-    region.srcSubresource.baseArrayLayer = 0;
-    region.srcSubresource.layerCount = 1;
-    region.srcOffset = {0, 0, 0};
-    region.dstSubresource = region.srcSubresource;
-    region.dstOffset = {0, int32_t(y), 0};
-    region.extent = {width, std::min(band_rows, height - y), 1};
+  uint32_t y = band_rows;
+  while (y < height) {
+    uint32_t region_count = 0;
+    for (; y < height && region_count < 8; y += band_rows) {
+      VkImageCopy& region = regions[region_count++];
+      region.srcSubresource.aspectMask = aspect;
+      region.srcSubresource.mipLevel = 0;
+      region.srcSubresource.baseArrayLayer = 0;
+      region.srcSubresource.layerCount = 1;
+      region.srcOffset = {0, 0, 0};
+      region.dstSubresource = region.srcSubresource;
+      region.dstOffset = {0, int32_t(y), 0};
+      region.extent = {width, std::min(band_rows, height - y), 1};
+    }
+    command_processor_.deferred_command_buffer().CmdVkCopyImage(
+        rt.image(), VK_IMAGE_LAYOUT_GENERAL, rt.image(),
+        VK_IMAGE_LAYOUT_GENERAL, region_count, regions);
   }
-  command_processor_.deferred_command_buffer().CmdVkCopyImage(
-      rt.image(), VK_IMAGE_LAYOUT_GENERAL, rt.image(), VK_IMAGE_LAYOUT_GENERAL,
-      region_count, regions);
   // Back to drawing (submitted when the render pass is entered).
   VkPipelineStageFlags draw_stage_mask;
   VkAccessFlags draw_access_mask;

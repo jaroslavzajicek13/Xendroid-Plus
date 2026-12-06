@@ -101,9 +101,9 @@ enum class IbOpKind : uint8_t {
   kBinMaskLo = 8,        // arg0=value, predicated
   kBinMaskHi = 9,        // arg0=value, predicated
   kBinSelectLo = 10,     // arg0=value, predicated (calls OnBinSelectWritten)
-  kBinSelectHi = 11,     // arg0=value, predicated
+  kBinSelectHi = 11,     // arg0=value, predicated (calls OnBinSelectWritten)
   kBinMask = 12,         // arg0=val_hi, arg1=val_lo, predicated
-  kBinSelect = 13,       // arg0=val_hi, arg1=val_lo, predicated
+  kBinSelect = 13,       // arg0=val_hi, arg1=val_lo, predicated (calls OnBinSelectWritten)
   kNestedIb = 14,        // arg0=list_ptr_gpu, arg1=list_length, post_packet_byte_offset, predicated (NEVER inlined!)
 };
 

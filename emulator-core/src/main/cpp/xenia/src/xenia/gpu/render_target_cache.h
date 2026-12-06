@@ -824,13 +824,13 @@ class RenderTargetCache {
                                           RenderTargetKey dest) const;
 
   // merge_tiling_bands: whether the draw just updated replaces the depth and
-  // stencil (depth) or the color of render target 0 everywhere in
-  // [0, width) x [0, height) before the scissor - a clear by a quad.
+  // stencil (depth) or the color of render target |color_rt_index| everywhere
+  // in [0, width) x [0, height) before the scissor - a clear by a quad.
   bool DrawReplacesArea(bool depth,
                         reg::RB_DEPTHCONTROL normalized_depth_control,
                         uint32_t normalized_color_mask,
                         const Shader& vertex_shader, uint32_t width,
-                        uint32_t height);
+                        uint32_t height, uint32_t color_rt_index = 0);
 
  private:
   const RegisterFile& register_file_;

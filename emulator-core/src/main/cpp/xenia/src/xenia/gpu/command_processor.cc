@@ -1281,48 +1281,80 @@ void CommandProcessor::BinTraceOpcode(uint32_t opcode) {
   }
 }
 
+void CommandProcessor::SyncTilingBandStateMirrors() {
+  tiling_band_ = tiling_band_state_.logical_band;
+  tiling_band_select_ = tiling_band_state_.current_select;
+  tiling_band_select_dirty_ = tiling_band_state_.select_dirty;
+  tiling_band_paused_ = tiling_band_state_.paused;
+  tiling_band_sequence_ = tiling_band_state_.sequence;
+  tiling_band_merge_ok_ = tiling_band_state_.merge_ok;
+  tiling_band_call_depth_ = tiling_band_state_.call_depth;
+}
+
+void CommandProcessor::FlushTilingBandStats() {
+  if (cvars::merge_tiling_bands_log && tiling_band_stat_draws_) {
+    tiling_band_stat_sum_draws_ += tiling_band_stat_draws_;
+    tiling_band_stat_sum_skipped_ += tiling_band_stat_skipped_;
+    tiling_band_stat_sum_rescued_ += tiling_band_stat_rescued_;
+    if (++tiling_band_stat_sequences_ >= 150) {
+      const double n = double(tiling_band_stat_sequences_);
+      XELOGI(
+          "TilingBands: {} sequences | per sequence draws={:.1f} "
+          "skipped={:.1f} rescued_by_call_sites={:.1f} (call sites {})",
+          tiling_band_stat_sequences_, tiling_band_stat_sum_draws_ / n,
+          tiling_band_stat_sum_skipped_ / n,
+          tiling_band_stat_sum_rescued_ / n,
+          cvars::merge_tiling_bands_call_sites ? "on" : "off");
+      tiling_band_stat_sum_draws_ = 0;
+      tiling_band_stat_sum_skipped_ = 0;
+      tiling_band_stat_sum_rescued_ = 0;
+      tiling_band_stat_sequences_ = 0;
+    }
+  }
+  tiling_band_stat_draws_ = 0;
+  tiling_band_stat_skipped_ = 0;
+  tiling_band_stat_rescued_ = 0;
+}
+
+void CommandProcessor::EndTilingBandSequence(bool reset_learned_hint) {
+  FlushTilingBandStats();
+  tiling_band_state_.EndSequence(reset_learned_hint);
+  SyncTilingBandStateMirrors();
+  tiling_band_draw_from_later_band_ = false;
+  tiling_band_draw_participates_ = false;
+  tiling_band_draw_physical_band_ = 0;
+  tiling_band_draw_y_offset_cp_ = 0;
+  ClearTilingBandDraws();
+}
+
+void CommandProcessor::OnTilingBandEndFrame() {
+  EndTilingBandSequence(/*reset_learned_hint=*/false);
+}
+
 void CommandProcessor::OnBinSelectWritten() {
   if (!cvars::merge_tiling_bands) {
-    tiling_band_ = -1;
-    return;
-  }
-  const uint32_t select = uint32_t(bin_select_);
-  if (select == UINT32_MAX) {
-    tiling_band_ = -1;
-    return;
-  }
-  if (tiling_band_ < 0) {
-    if (cvars::merge_tiling_bands_log && tiling_band_stat_draws_) {
-      tiling_band_stat_sum_draws_ += tiling_band_stat_draws_;
-      tiling_band_stat_sum_skipped_ += tiling_band_stat_skipped_;
-      tiling_band_stat_sum_rescued_ += tiling_band_stat_rescued_;
-      if (++tiling_band_stat_sequences_ >= 150) {
-        const double n = double(tiling_band_stat_sequences_);
-        XELOGI(
-            "TilingBands: {} sequences | per sequence draws={:.1f} "
-            "skipped={:.1f} rescued_by_call_sites={:.1f} (call sites {})",
-            tiling_band_stat_sequences_, tiling_band_stat_sum_draws_ / n,
-            tiling_band_stat_sum_skipped_ / n,
-            tiling_band_stat_sum_rescued_ / n,
-            cvars::merge_tiling_bands_call_sites ? "on" : "off");
-        tiling_band_stat_sum_draws_ = 0;
-        tiling_band_stat_sum_skipped_ = 0;
-        tiling_band_stat_sum_rescued_ = 0;
-        tiling_band_stat_sequences_ = 0;
-      }
+    if (tiling_band_ >= 0 || tiling_band_select_dirty_) {
+      EndTilingBandSequence(/*reset_learned_hint=*/true);
     }
-    tiling_band_stat_draws_ = 0;
-    tiling_band_stat_skipped_ = 0;
-    tiling_band_stat_rescued_ = 0;
-    tiling_band_ = 0;
-    ++tiling_band_sequence_;
-    tiling_band_merge_ok_ = true;
-    tiling_band_call_depth_ = ib_call_depth_;
-    ClearTilingBandDraws();
-  } else if (select != tiling_band_select_) {
-    ++tiling_band_;
+    return;
   }
-  tiling_band_select_ = select;
+  // BUG-08: Lazily commit bin_select_ on the next draw/copy so separate
+  // PM4_SET_BIN_SELECT_LO + PM4_SET_BIN_SELECT_HI writes combine into one
+  // 64-bit transition without spurious intermediate bands.
+  tiling_band_state_.MarkBinSelectDirty(ib_call_depth_, bin_select_);
+  tiling_band_select_dirty_ = true;
+}
+
+void CommandProcessor::CommitPendingBinSelect() {
+  const tiling_bands::BinSelectAction action =
+      tiling_band_state_.CommitBinSelect(bin_select_,
+                                         cvars::merge_tiling_bands);
+  SyncTilingBandStateMirrors();
+  if (action == tiling_bands::BinSelectAction::kStartedNewSequence ||
+      action == tiling_bands::BinSelectAction::kEndedSequence) {
+    FlushTilingBandStats();
+    ClearTilingBandDraws();
+  }
 }
 
 void CommandProcessor::ClearTilingBandDraws() {
@@ -1332,11 +1364,54 @@ void CommandProcessor::ClearTilingBandDraws() {
 
 bool CommandProcessor::PrepareTilingBandDraw() {
   tiling_band_draw_from_later_band_ = false;
-  if (tiling_band_ < 0 || !tiling_band_merge_ok_ ||
+  tiling_band_draw_participates_ = false;
+  tiling_band_draw_physical_band_ = 0;
+  tiling_band_draw_y_offset_cp_ = 0;
+  // Commit any pending 64-bit LO/HI bin_select write before inspecting
+  // EdramMode::kCopy so inter-band resolves see the exact paused/active state.
+  if (tiling_band_select_dirty_) {
+    CommitPendingBinSelect();
+  }
+  if (tiling_band_ < 0 || tiling_band_paused_ || !tiling_band_merge_ok_ ||
       register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
           xenos::EdramMode::kCopy) {
     return true;
   }
+  const auto window_scissor_tl =
+      register_file_->Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
+  const auto window_scissor_br =
+      register_file_->Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
+  const auto screen_scissor_tl =
+      register_file_->Get<reg::PA_SC_SCREEN_SCISSOR_TL>();
+  const auto screen_scissor_br =
+      register_file_->Get<reg::PA_SC_SCREEN_SCISSOR_BR>();
+  const auto window_offset = register_file_->Get<reg::PA_SC_WINDOW_OFFSET>();
+  const auto surface_info = register_file_->Get<reg::RB_SURFACE_INFO>();
+
+  tiling_bands::DrawEvalInput eval_in{};
+  eval_in.window_scissor_tl_y = window_scissor_tl.tl_y;
+  eval_in.window_scissor_br_y = window_scissor_br.br_y;
+  eval_in.window_offset_disable = window_scissor_tl.window_offset_disable != 0;
+  eval_in.window_y_offset = window_offset.window_y_offset;
+  eval_in.screen_scissor_tl_y = screen_scissor_tl.tl_y;
+  eval_in.screen_scissor_br_y = screen_scissor_br.br_y;
+  eval_in.vport_y_scale =
+      register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE);
+  eval_in.vport_y_offset =
+      register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET);
+  eval_in.is_multisampled =
+      surface_info.msaa_samples >= xenos::MsaaSamples::k2X;
+
+  const tiling_bands::DrawEvalResult eval =
+      tiling_band_state_.EvaluateDraw(eval_in);
+  if (eval.status == tiling_bands::DrawEvalStatus::kDisable) {
+    DisableTilingBandMerge();
+    return true;
+  }
+  if (eval.status == tiling_bands::DrawEvalStatus::kDefer) {
+    return true;
+  }
+
   // The address right past the packet tells the draw apart (the bands replay
   // the same command buffers), with the calls made inside the scene on the
   // way to it (beyond 32 bits, so never equal to an address alone).
@@ -1352,7 +1427,10 @@ bool CommandProcessor::PrepareTilingBandDraw() {
           (UINT64_C(1) << 63);
     }
   }
-  const uint32_t band = uint32_t(tiling_band_);
+  // BUG-06: Use physical Y band index (derived from -window_y_offset) so nested
+  // bin_select transitions within the same Y strip (e.g. Fable II) share a band
+  // index while Forza Horizon's first_band + call_sites semantics stay intact.
+  const uint32_t band = eval.physical_band;
   const TilingBandDrawSet::InsertResult result = tiling_band_draws_.Insert(
       call_sites ? call_key : uint64_t(address), band);
   if (log) {
@@ -1371,7 +1449,7 @@ bool CommandProcessor::PrepareTilingBandDraw() {
     }
   }
   if (result == TilingBandDrawSet::InsertResult::kEarlierBand) {
-    // Already drawn in an earlier band.
+    // Already drawn in an earlier physical Y band.
     if (log) {
       ++tiling_band_stat_skipped_;
     }
@@ -1380,6 +1458,9 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   // Executed for the first time (kNew) or replayed within its own band
   // (kSameBand) - draw in both cases.
   tiling_band_draw_from_later_band_ = band > 0;
+  tiling_band_draw_participates_ = true;
+  tiling_band_draw_physical_band_ = band;
+  tiling_band_draw_y_offset_cp_ = eval.y_offset;
   return true;
 }
 
@@ -2031,7 +2112,7 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   held_guest_signals_.clear();
   ResetZPDState();
   ResetVIZState();
-  ClearTilingBandDraws();
+  EndTilingBandSequence(/*reset_learned_hint=*/true);
   ib_call_depth_ = 0;
   recent_packets_read_ = 0;
   InvalidatePm4IbCache();
@@ -2047,6 +2128,7 @@ bool CommandProcessor::SetupContext() {
 }
 
 void CommandProcessor::ShutdownContext() {
+  EndTilingBandSequence(/*reset_learned_hint=*/true);
   ShutdownPm4IbCache();
   ResetVIZState();
   ResetZPDState();

@@ -124,7 +124,9 @@ foreach ($Pair in @(
   @("fiber_crash_dladdr_test", $Cpp),
   @("gpu_float24_sample_rate_test", $Cpp),
   @("gpu_spirv_const_oob_test", $Cpp),
-  @("gpu_tiling_band_merge_test", $Cpp)
+  @("gpu_tiling_band_merge_test", $Cpp),
+  @("in_pass_resolve_logic_test", $Cpp),
+  @("tiling_band_merge_logic_test", $Cpp)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]
@@ -191,6 +193,17 @@ foreach ($XmaSchedName in @("xma_context_concurrency_test", "guest_scheduler_fai
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $XmaSchedName" }
     $Passed++
   }
+}
+
+# v0.5.1 Wave A (BUG-09/10 UMA read-watch & drained priming, BUG-16 ADPF deadline/active TIDs, BUG-20 2-bit SPIR-V non-finite analysis).
+$WaveASrc = Join-Path $TestDir "v051_wave_a_logic_test.cc"
+if (Test-Path $WaveASrc) {
+  $WaveAExe = Join-Path $BuildDir "v051_wave_a_logic_test.exe"
+  & $Compiler @CommonFlags "-pthread" $WaveASrc -o $WaveAExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_a_logic_test" }
+  & $WaveAExe $Root
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_a_logic_test" }
+  $Passed++
 }
 
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
