@@ -39,6 +39,7 @@
 #include "xenia/gpu/spirv_builtin_geometry_shader.h"
 #include "xenia/gpu/spirv_compatibility.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
@@ -2185,18 +2186,17 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   config_out.vertex_shader = vs_obj;
   config_out.fragment_shader = fs_obj;
 
-  const xenos::MsaaSamples host_msaa_samples =
-      description.render_pass_key.GetHostMsaaSamples();
-  if (host_msaa_samples == xenos::MsaaSamples::k2X &&
-      !render_target_cache_.IsMsaa2xSupported(
-          description.render_pass_key.depth_and_color_used != 0)) {
-    config_out.rasterization_samples = VK_SAMPLE_COUNT_4_BIT;
-    config_out.sample_mask = 0b1001;
-  } else {
-    config_out.rasterization_samples =
-        VkSampleCountFlagBits(uint32_t(1) << uint32_t(host_msaa_samples));
-    config_out.sample_mask = UINT32_MAX;
-  }
+  // BUG-12: align VK_EXT_shader_object rasterization samples with single-sample
+  // MSAA render-target storage to avoid RenderPass 1x vs draw 2x/4x VUIDs.
+  const resolve_opts::MultisampleRasterizationConfig msaa_cfg =
+      resolve_opts::ResolveMultisampleRasterizationConfig(
+          uint32_t(description.render_pass_key.GetHostMsaaSamples()),
+          render_target_cache_.msaa_single_sample_rasterization(),
+          render_target_cache_.IsMsaa2xSupported(
+              description.render_pass_key.depth_and_color_used != 0));
+  config_out.rasterization_samples =
+      VkSampleCountFlagBits(msaa_cfg.rasterization_samples);
+  config_out.sample_mask = msaa_cfg.sample_mask;
   config_out.alpha_to_coverage_enable =
       (description.alpha_to_coverage && cvars::host_alpha_to_coverage)
           ? VK_TRUE
@@ -3612,23 +3612,29 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   multisample_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   // 4x MSAA attachments stored at 2x (host_2x) rasterize with 2 samples.
-  const xenos::MsaaSamples host_msaa_samples =
-      description.render_pass_key.GetHostMsaaSamples();
-  if (host_msaa_samples == xenos::MsaaSamples::k2X &&
-      !render_target_cache_.IsMsaa2xSupported(
+  // BUG-12: when vulkan_msaa_single_sample_storage is active, host render
+  // passes and images are forced to VK_SAMPLE_COUNT_1_BIT, so pipeline
+  // rasterizationSamples (and sample_mask / sampleShadingEnable) must match.
+  const resolve_opts::MultisampleRasterizationConfig msaa_cfg =
+      resolve_opts::ResolveMultisampleRasterizationConfig(
+          uint32_t(description.render_pass_key.GetHostMsaaSamples()),
           !edram_fragment_shader_interlock &&
-          description.render_pass_key.depth_and_color_used != 0)) {
+              render_target_cache_.msaa_single_sample_rasterization(),
+          render_target_cache_.IsMsaa2xSupported(
+              !edram_fragment_shader_interlock &&
+              description.render_pass_key.depth_and_color_used != 0));
+  const xenos::MsaaSamples host_msaa_samples =
+      xenos::MsaaSamples(msaa_cfg.effective_host_msaa);
+  multisample_state.rasterizationSamples =
+      VkSampleCountFlagBits(msaa_cfg.rasterization_samples);
+  sample_mask = msaa_cfg.sample_mask;
+  if (msaa_cfg.use_sample_mask) {
     // Using sample 0 as 0 and 3 as 1 for 2x instead (not exactly the same
     // sample locations, but still top-left and bottom-right - however, this can
     // be adjusted with custom sample locations).
-    multisample_state.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
-    sample_mask = 0b1001;
     // TODO(Triang3l): Research sample mask behavior without attachments (in
     // Direct3D, it's completely ignored in this case).
     multisample_state.pSampleMask = &sample_mask;
-  } else {
-    multisample_state.rasterizationSamples =
-        VkSampleCountFlagBits(uint32_t(1) << uint32_t(host_msaa_samples));
   }
   // Only with the option on: otherwise the pixel shaders emulate it, and a
   // stored description with the bit must not add the host's on top.
@@ -4496,6 +4502,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
   }
   if (command_processor_.use_descriptor_buffer()) {
     vk_pipeline_cache_name += ".dbuf";
+  }
+  if (render_target_cache_.msaa_single_sample_rasterization()) {
+    vk_pipeline_cache_name += ".msaa1x";
   }
   vk_pipeline_cache_path_ =
       shader_storage_local_root / (vk_pipeline_cache_name + ".vk.bin");
