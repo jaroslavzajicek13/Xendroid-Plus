@@ -31,6 +31,20 @@ inline constexpr uint32_t kMergedTilingBandsHeight = 720u;
 inline constexpr uint32_t kMinTilingBandRows = 32u;
 inline constexpr uint32_t kMaxColorRenderTargets = 4u;
 inline constexpr uint32_t kMaxPhysicalTilingBands = 32u;
+inline constexpr uint32_t kMaxBand0ResolvedTargets = 8u;
+inline constexpr uint32_t kMaxFullscreenWrittenRts = 16u;
+// Shared Xbox 360 Xenos unbinned/first-tile bit in bin_select that may appear
+// alongside distinct band bits across paused transitions (P1-2).
+inline constexpr uint64_t kBinSelectUnbinnedBit = UINT64_C(0x80000000);
+
+constexpr bool HasCommonBinBits(uint64_t a, uint64_t b) {
+  const uint64_t a_bins = a & ~kBinSelectUnbinnedBit;
+  const uint64_t b_bins = b & ~kBinSelectUnbinnedBit;
+  if (a_bins != 0u || b_bins != 0u) {
+    return (a_bins & b_bins) != 0u;
+  }
+  return (a & b) != 0u;
+}
 
 // BUG-07: 5-bit tiling-band replication mask matching RenderPassKey's
 // depth_and_color_used bit layout: bit 0 = depth (rts[0]), bits 1..4 =
@@ -190,13 +204,16 @@ struct AdjustedScissorY {
 };
 
 // Adjusts a draw's RT-local vertical scissor to the merged [0, merged_height)
-// render target. Full-band draws expand downward to merged_height starting at
-// draw_y_offset; smaller/last-band draws shift by draw_y_offset and clamp.
+// render target. When |expand| is true, full-band draws expand downward to
+// merged_height starting at draw_y_offset; when |expand| is false (e.g. P0-1
+// post-resolve per-band draws), always shift by draw_y_offset and clamp.
 constexpr AdjustedScissorY AdjustMergedBandScissorY(
     int32_t offset_y, uint32_t extent_height, uint32_t band_rows,
-    int32_t draw_y_offset, uint32_t merged_height = kMergedTilingBandsHeight) {
-  if (offset_y == 0 && band_rows > 0u && extent_height >= band_rows &&
-      draw_y_offset >= 0 && static_cast<uint32_t>(draw_y_offset) < merged_height) {
+    int32_t draw_y_offset, uint32_t merged_height = kMergedTilingBandsHeight,
+    bool expand = true) {
+  if (expand && offset_y == 0 && band_rows > 0u && extent_height >= band_rows &&
+      draw_y_offset >= 0 &&
+      static_cast<uint32_t>(draw_y_offset) < merged_height) {
     return AdjustedScissorY{
         draw_y_offset,
         merged_height - static_cast<uint32_t>(draw_y_offset),
@@ -241,6 +258,8 @@ struct DrawEvalInput {
   uint32_t screen_scissor_tl_y = 0;
   uint32_t screen_scissor_br_y = 8192u;
   uint32_t rt_allocated_height_hint = 0;
+  uint32_t msaa_samples = 0;
+  uint32_t surface_pitch = 0;
   float vport_y_scale = 0.0f;
   float vport_y_offset = 0.0f;
   bool is_multisampled = true;
@@ -284,6 +303,75 @@ struct TilingBandSequenceState {
   std::array<uint32_t, kMaxPhysicalTilingBands> physical_y_offsets{};
   uint32_t physical_y_count = 1u;
   uint32_t learned_band_rows_hint = 0;
+  uint32_t learned_band_rows_msaa = 0;
+  uint32_t learned_band_rows_pitch = 0;
+  // P0-1: Fixed tracker of EDRAM targets resolved in Band 0 (resolve_y_offset
+  // == 0 after band_rows latches). A target only switches Band >= 1 draws to
+  // per-band execution if Band 0 ALSO drew to that target post-resolve (e.g.
+  // AC1 R4/R5 -> D1720..1746 -> R6/R7), preserving Band 1 -> Band 2 first_band
+  // scissor expansion & deduplication in single-pass 3-band games (Forza
+  // Horizon, GTA IV).
+  struct Band0ResolvedTarget {
+    bool is_depth = false;
+    uint32_t edram_base = 0;
+    bool drawn_after_resolve_in_band0 = false;
+  };
+  std::array<Band0ResolvedTarget, kMaxBand0ResolvedTargets>
+      band0_resolved_targets{};
+  uint32_t band0_resolved_target_count = 0;
+
+  void MarkBand0ResolvedTarget(bool is_depth, uint32_t edram_base) {
+    if (IsBand0ResolvedTarget(is_depth, edram_base)) {
+      return;
+    }
+    if (band0_resolved_target_count < kMaxBand0ResolvedTargets) {
+      band0_resolved_targets[band0_resolved_target_count++] =
+          Band0ResolvedTarget{is_depth, edram_base, false};
+    }
+  }
+
+  bool IsBand0ResolvedTarget(bool is_depth, uint32_t edram_base) const {
+    for (uint32_t i = 0; i < band0_resolved_target_count; ++i) {
+      if (band0_resolved_targets[i].is_depth == is_depth &&
+          band0_resolved_targets[i].edram_base == edram_base) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool NoteDrawOnBand0ResolvedTarget(
+      uint32_t physical_band, bool writes_depth, uint32_t depth_base,
+      uint32_t color_write_slot_mask,
+      const std::array<uint32_t, kMaxColorRenderTargets>& color_bases) {
+    if (band0_resolved_target_count == 0u) {
+      return false;
+    }
+    bool hit = false;
+    auto check_target = [&](bool is_depth, uint32_t edram_base) {
+      for (uint32_t i = 0; i < band0_resolved_target_count; ++i) {
+        auto& entry = band0_resolved_targets[i];
+        if (entry.is_depth == is_depth && entry.edram_base == edram_base) {
+          if (physical_band == 0u) {
+            entry.drawn_after_resolve_in_band0 = true;
+            hit = true;
+          } else if (entry.drawn_after_resolve_in_band0) {
+            hit = true;
+          }
+          break;
+        }
+      }
+    };
+    if (writes_depth) {
+      check_target(true, depth_base);
+    }
+    for (uint32_t i = 0; i < kMaxColorRenderTargets; ++i) {
+      if ((color_write_slot_mask & (UINT32_C(1) << i)) != 0u) {
+        check_target(false, color_bases[i]);
+      }
+    }
+    return hit;
+  }
 
   void MarkBinSelectDirty(uint32_t current_call_depth, uint64_t select_value) {
     const bool is_unpred = IsPausedOrInactiveBinSelect(select_value);
@@ -315,8 +403,11 @@ struct TilingBandSequenceState {
     active_y_offset = 0;
     physical_y_offsets.fill(0u);
     physical_y_count = 1u;
+    band0_resolved_target_count = 0u;
     if (reset_learned_hint) {
       learned_band_rows_hint = 0u;
+      learned_band_rows_msaa = 0u;
+      learned_band_rows_pitch = 0u;
     }
   }
 
@@ -339,6 +430,7 @@ struct TilingBandSequenceState {
     active_y_offset = 0;
     physical_y_offsets.fill(0u);
     physical_y_count = 1u;
+    band0_resolved_target_count = 0u;
   }
 
   BinSelectAction CommitBinSelect(uint64_t select, bool merge_enabled) {
@@ -350,6 +442,8 @@ struct TilingBandSequenceState {
         return BinSelectAction::kEndedSequence;
       }
       learned_band_rows_hint = 0u;
+      learned_band_rows_msaa = 0u;
+      learned_band_rows_pitch = 0u;
       return BinSelectAction::kNone;
     }
     if (IsPausedOrInactiveBinSelect(select)) {
@@ -365,10 +459,12 @@ struct TilingBandSequenceState {
       return BinSelectAction::kStartedNewSequence;
     }
     if (paused) {
-      // BUG-06: Resume the paused sequence when the new select introduces
-      // disjoint bin bits; start a new sequence when any bit repeats (e.g. a
-      // second tiling pass in the same frame or next frame).
-      if ((select & seen_select_mask) != 0u) {
+      // BUG-06 + P1-2: Resume the paused sequence when |select| introduces at
+      // least one new bin bit (ignoring shared unbinned bit 31 = 0x80000000);
+      // start a new sequence when all bin bits were already seen.
+      const uint64_t bin_bits = select & ~kBinSelectUnbinnedBit;
+      const uint64_t check_bits = bin_bits != 0u ? bin_bits : select;
+      if ((check_bits & ~seen_select_mask) == 0u) {
         StartNewSequence(select);
         return BinSelectAction::kStartedNewSequence;
       }
@@ -432,9 +528,15 @@ struct TilingBandSequenceState {
       latch_in.window_y_offset = in.window_y_offset;
       latch_in.screen_scissor_tl_y = in.screen_scissor_tl_y;
       latch_in.screen_scissor_br_y = in.screen_scissor_br_y;
+      const uint32_t matched_learned_hint =
+          (learned_band_rows_hint != 0u &&
+           in.msaa_samples == learned_band_rows_msaa &&
+           in.surface_pitch == learned_band_rows_pitch)
+              ? learned_band_rows_hint
+              : 0u;
       latch_in.rt_allocated_height_hint = in.rt_allocated_height_hint
                                               ? in.rt_allocated_height_hint
-                                              : learned_band_rows_hint;
+                                              : matched_learned_hint;
       latch_in.is_multisampled = in.is_multisampled;
       latch_in.draw_scale_x = in.draw_scale_x;
       latch_in.draw_scale_y = in.draw_scale_y;
@@ -456,11 +558,14 @@ struct TilingBandSequenceState {
       }
       if (st == BandLatchStatus::kLatchedFromWindowOffset) {
         // Band 0 never latched a bounded scissor (so NoteTilingBandDraw never
-        // ran with first_band = true). Cache the learned height for the next
-        // sequence/frame when Band 0 actually executed unbounded MSAA draws,
-        // and disable merge for this sequence so frame 0 renders cleanly.
+        // ran with first_band = true). Cache the learned height + (msaa, pitch)
+        // signature (P1-1) for the next sequence/frame when Band 0 actually
+        // executed unbounded MSAA draws, and disable merge for this sequence so
+        // frame 0 renders cleanly.
         if (saw_unlatched_band0_draw) {
           learned_band_rows_hint = latched;
+          learned_band_rows_msaa = in.msaa_samples;
+          learned_band_rows_pitch = in.surface_pitch;
         }
         merge_ok = false;
         out.status = DrawEvalStatus::kDisable;
@@ -470,6 +575,8 @@ struct TilingBandSequenceState {
       latched_from_hint = (st == BandLatchStatus::kLatchedFromRtHint);
       if (st == BandLatchStatus::kLatchedFromScissor) {
         learned_band_rows_hint = 0u;
+        learned_band_rows_msaa = 0u;
+        learned_band_rows_pitch = 0u;
       }
       latched_band0_select_mask = current_select;
       band0_vport_y_scale = in.vport_y_scale;
@@ -493,7 +600,7 @@ struct TilingBandSequenceState {
       // Optional viewport-Y shift fallback for titles that shift
       // PA_CL_VPORT_YOFFSET instead of PA_SC_WINDOW_OFFSET across bands.
       if (logical_band > 0 && !uses_window_y_offset &&
-          (current_select & latched_band0_select_mask) == 0u &&
+          !HasCommonBinBits(current_select, latched_band0_select_mask) &&
           std::isfinite(in.vport_y_scale) &&
           std::isfinite(band0_vport_y_scale) &&
           in.vport_y_scale == band0_vport_y_scale &&
@@ -545,7 +652,7 @@ struct TilingBandSequenceState {
     // the draw, so IssueCopy() resolves Band 1/2 from the right rows even when
     // every scene draw in that band was skipped as kEarlierBand.
     if (y_offset > 0u || !uses_window_y_offset ||
-        (current_select & latched_band0_select_mask) != 0u) {
+        HasCommonBinBits(current_select, latched_band0_select_mask)) {
       active_physical_band = phys_band;
       active_y_offset = y_offset;
     }
@@ -559,6 +666,61 @@ struct TilingBandSequenceState {
 
   bool is_active() const { return logical_band >= 0 && !paused && merge_ok; }
   bool is_resolve_active() const { return logical_band >= 0 && merge_ok; }
+};
+
+// P0-2: Fixed tracker of MSAA render target keys written by unmerged full-height
+// draws (eff.tl_y == 0 && eff.height >= kMergedTilingBandsHeight, e.g. Fable II
+// R9 1120x720 Z-prepass on depth@1008). Suppresses row replication in
+// NoteTilingBandDraw() so [0, 144) does not overwrite real [576, 720) depth,
+// while partial-height resolve clears (< 720) erase the key to preserve band
+// replication (Forza Horizon 1/2).
+struct TilingBandFullscreenRtTracker {
+  std::array<uint32_t, kMaxFullscreenWrittenRts> keys{};
+  uint32_t count = 0;
+
+  void Reset() {
+    keys.fill(0u);
+    count = 0u;
+  }
+
+  bool Contains(uint32_t key) const {
+    if (!key) {
+      return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      if (keys[i] == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void MarkWritten(uint32_t key) {
+    if (!key || Contains(key)) {
+      return;
+    }
+    if (count < kMaxFullscreenWrittenRts) {
+      keys[count++] = key;
+    } else {
+      for (uint32_t i = 1; i < kMaxFullscreenWrittenRts; ++i) {
+        keys[i - 1] = keys[i];
+      }
+      keys[kMaxFullscreenWrittenRts - 1] = key;
+    }
+  }
+
+  void Erase(uint32_t key) {
+    if (!key) {
+      return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      if (keys[i] == key) {
+        keys[i] = keys[--count];
+        keys[count] = 0u;
+        return;
+      }
+    }
+  }
 };
 
 // BUG-07: Tracks depth + all 4 color MRT render target keys for the current

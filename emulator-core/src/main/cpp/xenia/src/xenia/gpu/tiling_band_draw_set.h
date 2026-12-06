@@ -54,6 +54,23 @@ struct TilingBandDrawSet {
     }
   }
 
+  bool ContainsEarlierBand(uint64_t key, uint32_t band) const {
+    if (!epoch || slots.empty()) {
+      return false;
+    }
+    const size_t mask = slots.size() - 1;
+    size_t index = size_t((key * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & mask;
+    for (;;) {
+      if (slots[index].epoch != epoch) {
+        return false;
+      }
+      if (slots[index].key == key) {
+        return slots[index].first_band != band;
+      }
+      index = (index + 1) & mask;
+    }
+  }
+
   InsertResult Insert(uint64_t key, uint32_t band) {
     if (!epoch) {
       epoch = 1;

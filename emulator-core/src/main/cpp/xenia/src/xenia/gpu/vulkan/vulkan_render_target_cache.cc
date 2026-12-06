@@ -2486,6 +2486,7 @@ void VulkanRenderTargetCache::ClearCache() {
   // ClearCache may delete (a source that just lost its EDRAM range).
   ClearPendingDrawPassTransfers();
   DiscardAllDeferredResolveClears();
+  tiling_band_fullscreen_written_rts_.Reset();
 
   RenderTargetCache::ClearCache();
 }
@@ -2879,6 +2880,42 @@ bool VulkanRenderTargetCache::IsLastUpdateDrawingIntoTilingBandTargets() const {
                                                           color_keys);
 }
 
+void VulkanRenderTargetCache::NoteUnmergedFullscreenDraw(
+    reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask) {
+  RenderTarget* const* rts = last_update_accumulated_render_targets();
+  const uint32_t used = last_update_render_pass_key_.depth_and_color_used;
+  if ((used & 0b1u) && rts[0]) {
+    const RenderTargetKey depth_key = rts[0]->key();
+    if (depth_key.key && depth_key.msaa_samples >= xenos::MsaaSamples::k2X) {
+      const RegisterFile& regs = register_file();
+      const auto stencil_refmask = regs.Get<reg::RB_STENCILREFMASK>();
+      const auto stencil_refmask_bf = regs.Get<reg::RB_STENCILREFMASK>(
+          XE_GPU_REG_RB_STENCILREFMASK_BF);
+      const bool stencil_writes =
+          normalized_depth_control.stencil_enable &&
+          (stencil_refmask.stencilwritemask != 0 ||
+           (normalized_depth_control.backface_enable &&
+            stencil_refmask_bf.stencilwritemask != 0));
+      const bool depth_writes = (normalized_depth_control.z_enable &&
+                                 normalized_depth_control.z_write_enable) ||
+                                stencil_writes;
+      if (depth_writes) {
+        tiling_band_fullscreen_written_rts_.MarkWritten(depth_key.key);
+      }
+    }
+  }
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if ((used & (UINT32_C(1) << (1u + i))) && rts[1 + i] &&
+        ((normalized_color_mask >> (i * 4u)) & 0xFu) != 0u) {
+      const RenderTargetKey color_key = rts[1 + i]->key();
+      if (color_key.key && color_key.msaa_samples >= xenos::MsaaSamples::k2X) {
+        tiling_band_fullscreen_written_rts_.MarkWritten(color_key.key);
+      }
+    }
+  }
+}
+
 uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
     bool first_band, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader,
@@ -2928,6 +2965,7 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
             grew_band_target = true;
           }
           if (tiling_band_targets_.TryRecordColorKey(i, color_key.key) &&
+              !tiling_band_fullscreen_written_rts_.Contains(color_key.key) &&
               !DrawReplacesArea(false, normalized_depth_control,
                                 normalized_color_mask, vertex_shader,
                                 color_key.GetWidth(), kMergedTilingBandsHeight,
@@ -2951,7 +2989,8 @@ uint32_t VulkanRenderTargetCache::NoteTilingBandDraw(
           grew_band_target = true;
         }
         tiling_band_targets_.depth_key = depth_key.key;
-        if (!DrawReplacesArea(true, normalized_depth_control,
+        if (!tiling_band_fullscreen_written_rts_.Contains(depth_key.key) &&
+            !DrawReplacesArea(true, normalized_depth_control,
                               normalized_color_mask, vertex_shader,
                               depth_key.GetWidth(), kMergedTilingBandsHeight)) {
           replicate |= tiling_bands::kTilingBandReplicateDepthBit;
@@ -5259,6 +5298,11 @@ bool VulkanRenderTargetCache::Resolve(
             auto* vulkan_rt =
                 static_cast<VulkanRenderTarget*>(clear_render_targets[i]);
             const RenderTargetKey rt_key = vulkan_rt->key();
+            if (clear_rectangle.height_pixels < kMergedTilingBandsHeight) {
+              // P0-2: Partial-height resolve clear invalidates prior fullscreen
+              // write tracking so band replication still runs (Forza Horizon).
+              tiling_band_fullscreen_written_rts_.Erase(rt_key.key);
+            }
             const uint32_t scale_x = GetKeyScaleX(rt_key);
             const uint32_t scale_y = GetKeyScaleY(rt_key);
             DeferredClearRect clear_rect;

@@ -749,7 +749,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // multisampled render targets (depth + up to 4 color MRTs) the first band
   // draws into, and the rows of the band being resolved below the first one -
   // the resolves read them there.
+  void BeginFrame() { tiling_band_fullscreen_written_rts_.Reset(); }
   void ResetTilingBandRenderTargets() { tiling_band_targets_.Reset(); }
+  // P0-2: Records MSAA (>= 2x) RTs written by unmerged full-height draws
+  // (>= 720 rows, e.g. Fable II R9 Z-prepass) so NoteTilingBandDraw() will not
+  // overwrite [band_rows, 720) via row replication.
+  void NoteUnmergedFullscreenDraw(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                  uint32_t normalized_color_mask);
   void SetTilingBandResolveRows(uint32_t rows) {
     tiling_band_resolve_rows_ = rows;
   }
@@ -1172,6 +1178,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   void ReplicateTilingBandRenderTargetRows(RenderTarget* render_target,
                                            uint32_t band_rows);
   tiling_bands::TilingBandTargetTracker tiling_band_targets_;
+  tiling_bands::TilingBandFullscreenRtTracker
+      tiling_band_fullscreen_written_rts_;
   uint32_t tiling_band_resolve_rows_ = 0;
   VkRenderPass last_update_render_pass_ = VK_NULL_HANDLE;
   // The pitch is not used on the fragment shader interlock path.

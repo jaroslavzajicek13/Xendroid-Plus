@@ -1322,6 +1322,7 @@ void CommandProcessor::EndTilingBandSequence(bool reset_learned_hint) {
   SyncTilingBandStateMirrors();
   tiling_band_draw_from_later_band_ = false;
   tiling_band_draw_participates_ = false;
+  tiling_band_draw_per_band_only_ = false;
   tiling_band_draw_physical_band_ = 0;
   tiling_band_draw_y_offset_cp_ = 0;
   ClearTilingBandDraws();
@@ -1365,6 +1366,7 @@ void CommandProcessor::ClearTilingBandDraws() {
 bool CommandProcessor::PrepareTilingBandDraw() {
   tiling_band_draw_from_later_band_ = false;
   tiling_band_draw_participates_ = false;
+  tiling_band_draw_per_band_only_ = false;
   tiling_band_draw_physical_band_ = 0;
   tiling_band_draw_y_offset_cp_ = 0;
   // Commit any pending 64-bit LO/HI bin_select write before inspecting
@@ -1372,9 +1374,9 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   if (tiling_band_select_dirty_) {
     CommitPendingBinSelect();
   }
+  const auto mode_control = register_file_->Get<reg::RB_MODECONTROL>();
   if (tiling_band_ < 0 || tiling_band_paused_ || !tiling_band_merge_ok_ ||
-      register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
-          xenos::EdramMode::kCopy) {
+      mode_control.edram_mode == xenos::EdramMode::kCopy) {
     return true;
   }
   const auto window_scissor_tl =
@@ -1395,6 +1397,8 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   eval_in.window_y_offset = window_offset.window_y_offset;
   eval_in.screen_scissor_tl_y = screen_scissor_tl.tl_y;
   eval_in.screen_scissor_br_y = screen_scissor_br.br_y;
+  eval_in.msaa_samples = uint32_t(surface_info.msaa_samples);
+  eval_in.surface_pitch = surface_info.surface_pitch;
   eval_in.vport_y_scale =
       register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE);
   eval_in.vport_y_offset =
@@ -1431,8 +1435,80 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   // bin_select transitions within the same Y strip (e.g. Fable II) share a band
   // index while Forza Horizon's first_band + call_sites semantics stay intact.
   const uint32_t band = eval.physical_band;
-  const TilingBandDrawSet::InsertResult result = tiling_band_draws_.Insert(
-      call_sites ? call_key : uint64_t(address), band);
+
+  // P0-1: Check whether this draw writes an EDRAM target already resolved in
+  // Band 0 (e.g. AC1 R4/R5 -> D1720..1746 -> R6/R7 and R8/R9 -> D2456..2482 ->
+  // R10/R11). Such post-resolve passes must execute per-band (without scissor
+  // expansion and without inserting into tiling_band_draws_), while draws in
+  // Band > 0 that ran pre-resolve in Band 0 still skip via ContainsEarlierBand.
+  bool writes_band0_resolved = false;
+  if (tiling_band_state_.band0_resolved_target_count > 0u) {
+    const auto depth_control = register_file_->Get<reg::RB_DEPTHCONTROL>();
+    const auto stencil_refmask = register_file_->Get<reg::RB_STENCILREFMASK>();
+    const auto stencil_refmask_bf =
+        register_file_->Get<reg::RB_STENCILREFMASK>(
+            XE_GPU_REG_RB_STENCILREFMASK_BF);
+    const bool depth_enabled_mode =
+        mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
+        mode_control.edram_mode == xenos::EdramMode::kDepthOnly;
+    const bool stencil_writes =
+        depth_control.stencil_enable &&
+        (stencil_refmask.stencilwritemask != 0 ||
+         (depth_control.backface_enable &&
+          stencil_refmask_bf.stencilwritemask != 0));
+    const bool writes_depth =
+        depth_enabled_mode &&
+        ((depth_control.z_enable && depth_control.z_write_enable) ||
+         stencil_writes);
+    const uint32_t depth_base =
+        register_file_->Get<reg::RB_DEPTH_INFO>().depth_base;
+    uint32_t color_write_slot_mask = 0;
+    std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> color_bases{};
+    if (mode_control.edram_mode == xenos::EdramMode::kColorDepth) {
+      const uint32_t rb_color_mask =
+          (*register_file_)[XE_GPU_REG_RB_COLOR_MASK];
+      for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+        if ((rb_color_mask >> (i * 4u)) & 0xFu) {
+          color_write_slot_mask |= UINT32_C(1) << i;
+          color_bases[i] =
+              register_file_
+                  ->Get<reg::RB_COLOR_INFO>(
+                      reg::RB_COLOR_INFO::rt_register_indices[i])
+                  .color_base;
+        }
+      }
+    }
+    writes_band0_resolved = tiling_band_state_.NoteDrawOnBand0ResolvedTarget(
+        band, writes_depth, depth_base, color_write_slot_mask, color_bases);
+  }
+
+  const uint64_t draw_key = call_sites ? call_key : uint64_t(address);
+  if (writes_band0_resolved) {
+    if (band == 0u) {
+      tiling_band_draw_participates_ = true;
+      tiling_band_draw_per_band_only_ = true;
+      tiling_band_draw_from_later_band_ = false;
+      tiling_band_draw_physical_band_ = 0u;
+      tiling_band_draw_y_offset_cp_ = 0u;
+      return true;
+    }
+    if (tiling_band_draws_.ContainsEarlierBand(draw_key, band)) {
+      if (log) {
+        ++tiling_band_stat_draws_;
+        ++tiling_band_stat_skipped_;
+      }
+      return false;
+    }
+    tiling_band_draw_participates_ = true;
+    tiling_band_draw_per_band_only_ = true;
+    tiling_band_draw_from_later_band_ = true;
+    tiling_band_draw_physical_band_ = band;
+    tiling_band_draw_y_offset_cp_ = eval.y_offset;
+    return true;
+  }
+
+  const TilingBandDrawSet::InsertResult result =
+      tiling_band_draws_.Insert(draw_key, band);
   if (log) {
     ++tiling_band_stat_draws_;
     const TilingBandDrawSet::InsertResult other =

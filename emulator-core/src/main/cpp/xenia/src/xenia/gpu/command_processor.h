@@ -188,6 +188,7 @@ class CommandProcessor {
   // backend (preserved across recursive async-pipeline IssueDraw retries).
   bool tiling_band_draw_from_later_band_ = false;
   bool tiling_band_draw_participates_ = false;
+  bool tiling_band_draw_per_band_only_ = false;
   uint32_t tiling_band_draw_physical_band_ = 0;
   uint32_t tiling_band_draw_y_offset_cp_ = 0;
   // The draws of the current band sequence: open addressing with the
@@ -265,6 +266,12 @@ class CommandProcessor {
   }
   bool tiling_band_draw_participates() const {
     return tiling_band_draw_participates_;
+  }
+  bool tiling_band_draw_per_band_only() const {
+    return tiling_band_draw_per_band_only_;
+  }
+  void MarkTilingBand0ResolvedTarget(bool is_depth, uint32_t edram_base) {
+    tiling_band_state_.MarkBand0ResolvedTarget(is_depth, edram_base);
   }
   uint32_t tiling_band_draw_physical_band() const {
     return tiling_band_draw_physical_band_;
