@@ -160,8 +160,8 @@ struct SimHarness {
 
   DrawOutcome IssueDraw(
       uint32_t guest_post_addr, const DrawEvalInput& in,
-      bool writes_depth = false, uint32_t depth_base = 0u,
-      uint32_t color_write_slot_mask = 0u,
+      bool touches_depth = false, bool modifies_depth = false,
+      uint32_t depth_base = 0u, uint32_t color_write_slot_mask = 0u,
       const std::array<uint32_t, kMaxColorRenderTargets>& color_bases = {}) {
     DrawOutcome out{};
     CommitIfDirty();
@@ -169,7 +169,20 @@ struct SimHarness {
       return out;
     }
     const DrawEvalResult eval = state.EvaluateDraw(in);
-    if (eval.status != DrawEvalStatus::kParticipate) {
+    if (eval.status == DrawEvalStatus::kDisable) {
+      state.merge_ok = false;
+      return out;
+    }
+    if (eval.status == DrawEvalStatus::kDefer) {
+      if (state.band_rows > 0u && state.active_y_offset == 0u &&
+          state.band0_resolved_target_count > 0u &&
+          state.ClassifyBand0PostResolveDraw(
+              0u, touches_depth, modifies_depth, depth_base,
+              color_write_slot_mask, color_bases,
+              /*allow_record_per_band=*/false) ==
+              Band0PostResolveAction::kDisableMerge) {
+        state.merge_ok = false;
+      }
       return out;
     }
     uint64_t key = guest_post_addr;
@@ -180,10 +193,16 @@ struct SimHarness {
               (UINT64_C(1) << 63);
       }
     }
-    const bool writes_band0_resolved = state.NoteDrawOnBand0ResolvedTarget(
-        eval.physical_band, writes_depth, depth_base, color_write_slot_mask,
-        color_bases);
-    if (writes_band0_resolved) {
+    const Band0PostResolveAction post_action =
+        state.ClassifyBand0PostResolveDraw(
+            eval.physical_band, touches_depth, modifies_depth, depth_base,
+            color_write_slot_mask, color_bases,
+            /*allow_record_per_band=*/true);
+    if (post_action == Band0PostResolveAction::kDisableMerge) {
+      state.merge_ok = false;
+      return out;
+    }
+    if (post_action == Band0PostResolveAction::kPerBandOnly) {
       if (eval.physical_band == 0u) {
         out.execute = true;
         out.participates = true;
@@ -889,151 +908,207 @@ void TestBug08BinSelect64BitAndLazyCommit() {
 }
 
 void TestP01Ac1PostResolvePerBandExecution() {
-  // Full AC1 simulation:
-  // Band 0 (sel=80000003, wo=0, 1280x384):
-  //   D986..1624 -> depth@0 + color0@768 (merged, expanded [0,720))
-  //   R4 resolves depth@0 -> marks (true, 0)
-  //   D1625..1719 -> color0@768 only (z_write=0 -> NOT marked yet -> merged!)
-  //   R5 resolves+clears color0@768 -> marks (false, 768)
-  //   D1720..1732 -> depth@0 (per-band ONLY: no expand, not inserted!)
-  //   D1733..1746 -> color0@768 (per-band ONLY: no expand, not inserted!)
-  //   R6/R7 resolve depth@0 & color0@768 from y=0
-  // Band 1 (sel=C, wo=-384, 1280x336):
-  //   D1747..2360 -> pre-resolve keys in tiling_band_draws_ -> SKIPPED!
-  //   R8 resolves depth@0 from y=384
-  //   D2361..2455 -> pre-resolve keys in tiling_band_draws_ -> SKIPPED!
-  //   R9 resolves+clears color0@768 from y=384
-  //   D2456..2468 -> post-resolve depth@0 -> EXECUTES per-band at y=+384, [384,720)!
-  //   D2469..2482 -> post-resolve color0@768 -> EXECUTES per-band at y=+384, [384,720)!
-  //   R10/R11 resolve depth@0 & color0@768 from y=384!
-  SimHarness sim;
-  constexpr uint32_t kDepthBase = 0u;
-  constexpr uint32_t kColor0Base = 768u;
-  const std::array<uint32_t, 4> kColorBases = {kColor0Base, 0u, 0u, 0u};
+  // 1) Pure helper EvaluateDepthPostResolveFlags against real frame-dump
+  // RB_DEPTHCONTROL bitfields:
+  auto from_depthcontrol = [](bool depth_enabled, uint32_t dc, uint32_t mask,
+                              uint32_t mask_bf = 0u) {
+    return EvaluateDepthPostResolveFlags(
+        depth_enabled, ((dc >> 1) & 1u) != 0u, ((dc >> 2) & 1u) != 0u,
+        (dc & 1u) != 0u, ((dc >> 7) & 1u) != 0u, mask, mask_bf,
+        (dc >> 11) & 7u, (dc >> 14) & 7u, (dc >> 17) & 7u, (dc >> 23) & 7u,
+        (dc >> 26) & 7u, (dc >> 29) & 7u);
+  };
+  // AC1 D 1625 (0x00700762: z_enable=1, z_write=0, stencil_enable=0).
+  const auto ac1_d1625 = from_depthcontrol(true, 0x00700762u, 0xFFu);
+  TBM2_CHECK(!ac1_d1625.touches_depth && !ac1_d1625.modifies_depth);
+  // AC1 D 1720 (0x00008701: stencil_enable=1, stencilzpass=2/kReplace).
+  const auto ac1_d1720 = from_depthcontrol(true, 0x00008701u, 0xFFu);
+  TBM2_CHECK(ac1_d1720.touches_depth && ac1_d1720.modifies_depth);
+  // AC1 D 1721 (0x00708763: z_enable=1, z_write=0, stencilzpass=2/kReplace).
+  const auto ac1_d1721 = from_depthcontrol(true, 0x00708763u, 0xFFu);
+  TBM2_CHECK(ac1_d1721.touches_depth && ac1_d1721.modifies_depth);
+  // GTA IV D 4190/5356/6522 (0x00700771: stencil_enable=1, all ops 0/kKeep).
+  const auto gta4_d4190 = from_depthcontrol(true, 0x00700771u, 0xFFu);
+  TBM2_CHECK(gta4_d4190.touches_depth && !gta4_d4190.modifies_depth);
+  // Backface non-kKeep stencil op modifies only when backface_enable=1.
+  const auto bf_off = from_depthcontrol(true, (2u << 26) | 1u, 0u, 0xFFu);
+  TBM2_CHECK(!bf_off.touches_depth && !bf_off.modifies_depth);
+  const auto bf_on =
+      from_depthcontrol(true, (2u << 26) | (1u << 7) | 1u, 0u, 0xFFu);
+  TBM2_CHECK(bf_on.touches_depth && bf_on.modifies_depth);
 
-  sim.WriteBinSelectLo(0x80000003u);
-  // Pre-resolve Band 0 scene draws (depth + color0).
-  for (uint32_t i = 0; i < 16u; ++i) {
-    const auto d = sim.IssueDraw(0xA0000u + i * 8u, MakeDraw(0u, 384u, 0),
-                                 /*writes_depth=*/true, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && !d.per_band_only &&
-               !d.from_later_band);
-  }
-  // R4 resolves depth@0 in Band 0.
-  sim.MarkBand0ResolveIfActive(/*is_depth=*/true, kDepthBase);
-  TBM2_CHECK(sim.state.IsBand0ResolvedTarget(true, kDepthBase));
-  TBM2_CHECK(!sim.state.IsBand0ResolvedTarget(false, kColor0Base));
+  // 2) AC1 real sequence (P0-B): Band 0 R 4 (depth@0) -> D 1625..1719
+  // (transparent, z_write=0, merges!) -> R 5 (color@768) -> D 1720 (4xMSAA
+  // ws=8192x8192 stencilzpass=kReplace on depth@0) disables band merge cleanly
+  // so R 4/R 5 stay clean and Band 1 (R 9 clear + D 2456 stencil clear +
+  // D 2457..2482 + R 10/11) executes 100% natively without corruption!
+  {
+    SimHarness ac1;
+    constexpr uint32_t kDepthBase = 0u;
+    constexpr uint32_t kColor0Base = 768u;
+    const std::array<uint32_t, 4> kColorBases = {kColor0Base, 0u, 0u, 0u};
 
-  // D1625..1719: color0@768 only (z_write=0) -> still merges across [0,720)!
-  for (uint32_t i = 0; i < 8u; ++i) {
-    const auto d = sim.IssueDraw(0xA1000u + i * 8u, MakeDraw(0u, 384u, 0),
-                                 /*writes_depth=*/false, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && !d.per_band_only);
+    ac1.WriteBinSelectLo(0x80000003u);
+    for (uint32_t i = 0; i < 8u; ++i) {
+      const auto d = ac1.IssueDraw(0xA0000u + i * 8u, MakeDraw(0u, 384u, 0),
+                                   /*touches_depth=*/true,
+                                   /*modifies_depth=*/true, kDepthBase,
+                                   0b0001u, kColorBases);
+      TBM2_CHECK(d.execute && d.participates && !d.per_band_only);
+    }
+    ac1.MarkBand0ResolveIfActive(/*is_depth=*/true, kDepthBase);
+    TBM2_CHECK(ac1.state.IsBand0ResolvedTarget(true, kDepthBase));
+    // D 1625..1719: z_write=0, color@768 not resolved yet -> still merges!
+    for (uint32_t i = 0; i < 4u; ++i) {
+      const auto d = ac1.IssueDraw(0xA1000u + i * 8u, MakeDraw(0u, 384u, 0),
+                                   ac1_d1625.touches_depth,
+                                   ac1_d1625.modifies_depth, kDepthBase,
+                                   0b0001u, kColorBases);
+      TBM2_CHECK(d.execute && d.participates && !d.per_band_only &&
+                 ac1.state.merge_ok);
+    }
+    ac1.MarkBand0ResolveIfActive(/*is_depth=*/false, kColor0Base);
+    TBM2_CHECK(ac1.state.IsBand0ResolvedTarget(false, kColor0Base));
+    // D 1720: deferred 4xMSAA ws=8192x8192 stencilzpass=kReplace on depth@0 ->
+    // disables merge immediately!
+    DrawEvalInput d1720_in = MakeDraw(0u, 8192u, 0);
+    d1720_in.msaa_samples = 2u;
+    d1720_in.surface_pitch = 640u;
+    const auto d1720 = ac1.IssueDraw(0xA2000u, d1720_in,
+                                     ac1_d1720.touches_depth,
+                                     ac1_d1720.modifies_depth, kDepthBase, 0u,
+                                     kColorBases);
+    TBM2_CHECK(d1720.execute && !d1720.participates && !ac1.state.merge_ok);
+    TBM2_CHECK(!ac1.state.is_resolve_active());
+    // Band 1: every draw runs natively (execute=true, participates=false) and
+    // QueryResolveRows()==0 so R 9 clear & D 2456 stencil clear stay aligned!
+    ac1.WriteBinSelectLo(0xCu);
+    for (uint32_t i = 0; i < 8u; ++i) {
+      const auto d = ac1.IssueDraw(0xA0000u + i * 8u, MakeDraw(384u, 720u, -384),
+                                   true, true, kDepthBase, 0b0001u, kColorBases);
+      TBM2_CHECK(d.execute && !d.participates);
+    }
+    TBM2_CHECK(ac1.QueryResolveRows() == 0u);
   }
-  // R5 resolves+clears color0@768 in Band 0.
-  sim.MarkBand0ResolveIfActive(/*is_depth=*/false, kColor0Base);
-  TBM2_CHECK(sim.state.IsBand0ResolvedTarget(false, kColor0Base));
+  // AC1 variants: participating Band 0 D 1721 (stencilzpass=kReplace) and
+  // D 1733 (color@768 write) also return kDisableMerge independently!
+  for (int variant = 0; variant < 2; ++variant) {
+    SimHarness ac1_v;
+    const std::array<uint32_t, 4> kColorBases = {768u, 0u, 0u, 0u};
+    ac1_v.WriteBinSelectLo(0x80000003u);
+    TBM2_CHECK(ac1_v.IssueDraw(0xA0000u, MakeDraw(0u, 384u, 0), true, true, 0u,
+                               0b0001u, kColorBases).participates);
+    ac1_v.MarkBand0ResolveIfActive(true, 0u);
+    ac1_v.MarkBand0ResolveIfActive(false, 768u);
+    if (variant == 0) {
+      // D 1721: participating stencilzpass=kReplace on depth@0.
+      const auto d = ac1_v.IssueDraw(0xA2008u, MakeDraw(0u, 384u, 0),
+                                     ac1_d1721.touches_depth,
+                                     ac1_d1721.modifies_depth, 0u, 0u,
+                                     kColorBases);
+      TBM2_CHECK(d.execute && !d.participates && !ac1_v.state.merge_ok);
+    } else {
+      // D 1733: color write to resolved color0@768.
+      const auto d = ac1_v.IssueDraw(0xA3000u, MakeDraw(0u, 384u, 0), false,
+                                     false, 0u, 0b0001u, kColorBases);
+      TBM2_CHECK(d.execute && !d.participates && !ac1_v.state.merge_ok);
+    }
+  }
 
-  // D1720..1732 (post-resolve depth@0) and D1733..1746 (post-resolve color0@768):
-  // MUST execute per-band in Band 0 without expanding scissor or inserting keys!
-  for (uint32_t i = 0; i < 13u; ++i) {
-    const auto d = sim.IssueDraw(0xA2000u + i * 8u, MakeDraw(0u, 384u, 0),
-                                 /*writes_depth=*/true, kDepthBase, 0u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && d.per_band_only &&
-               !d.from_later_band && d.y_offset == 0u);
-    const auto sc =
-        AdjustMergedBandScissorY(0, 384u, 384u, 0, 720u, /*expand=*/false);
-    TBM2_CHECK(sc.offset_y == 0 && sc.extent_height == 384u);
-    TBM2_CHECK(!sim.draws.ContainsEarlierBand(0xA2000u + i * 8u, 1u));
-  }
-  for (uint32_t i = 0; i < 14u; ++i) {
-    const auto d = sim.IssueDraw(0xA3000u + i * 8u, MakeDraw(0u, 384u, 0),
-                                 /*writes_depth=*/false, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && d.per_band_only &&
-               !d.from_later_band && d.y_offset == 0u);
-    TBM2_CHECK(!sim.draws.ContainsEarlierBand(0xA3000u + i * 8u, 1u));
-  }
-  TBM2_CHECK(sim.QueryResolveRows() == 0u);
+  // 3) GTA IV 3-band sequence (D 4190 / D 5356 / D 6522):
+  // Band 0 draws G-buffer (depth@0, color0@512, color1@1024, color2@1536) ->
+  // R 10 (depth@0), R 11/12 (color0@512) -> D 4190 (stencil_enable=1, all ops
+  // kKeep, writes unresolved color2@1536, samples R 11/12) -> kPerBandOnly!
+  // Band 1 & Band 2 skip ALL scene draws while executing D 5356 (+256) and
+  // D 6522 (+512) strictly per-band!
+  {
+    SimHarness gta;
+    constexpr uint32_t kDepth = 0u;
+    const std::array<uint32_t, 4> kGbuf = {512u, 1024u, 1536u, 0u};
+    gta.WriteBinSelectLo(0x1u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+      const auto d = gta.IssueDraw(0xC0000u + i * 8u, MakeDraw(0u, 256u, 0),
+                                   true, true, kDepth, 0b0111u, kGbuf);
+      TBM2_CHECK(d.execute && d.participates && !d.per_band_only);
+    }
+    gta.MarkBand0ResolveIfActive(true, kDepth);
+    gta.MarkBand0ResolveIfActive(false, 512u);
+    // D 4190: non-mutating stencil_enable/kKeep on depth@0, writes color2@1536.
+    const auto d4190 = gta.IssueDraw(
+        0xC9000u, MakeDraw(0u, 256u, 0), gta4_d4190.touches_depth,
+        gta4_d4190.modifies_depth, kDepth, 0b0100u, kGbuf);
+    TBM2_CHECK(d4190.execute && d4190.participates && d4190.per_band_only &&
+               !d4190.from_later_band && d4190.y_offset == 0u &&
+               gta.state.merge_ok);
+    TBM2_CHECK(!gta.draws.ContainsEarlierBand(0xC9000u, 1u));
+    gta.MarkBand0ResolveIfActive(false, 1024u);
+    gta.MarkBand0ResolveIfActive(false, 1536u);
 
-  // Band 1 (sel=C, wo=-384, ws=(0,384)-(1280,720)):
-  sim.WriteBinSelectLo(0xCu);
-  // Pre-resolve draws (D1747..2455) STILL skip via ContainsEarlierBand!
-  for (uint32_t i = 0; i < 16u; ++i) {
-    const auto d = sim.IssueDraw(0xA0000u + i * 8u, MakeDraw(384u, 720u, -384),
-                                 /*writes_depth=*/true, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 384u);
-  }
-  for (uint32_t i = 0; i < 8u; ++i) {
-    const auto d = sim.IssueDraw(0xA1000u + i * 8u, MakeDraw(384u, 720u, -384),
-                                 /*writes_depth=*/false, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 384u);
-  }
-  TBM2_CHECK(sim.QueryResolveRows() == 384u);
+    // Band 1 (wo=-256): all 16 scene draws SKIP; D 5356 runs per-band at +256!
+    gta.WriteBinSelectLo(0x2u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+      const auto d = gta.IssueDraw(0xC0000u + i * 8u, MakeDraw(256u, 512u, -256),
+                                   true, true, kDepth, 0b0111u, kGbuf);
+      TBM2_CHECK(!d.execute && d.physical_band == 1u && d.y_offset == 256u);
+    }
+    TBM2_CHECK(gta.QueryResolveRows() == 256u);
+    const auto d5356 = gta.IssueDraw(
+        0xC9000u, MakeDraw(256u, 512u, -256), gta4_d4190.touches_depth,
+        gta4_d4190.modifies_depth, kDepth, 0b0100u, kGbuf);
+    TBM2_CHECK(d5356.execute && d5356.participates && d5356.per_band_only &&
+               d5356.from_later_band && d5356.physical_band == 1u &&
+               d5356.y_offset == 256u);
+    const auto sc3_noexp =
+        AdjustMergedBandScissorY(0, 256u, 256u, 256, 720u, /*expand=*/false);
+    TBM2_CHECK(sc3_noexp.offset_y == 256 && sc3_noexp.extent_height == 256u);
+    const auto sc3_exp =
+        AdjustMergedBandScissorY(0, 256u, 256u, 256, 720u, /*expand=*/true);
+    TBM2_CHECK(sc3_exp.offset_y == 256 && sc3_exp.extent_height == 464u);
 
-  // Post-resolve draws (D2456..2482) execute per-band with y_offset=+384 and
-  // scissor shifted to [384, 720) via AdjustMergedBandScissorY(expand=false)!
-  for (uint32_t i = 0; i < 13u; ++i) {
-    const auto d = sim.IssueDraw(0xA2000u + i * 8u, MakeDraw(384u, 720u, -384),
-                                 /*writes_depth=*/true, kDepthBase, 0u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && d.per_band_only &&
-               d.from_later_band && d.physical_band == 1u &&
-               d.y_offset == 384u);
-    const auto sc =
-        AdjustMergedBandScissorY(0, 336u, 384u, 384, 720u, /*expand=*/false);
-    TBM2_CHECK(sc.offset_y == 384 && sc.extent_height == 336u);
+    // Band 2 (wo=-512): all 16 scene draws SKIP; D 6522 runs per-band at +512!
+    gta.WriteBinSelectLo(0x4u);
+    for (uint32_t i = 0; i < 16u; ++i) {
+      const auto d = gta.IssueDraw(0xC0000u + i * 8u, MakeDraw(512u, 720u, -512),
+                                   true, true, kDepth, 0b0111u, kGbuf);
+      TBM2_CHECK(!d.execute && d.physical_band == 2u && d.y_offset == 512u);
+    }
+    const auto d6522 = gta.IssueDraw(
+        0xC9000u, MakeDraw(512u, 720u, -512), gta4_d4190.touches_depth,
+        gta4_d4190.modifies_depth, kDepth, 0b0100u, kGbuf);
+    TBM2_CHECK(d6522.execute && d6522.participates && d6522.per_band_only &&
+               d6522.from_later_band && d6522.physical_band == 2u &&
+               d6522.y_offset == 512u);
+    TBM2_CHECK(gta.QueryResolveRows() == 512u);
+    TBM2_CHECK(gta.stat_skipped == 32u);
   }
-  for (uint32_t i = 0; i < 14u; ++i) {
-    const auto d = sim.IssueDraw(0xA3000u + i * 8u, MakeDraw(384u, 720u, -384),
-                                 /*writes_depth=*/false, kDepthBase, 0b0001u,
-                                 kColorBases);
-    TBM2_CHECK(d.execute && d.participates && d.per_band_only &&
-               d.from_later_band && d.physical_band == 1u &&
-               d.y_offset == 384u);
-  }
-  TBM2_CHECK(sim.QueryResolveRows() == 384u);
 
-  // 3-band 256-row per-band draw in Band 1 MUST NOT expand into Band 2!
-  const auto sc3_noexp =
-      AdjustMergedBandScissorY(0, 256u, 256u, 256, 720u, /*expand=*/false);
-  TBM2_CHECK(sc3_noexp.offset_y == 256 && sc3_noexp.extent_height == 256u);
-  const auto sc3_exp =
-      AdjustMergedBandScissorY(0, 256u, 256u, 256, 720u, /*expand=*/true);
-  TBM2_CHECK(sc3_exp.offset_y == 256 && sc3_exp.extent_height == 464u);
-
-  // 3-band single-pass regression (Forza Horizon / GTA IV): when Band 0
-  // resolves color0 at end-of-band with NO post-resolve Band 0 draws, Band 1's
+  // 4) 3-band single-pass regression (Forza Horizon): when Band 0 resolves
+  // color0 at end-of-band with NO post-resolve Band 0 draws, Band 1's
   // Band-1-only draws MUST preserve first_band scissor expansion & Band 2 skip!
   {
     SimHarness fh;
     const std::array<uint32_t, 4> kFhColor = {0x200u, 0u, 0u, 0u};
     fh.WriteBinSelectLo(0x1u);
-    const auto b0_a = fh.IssueDraw(0xB0000u, MakeDraw(0u, 256u, 0), false, 0u,
-                                   0b0001u, kFhColor);
+    const auto b0_a = fh.IssueDraw(0xB0000u, MakeDraw(0u, 256u, 0), false,
+                                   false, 0u, 0b0001u, kFhColor);
     TBM2_CHECK(b0_a.execute && b0_a.participates && !b0_a.per_band_only);
     fh.MarkBand0ResolveIfActive(/*is_depth=*/false, 0x200u);
     fh.WriteBinSelectLo(0x2u);
     const auto b1_a = fh.IssueDraw(0xB0000u, MakeDraw(256u, 512u, -256), false,
-                                   0u, 0b0001u, kFhColor);
+                                   false, 0u, 0b0001u, kFhColor);
     TBM2_CHECK(!b1_a.execute);
     const auto b1_only = fh.IssueDraw(0xB0008u, MakeDraw(256u, 512u, -256),
-                                      false, 0u, 0b0001u, kFhColor);
+                                      false, false, 0u, 0b0001u, kFhColor);
     TBM2_CHECK(b1_only.execute && b1_only.participates &&
                !b1_only.per_band_only && b1_only.from_later_band &&
                b1_only.y_offset == 256u);
     fh.WriteBinSelectLo(0x4u);
     const auto b2_only = fh.IssueDraw(0xB0008u, MakeDraw(512u, 720u, -512),
-                                      false, 0u, 0b0001u, kFhColor);
+                                      false, false, 0u, 0b0001u, kFhColor);
     TBM2_CHECK(!b2_only.execute && b2_only.physical_band == 2u);
   }
 
-  // Pre-latch resolve (Fable II R9 when band_rows == 0) MUST NOT mark target!
+  // 5) Pre-latch resolve (Fable II R9 when band_rows == 0) MUST NOT mark target!
   SimHarness prelatch;
   prelatch.WriteBinSelectLo(0x80000001u);
   TBM2_CHECK(
@@ -1282,7 +1357,12 @@ void TestSourceContracts(const fs::path& cpp_dir) {
   TBM2_CHECK(draw_set_h.find("ContainsEarlierBand(") != std::string::npos);
   TBM2_CHECK(cp_h.find("tiling_band_draw_per_band_only_") != std::string::npos);
   TBM2_CHECK(cp_h.find("MarkTilingBand0ResolvedTarget(") != std::string::npos);
-  TBM2_CHECK(cp_cc.find("NoteDrawOnBand0ResolvedTarget(") != std::string::npos);
+  TBM2_CHECK(cp_cc.find("EvaluateDepthPostResolveFlags(") != std::string::npos);
+  TBM2_CHECK(cp_cc.find("ClassifyBand0PostResolveDraw(") != std::string::npos);
+  TBM2_CHECK(cp_cc.find("Band0PostResolveAction::kDisableMerge") !=
+             std::string::npos);
+  TBM2_CHECK(cp_cc.find("Band0PostResolveAction::kPerBandOnly") !=
+             std::string::npos);
   TBM2_CHECK(cp_cc.find("ContainsEarlierBand(") != std::string::npos);
   TBM2_CHECK(cp_cc.find("eval_in.msaa_samples =") != std::string::npos);
   TBM2_CHECK(cp_cc.find("eval_in.surface_pitch =") != std::string::npos);
@@ -1293,6 +1373,9 @@ void TestSourceContracts(const fs::path& cpp_dir) {
   TBM2_CHECK(vcp_cc.find("NoteUnmergedFullscreenDraw(") != std::string::npos);
   TBM2_CHECK(vcp_cc.find("tiling_band_draw_expand_scissor_ || "
                          "tiling_band_draw_y_offset_") != std::string::npos);
+  TBM2_CHECK(vrtc_h.find("void BeginFrame() override") != std::string::npos);
+  TBM2_CHECK(vrtc_h.find("RenderTargetCache::BeginFrame();") !=
+             std::string::npos);
   TBM2_CHECK(vrtc_h.find("TilingBandFullscreenRtTracker") != std::string::npos);
   TBM2_CHECK(vrtc_cc.find("tiling_band_fullscreen_written_rts_.Erase(") !=
              std::string::npos);

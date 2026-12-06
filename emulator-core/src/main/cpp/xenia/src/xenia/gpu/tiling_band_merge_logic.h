@@ -240,6 +240,57 @@ enum class BinSelectAction : uint8_t {
   kContinuedSequence,
 };
 
+enum class Band0PostResolveAction : uint8_t {
+  // Draw does not touch any Band-0-resolved target (or in Band >= 1, no
+  // touched target had a non-mutating post-resolve draw in Band 0).
+  kNone,
+  // Draw touches a Band-0-resolved target without mutating it (e.g. GTA IV
+  // D 4190/5356/6522: stencil_enable=1 with all stencil ops kKeep on resolved
+  // depth@0, writing unresolved color2@1536 while sampling R 11/12). Execute
+  // strictly per-band without scissor expansion or tiling_band_draws_ insert.
+  kPerBandOnly,
+  // Band 0 draw actually mutates a target already resolved in Band 0 (color
+  // write to resolved color_base, or z_write / non-kKeep stencil write to
+  // resolved depth_base — e.g. AC1 D 1720/1721/1733 after R 4/R 5). Disable
+  // band merge so Band 0's prior resolves stay clean and Band >= 1 runs
+  // natively (preventing resolve-clear offset and aliased stencil clear bugs).
+  kDisableMerge,
+};
+
+struct DepthPostResolveFlags {
+  bool touches_depth = false;
+  bool modifies_depth = false;
+};
+
+// Pure helper evaluating whether RB_DEPTHCONTROL + RB_STENCILREFMASK(_BF)
+// touches or actually mutates the bound depth/stencil target.
+// Stencil op values use Xenos encoding where kKeep == 0.
+constexpr DepthPostResolveFlags EvaluateDepthPostResolveFlags(
+    bool depth_enabled_mode, bool z_enable, bool z_write_enable,
+    bool stencil_enable, bool backface_enable, uint32_t stencil_write_mask,
+    uint32_t stencil_write_mask_bf, uint32_t stencil_fail,
+    uint32_t stencil_zpass, uint32_t stencil_zfail, uint32_t stencil_fail_bf,
+    uint32_t stencil_zpass_bf, uint32_t stencil_zfail_bf) {
+  if (!depth_enabled_mode) {
+    return DepthPostResolveFlags{false, false};
+  }
+  const bool z_writes = z_enable && z_write_enable;
+  const bool stencil_touches =
+      stencil_enable &&
+      (stencil_write_mask != 0u ||
+       (backface_enable && stencil_write_mask_bf != 0u));
+  const bool stencil_modifies_front =
+      stencil_enable && stencil_write_mask != 0u &&
+      (stencil_fail != 0u || stencil_zpass != 0u || stencil_zfail != 0u);
+  const bool stencil_modifies_back =
+      stencil_enable && backface_enable && stencil_write_mask_bf != 0u &&
+      (stencil_fail_bf != 0u || stencil_zpass_bf != 0u ||
+       stencil_zfail_bf != 0u);
+  return DepthPostResolveFlags{
+      z_writes || stencil_touches,
+      z_writes || stencil_modifies_front || stencil_modifies_back};
+}
+
 enum class DrawEvalStatus : uint8_t {
   // Draw executes normally without merging/dedup or disabling merge_ok.
   kDefer,
@@ -340,37 +391,64 @@ struct TilingBandSequenceState {
     return false;
   }
 
-  bool NoteDrawOnBand0ResolvedTarget(
-      uint32_t physical_band, bool writes_depth, uint32_t depth_base,
-      uint32_t color_write_slot_mask,
-      const std::array<uint32_t, kMaxColorRenderTargets>& color_bases) {
+  Band0PostResolveAction ClassifyBand0PostResolveDraw(
+      uint32_t physical_band, bool touches_depth, bool modifies_depth,
+      uint32_t depth_base, uint32_t color_write_slot_mask,
+      const std::array<uint32_t, kMaxColorRenderTargets>& color_bases,
+      bool allow_record_per_band = true) {
     if (band0_resolved_target_count == 0u) {
-      return false;
+      return Band0PostResolveAction::kNone;
     }
-    bool hit = false;
-    auto check_target = [&](bool is_depth, uint32_t edram_base) {
-      for (uint32_t i = 0; i < band0_resolved_target_count; ++i) {
-        auto& entry = band0_resolved_targets[i];
-        if (entry.is_depth == is_depth && entry.edram_base == edram_base) {
-          if (physical_band == 0u) {
-            entry.drawn_after_resolve_in_band0 = true;
-            hit = true;
-          } else if (entry.drawn_after_resolve_in_band0) {
-            hit = true;
-          }
-          break;
+    if (physical_band == 0u) {
+      // Any real mutation of a Band-0-resolved target (color write to a
+      // resolved color_base, or z_write / non-kKeep stencil write to a
+      // resolved depth_base) disables merge cleanly (AC1 D 1720/1721/1733).
+      if (modifies_depth && IsBand0ResolvedTarget(true, depth_base)) {
+        return Band0PostResolveAction::kDisableMerge;
+      }
+      for (uint32_t i = 0; i < kMaxColorRenderTargets; ++i) {
+        if ((color_write_slot_mask & (UINT32_C(1) << i)) != 0u &&
+            IsBand0ResolvedTarget(false, color_bases[i])) {
+          return Band0PostResolveAction::kDisableMerge;
         }
       }
-    };
-    if (writes_depth) {
-      check_target(true, depth_base);
+      // Non-mutating depth/stencil touch (stencil_enable with all ops kKeep,
+      // e.g. GTA IV D 4190 writing unresolved color2@1536 while sampling
+      // R 11/12) stays merged and runs strictly per-band.
+      if (touches_depth) {
+        for (uint32_t i = 0; i < band0_resolved_target_count; ++i) {
+          auto& entry = band0_resolved_targets[i];
+          if (entry.is_depth && entry.edram_base == depth_base) {
+            if (allow_record_per_band) {
+              entry.drawn_after_resolve_in_band0 = true;
+            }
+            return Band0PostResolveAction::kPerBandOnly;
+          }
+        }
+      }
+      return Band0PostResolveAction::kNone;
+    }
+    if (touches_depth || modifies_depth) {
+      for (uint32_t i = 0; i < band0_resolved_target_count; ++i) {
+        const auto& entry = band0_resolved_targets[i];
+        if (entry.is_depth && entry.edram_base == depth_base &&
+            entry.drawn_after_resolve_in_band0) {
+          return Band0PostResolveAction::kPerBandOnly;
+        }
+      }
     }
     for (uint32_t i = 0; i < kMaxColorRenderTargets; ++i) {
       if ((color_write_slot_mask & (UINT32_C(1) << i)) != 0u) {
-        check_target(false, color_bases[i]);
+        for (uint32_t j = 0; j < band0_resolved_target_count; ++j) {
+          const auto& entry = band0_resolved_targets[j];
+          if (!entry.is_depth && entry.edram_base == color_bases[i] &&
+              entry.drawn_after_resolve_in_band0) {
+            return Band0PostResolveAction::kPerBandOnly;
+          }
+        }
       }
     }
-    return hit;
+    return Band0PostResolveAction::kNone;
   }
 
   void MarkBinSelectDirty(uint32_t current_call_depth, uint64_t select_value) {

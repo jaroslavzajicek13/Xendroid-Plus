@@ -749,7 +749,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // multisampled render targets (depth + up to 4 color MRTs) the first band
   // draws into, and the rows of the band being resolved below the first one -
   // the resolves read them there.
-  void BeginFrame() { tiling_band_fullscreen_written_rts_.Reset(); }
+  void BeginFrame() override {
+    RenderTargetCache::BeginFrame();
+    tiling_band_fullscreen_written_rts_.Reset();
+  }
   void ResetTilingBandRenderTargets() { tiling_band_targets_.Reset(); }
   // P0-2: Records MSAA (>= 2x) RTs written by unmerged full-height draws
   // (>= 720 rows, e.g. Fable II R9 Z-prepass) so NoteTilingBandDraw() will not

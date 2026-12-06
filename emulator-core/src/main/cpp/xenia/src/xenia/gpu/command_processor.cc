@@ -1412,7 +1412,71 @@ bool CommandProcessor::PrepareTilingBandDraw() {
     DisableTilingBandMerge();
     return true;
   }
+
+  auto classify_band0_post_resolve = [&](uint32_t physical_band,
+                                         bool allow_record_per_band) {
+    if (tiling_band_state_.band0_resolved_target_count == 0u) {
+      return tiling_bands::Band0PostResolveAction::kNone;
+    }
+    const auto depth_control = register_file_->Get<reg::RB_DEPTHCONTROL>();
+    const auto stencil_refmask = register_file_->Get<reg::RB_STENCILREFMASK>();
+    const auto stencil_refmask_bf =
+        register_file_->Get<reg::RB_STENCILREFMASK>(
+            XE_GPU_REG_RB_STENCILREFMASK_BF);
+    const bool depth_enabled_mode =
+        mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
+        mode_control.edram_mode == xenos::EdramMode::kDepthOnly;
+    static_assert(uint32_t(xenos::StencilOp::kKeep) == 0u,
+                  "EvaluateDepthPostResolveFlags expects StencilOp::kKeep == 0");
+    const tiling_bands::DepthPostResolveFlags depth_flags =
+        tiling_bands::EvaluateDepthPostResolveFlags(
+            depth_enabled_mode, depth_control.z_enable != 0,
+            depth_control.z_write_enable != 0,
+            depth_control.stencil_enable != 0,
+            depth_control.backface_enable != 0,
+            stencil_refmask.stencilwritemask,
+            stencil_refmask_bf.stencilwritemask,
+            uint32_t(depth_control.stencilfail),
+            uint32_t(depth_control.stencilzpass),
+            uint32_t(depth_control.stencilzfail),
+            uint32_t(depth_control.stencilfail_bf),
+            uint32_t(depth_control.stencilzpass_bf),
+            uint32_t(depth_control.stencilzfail_bf));
+    const uint32_t depth_base =
+        register_file_->Get<reg::RB_DEPTH_INFO>().depth_base;
+    uint32_t color_write_slot_mask = 0;
+    std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> color_bases{};
+    if (mode_control.edram_mode == xenos::EdramMode::kColorDepth) {
+      const uint32_t rb_color_mask =
+          (*register_file_)[XE_GPU_REG_RB_COLOR_MASK];
+      for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+        if ((rb_color_mask >> (i * 4u)) & 0xFu) {
+          color_write_slot_mask |= UINT32_C(1) << i;
+          color_bases[i] =
+              register_file_
+                  ->Get<reg::RB_COLOR_INFO>(
+                      reg::RB_COLOR_INFO::rt_register_indices[i])
+                  .color_base;
+        }
+      }
+    }
+    return tiling_band_state_.ClassifyBand0PostResolveDraw(
+        physical_band, depth_flags.touches_depth, depth_flags.modifies_depth,
+        depth_base, color_write_slot_mask, color_bases, allow_record_per_band);
+  };
+
   if (eval.status == tiling_bands::DrawEvalStatus::kDefer) {
+    // P0-B: A deferred Band 0 draw (e.g. AC1 D 1720 4xMSAA aliased stencil
+    // clear with ws=8192x8192 after R 4/R 5) that mutates a Band-0-resolved
+    // target must disable band merge so Band 1 runs natively.
+    if (tiling_band_state_.band_rows > 0u &&
+        tiling_band_state_.active_y_offset == 0u &&
+        tiling_band_state_.band0_resolved_target_count > 0u &&
+        classify_band0_post_resolve(/*physical_band=*/0u,
+                                    /*allow_record_per_band=*/false) ==
+            tiling_bands::Band0PostResolveAction::kDisableMerge) {
+      DisableTilingBandMerge();
+    }
     return true;
   }
 
@@ -1436,54 +1500,26 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   // index while Forza Horizon's first_band + call_sites semantics stay intact.
   const uint32_t band = eval.physical_band;
 
-  // P0-1: Check whether this draw writes an EDRAM target already resolved in
-  // Band 0 (e.g. AC1 R4/R5 -> D1720..1746 -> R6/R7 and R8/R9 -> D2456..2482 ->
-  // R10/R11). Such post-resolve passes must execute per-band (without scissor
-  // expansion and without inserting into tiling_band_draws_), while draws in
-  // Band > 0 that ran pre-resolve in Band 0 still skip via ContainsEarlierBand.
-  bool writes_band0_resolved = false;
-  if (tiling_band_state_.band0_resolved_target_count > 0u) {
-    const auto depth_control = register_file_->Get<reg::RB_DEPTHCONTROL>();
-    const auto stencil_refmask = register_file_->Get<reg::RB_STENCILREFMASK>();
-    const auto stencil_refmask_bf =
-        register_file_->Get<reg::RB_STENCILREFMASK>(
-            XE_GPU_REG_RB_STENCILREFMASK_BF);
-    const bool depth_enabled_mode =
-        mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
-        mode_control.edram_mode == xenos::EdramMode::kDepthOnly;
-    const bool stencil_writes =
-        depth_control.stencil_enable &&
-        (stencil_refmask.stencilwritemask != 0 ||
-         (depth_control.backface_enable &&
-          stencil_refmask_bf.stencilwritemask != 0));
-    const bool writes_depth =
-        depth_enabled_mode &&
-        ((depth_control.z_enable && depth_control.z_write_enable) ||
-         stencil_writes);
-    const uint32_t depth_base =
-        register_file_->Get<reg::RB_DEPTH_INFO>().depth_base;
-    uint32_t color_write_slot_mask = 0;
-    std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> color_bases{};
-    if (mode_control.edram_mode == xenos::EdramMode::kColorDepth) {
-      const uint32_t rb_color_mask =
-          (*register_file_)[XE_GPU_REG_RB_COLOR_MASK];
-      for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
-        if ((rb_color_mask >> (i * 4u)) & 0xFu) {
-          color_write_slot_mask |= UINT32_C(1) << i;
-          color_bases[i] =
-              register_file_
-                  ->Get<reg::RB_COLOR_INFO>(
-                      reg::RB_COLOR_INFO::rt_register_indices[i])
-                  .color_base;
-        }
-      }
-    }
-    writes_band0_resolved = tiling_band_state_.NoteDrawOnBand0ResolvedTarget(
-        band, writes_depth, depth_base, color_write_slot_mask, color_bases);
+  // P0-1 / P0-B: Classify draws against EDRAM targets already resolved in
+  // Band 0:
+  // - kDisableMerge: Band 0 draw mutates a resolved target (e.g. AC1
+  //   D 1720/1721/1733 after R 4/R 5) -> disable merge so Band 0's prior
+  //   resolves stay clean and Band 1 runs natively.
+  // - kPerBandOnly: Non-mutating stencil_enable/kKeep touch on resolved depth
+  //   (e.g. GTA IV D 4190/5356/6522 writing unresolved color2@1536) -> execute
+  //   per-band without scissor expansion or tiling_band_draws_ insertion, while
+  //   pre-resolve Band 0 keys still skip in Band >= 1 via ContainsEarlierBand.
+  const tiling_bands::Band0PostResolveAction post_resolve_action =
+      classify_band0_post_resolve(band, /*allow_record_per_band=*/true);
+  if (post_resolve_action ==
+      tiling_bands::Band0PostResolveAction::kDisableMerge) {
+    DisableTilingBandMerge();
+    return true;
   }
 
   const uint64_t draw_key = call_sites ? call_key : uint64_t(address);
-  if (writes_band0_resolved) {
+  if (post_resolve_action ==
+      tiling_bands::Band0PostResolveAction::kPerBandOnly) {
     if (band == 0u) {
       tiling_band_draw_participates_ = true;
       tiling_band_draw_per_band_only_ = true;
