@@ -552,6 +552,7 @@ inline GrowBarrierPlan ResolveGrowBarrierStates(
 #include "xenia/base/hash.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/render_target_cache.h"
+#include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache_file.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/gpu/vulkan/vulkan_texture_cache.h"
@@ -864,11 +865,33 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   }
 
   bool depth_unorm24_vulkan_format_supported() const {
-    // The device-support half is cached at Initialize; the cvar is read live so
-    // vulkan_depth_unorm24 can be overridden per-game (the per-game config loads
-    // before any guest depth render target is created). false forces the
-    // float32 depth-emulation path.
-    return depth_unorm24_vulkan_format_supported_ && cvars::vulkan_depth_unorm24;
+    // BUG-13: Once the first kD24S8 VulkanRenderTarget image is created, keep
+    // its host format locked for the session so render passes, pipelines, and
+    // transfer shaders never disagree on attachment format (zero VUID drift).
+    // Before first creation, read per-game cvars live (they load after
+    // Initialize() and before frame 0) so titles using in-PS float24 conversion
+    // (e.g. Fable II 0x4D5307F1) or bit-exact kD24FS8 <-> kD24S8 aliasing fall
+    // back to VK_FORMAT_D32_SFLOAT_S8_UINT whenever passed_bit_exact_aliasing
+    // is false, while pure kD24S8 keeps 32-bit VK_FORMAT_D24_UNORM_S8_UINT.
+    if (depth_unorm24_d24s8_format_locked_) {
+      return depth_unorm24_d24s8_locked_value_;
+    }
+    return ShouldUseDepthUnorm24VulkanFormat(
+        depth_unorm24_vulkan_format_supported_,
+        depth_unorm24_bit_exact_aliasing_supported_,
+        cvars::vulkan_depth_unorm24,
+        depth_float24_convert_in_pixel_shader_ ||
+            cvars::depth_float24_convert_in_pixel_shader,
+        depth_unorm24_aliasing_detected_);
+  }
+  bool IsDepthUnorm24Supported() const {
+    return depth_unorm24_vulkan_format_supported();
+  }
+  bool depth_unorm24_24bit_probe_passed() const {
+    return depth_unorm24_vulkan_format_supported_;
+  }
+  bool depth_unorm24_bit_exact_aliasing_supported() const {
+    return depth_unorm24_bit_exact_aliasing_supported_;
   }
   bool depth_float24_round() const { return depth_float24_round_; }
   bool depth_float24_convert_in_pixel_shader() const {
@@ -1978,7 +2001,14 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Direct host resolve source layouts already logged (VkDirectResolve).
   std::unordered_set<uint64_t> direct_resolves_logged_;
 
+  // BUG-13: Split probe results: genuine 24-bit UNORM ({0..4, 6..7}) vs
+  // bit-exact aliasing (index 5 = 0x800000).
   bool depth_unorm24_vulkan_format_supported_ = false;
+  bool depth_unorm24_bit_exact_aliasing_supported_ = false;
+  bool depth_unorm24_aliasing_detected_ = false;
+  bool depth_unorm24_aliasing_warned_ = false;
+  bool depth_unorm24_d24s8_format_locked_ = false;
+  bool depth_unorm24_d24s8_locked_value_ = false;
   bool depth_float24_round_ = false;
   bool depth_float24_convert_in_pixel_shader_ = false;
 

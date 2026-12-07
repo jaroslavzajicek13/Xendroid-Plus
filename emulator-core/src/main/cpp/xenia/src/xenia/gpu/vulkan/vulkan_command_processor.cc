@@ -8144,9 +8144,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     if (depth_path_logged.compare_exchange_strong(expected, true)) {
       bool unorm24 = render_target_cache_->depth_unorm24_vulkan_format_supported();
       XELOGI(
-          "Depth path: vulkan_depth_unorm24(effective)={} -> guest 24-bit depth "
-          "uses {}",
-          cvars::vulkan_depth_unorm24, unorm24 ? "native D24_UNORM_S8" : "float32 emulation");
+          "Depth path: vulkan_depth_unorm24(effective)={} "
+          "(passed_unorm24_24bit={}, passed_bit_exact_aliasing={}) -> "
+          "pure kD24S8 uses {}, kD24FS8 uses D32_SFLOAT_S8",
+          cvars::vulkan_depth_unorm24,
+          render_target_cache_->depth_unorm24_24bit_probe_passed(),
+          render_target_cache_->depth_unorm24_bit_exact_aliasing_supported(),
+          unorm24 ? "native D24_UNORM_S8" : "float32 emulation");
     }
   }
 

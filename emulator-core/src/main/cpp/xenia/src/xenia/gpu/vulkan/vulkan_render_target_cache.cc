@@ -1390,11 +1390,13 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   VkFormatProperties depth_unorm24_properties;
   ifn.vkGetPhysicalDeviceFormatProperties(
       physical_device, VK_FORMAT_D24_UNORM_S8_UINT, &depth_unorm24_properties);
-  // Cache only the device-support half; the vulkan_depth_unorm24 cvar is
-  // applied live in the accessor so it can be overridden per-game.
-  depth_unorm24_vulkan_format_supported_ =
+  const bool depth_unorm24_features_ok =
       (depth_unorm24_properties.optimalTilingFeatures &
        kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
+  // Cache only the device-support half; per-game cvars are applied live in
+  // depth_unorm24_vulkan_format_supported() until first kD24S8 RT creation.
+  depth_unorm24_vulkan_format_supported_ = depth_unorm24_features_ok;
+  depth_unorm24_bit_exact_aliasing_supported_ = depth_unorm24_features_ok;
   bool depth_unorm24_probe_enabled = cvars::vulkan_depth_unorm24_probe;
 #if defined(__ANDROID__)
   {
@@ -1404,10 +1406,11 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     }
   }
 #endif
-  if (depth_unorm24_vulkan_format_supported_ && depth_unorm24_probe_enabled) {
+  if (depth_unorm24_features_ok && depth_unorm24_probe_enabled) {
     if ((depth_unorm24_properties.optimalTilingFeatures &
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) == 0) {
       depth_unorm24_vulkan_format_supported_ = false;
+      depth_unorm24_bit_exact_aliasing_supported_ = false;
       XELOGW(
           "VulkanRenderTargetCache: D24_UNORM_S8_UINT lacks "
           "VK_FORMAT_FEATURE_TRANSFER_SRC_BIT required for precision probe; "
@@ -1415,36 +1418,71 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     } else {
       D24S8PrecisionProbeResult probe_result{};
       if (RunD24S8PrecisionProbe(vulkan_device, &probe_result)) {
+        depth_unorm24_vulkan_format_supported_ =
+            probe_result.passed_unorm24_24bit;
+        depth_unorm24_bit_exact_aliasing_supported_ =
+            probe_result.passed_unorm24_24bit &&
+            probe_result.passed_bit_exact_aliasing;
         XELOGI(
             "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe PASS "
-            "({}/{} exact 24-bit UNORM values)",
-            kD24S8ProbeValueCount, kD24S8ProbeValueCount);
+            "({}/{} exact; passed_unorm24_24bit={}, "
+            "passed_bit_exact_aliasing={})",
+            kD24S8ProbeValueCount, kD24S8ProbeValueCount,
+            depth_unorm24_vulkan_format_supported_,
+            depth_unorm24_bit_exact_aliasing_supported_);
+      } else if (probe_result.is_precision_mismatch() &&
+                 probe_result.passed_unorm24_24bit) {
+        // BUG-13: Genuine 24-bit UNORM passed (indices {0..4, 6..7}, < 0.4 ULP)
+        // while index 5 (0x800000) shifted by +1 ULP (e.g. Adreno 825 4-bit
+        // fractional UNORM24 converter). Keep 32-bit VK_FORMAT_D24_UNORM_S8_UINT
+        // for pure kD24S8, and keep VK_FORMAT_D32_SFLOAT_S8_UINT for kD24FS8
+        // and titles requiring bit-exact float24/D24S8 aliasing (e.g. Fable II).
+        depth_unorm24_vulkan_format_supported_ = true;
+        depth_unorm24_bit_exact_aliasing_supported_ = false;
+        const double ulp_err = D24S8ProbeMismatchUlpDelta(
+            probe_result.expected_word, probe_result.actual_word);
+        XELOGI(
+            "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
+            "PARTIAL PASS (passed_unorm24_24bit=true, "
+            "passed_bit_exact_aliasing=false; index={} expected=0x{:06X} "
+            "actual=0x{:06X} ulp_err={:+.6f}) - pure kD24S8 uses "
+            "D24_UNORM_S8_UINT (32-bit), kD24FS8 and bit-exact aliasing use "
+            "D32_SFLOAT_S8_UINT",
+            probe_result.first_mismatch_index, probe_result.expected_word,
+            probe_result.actual_word, ulp_err);
       } else {
         depth_unorm24_vulkan_format_supported_ = false;
+        depth_unorm24_bit_exact_aliasing_supported_ = false;
         if (probe_result.is_precision_mismatch()) {
           const double ulp_err = D24S8ProbeMismatchUlpDelta(
               probe_result.expected_word, probe_result.actual_word);
           XELOGW(
               "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
-              "FAILED (first mismatch index={} expected=0x{:06X} "
-              "actual=0x{:06X} ulp_err={:+.6f}); falling back to "
-              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              "FAILED (passed_unorm24_24bit={}, passed_bit_exact_aliasing={}; "
+              "first mismatch index={} expected=0x{:06X} actual=0x{:06X} "
+              "ulp_err={:+.6f}); falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
+              probe_result.passed_unorm24_24bit,
+              probe_result.passed_bit_exact_aliasing,
               probe_result.first_mismatch_index, probe_result.expected_word,
               probe_result.actual_word, ulp_err);
         } else {
           XELOGW(
               "VulkanRenderTargetCache: D24_UNORM_S8_UINT precision probe "
-              "aborted by Vulkan API error (stage={}); falling back to "
-              "VK_FORMAT_D32_SFLOAT_S8_UINT",
+              "aborted by Vulkan API error (stage={}; "
+              "passed_unorm24_24bit=false, passed_bit_exact_aliasing=false); "
+              "falling back to VK_FORMAT_D32_SFLOAT_S8_UINT",
               probe_result.error_stage ? probe_result.error_stage : "unknown");
         }
       }
     }
   }
   XELOGGPU(
-      "VulkanRenderTargetCache: D24_UNORM_S8_UINT {} - guest 24-bit depth "
+      "VulkanRenderTargetCache: D24_UNORM_S8_UINT {} "
+      "(passed_unorm24_24bit={}, passed_bit_exact_aliasing={}) - pure kD24S8 "
       "will use the {} path",
       depth_unorm24_vulkan_format_supported_ ? "supported" : "unavailable",
+      depth_unorm24_vulkan_format_supported_,
+      depth_unorm24_bit_exact_aliasing_supported_,
       depth_unorm24_vulkan_format_supported_ ? "native unorm24"
                                              : "float32 emulation");
 
@@ -7306,6 +7344,12 @@ bool VulkanRenderTargetCache::CreateRenderTargetBackingResources(
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkFormat transfer_format;
   if (key.is_depth) {
+    if (key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8 &&
+        !depth_unorm24_d24s8_format_locked_) {
+      depth_unorm24_d24s8_locked_value_ =
+          depth_unorm24_vulkan_format_supported();
+      depth_unorm24_d24s8_format_locked_ = true;
+    }
     image_create_info.format = GetDepthVulkanFormat(key.GetDepthFormat());
     transfer_format = image_create_info.format;
     image_create_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -11571,6 +11615,31 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
 
     auto& dest_vulkan_rt = *static_cast<VulkanRenderTarget*>(dest_rt);
     RenderTargetKey dest_rt_key = dest_vulkan_rt.key();
+
+    if (dest_rt_key.is_depth && !depth_unorm24_bit_exact_aliasing_supported_) {
+      for (const Transfer& transfer : current_transfers) {
+        if (!transfer.source) {
+          continue;
+        }
+        const RenderTargetKey src_key = transfer.source->key();
+        if (IsDepthFormatCrossAliasingTransfer(
+                src_key.is_depth, uint32_t(src_key.GetDepthFormat()), true,
+                uint32_t(dest_rt_key.GetDepthFormat()))) {
+          depth_unorm24_aliasing_detected_ = true;
+          if (!depth_unorm24_aliasing_warned_ &&
+              depth_unorm24_vulkan_format_supported()) {
+            depth_unorm24_aliasing_warned_ = true;
+            XELOGW(
+                "VulkanRenderTargetCache: live kD24FS8 <-> kD24S8 EDRAM "
+                "aliasing transfer detected ({} -> {}) with "
+                "passed_bit_exact_aliasing=false; consider setting "
+                "vulkan_depth_unorm24=false for this title if artifacts appear",
+                src_key.GetDebugName(), dest_rt_key.GetDebugName());
+          }
+          break;
+        }
+      }
+    }
 
     // Late barriers in case there was cross-copying that prevented merging of
     // barriers. For in-pass transfers the destination is already in its draw

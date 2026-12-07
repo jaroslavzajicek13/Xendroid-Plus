@@ -170,6 +170,9 @@ done
 # v0.5.1 Wave D (BUG-14/15 resolve-dest promotion/columns/2D arrays).
 "${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_resolve_dest_test.cc" -o "$build/v051_wave_d_resolve_dest_test"
 "$build/v051_wave_d_resolve_dest_test" "$cpp"
+# v0.5.1 Wave D (BUG-13 split D24S8 precision probe & aliasing guard).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_d24s8_probe_test.cc" -o "$build/v051_wave_d_d24s8_probe_test"
+"$build/v051_wave_d_d24s8_probe_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then
