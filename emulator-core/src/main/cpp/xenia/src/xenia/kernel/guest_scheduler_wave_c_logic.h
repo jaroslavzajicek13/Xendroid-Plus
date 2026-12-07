@@ -255,6 +255,13 @@ struct XEventCooperativeState {
     bool wake_next_waiter = false;
   };
 
+  struct HostConsumeAction {
+    bool clear_guest_signal = false;
+    bool set_guest_signal = false;
+    bool resync_host_event_set = false;
+    bool wake_next_waiter = false;
+  };
+
   struct WaitEndAction {
     bool clear_guest_signal = false;
     bool reset_host_event = false;
@@ -382,6 +389,41 @@ struct XEventCooperativeState {
     reset_deferred = false;
     host_signaled = false;
     return {true, false, false};
+  }
+
+  HostConsumeAction OnHostAutoResetConsumed(
+      size_t waiters_count, bool caller_in_waiters,
+      bool os_event_still_signaled) noexcept {
+    if (manual_reset) {
+      return {};
+    }
+    const size_t other_waiters =
+        (caller_in_waiters && waiters_count > 0) ? (waiters_count - 1)
+                                                 : waiters_count;
+    if (os_event_still_signaled) {
+      // A concurrent Set()/Pulse() re-signaled the OS event after this waiter's
+      // Wait() consumed the prior signal and before WaitCallback() acquired
+      // global_critical_region_. Preserve that live signal and mark
+      // host_event_synced = true so SyncHostEventLocked() never wipes it.
+      if (pending_cooperative_wakes > 0) {
+        --pending_cooperative_wakes;
+      }
+      if (other_waiters > 0 && pending_cooperative_wakes == 0) {
+        pending_cooperative_wakes = 1;
+      } else if (pending_cooperative_wakes > other_waiters) {
+        pending_cooperative_wakes = static_cast<uint32_t>(other_waiters);
+      }
+      host_signaled = true;
+      host_event_synced = true;
+      return {false, true, false, !caller_in_waiters && other_waiters > 0};
+    }
+    const auto consume = OnAutoResetConsumed(waiters_count, caller_in_waiters);
+    if (consume.clear_guest_signal) {
+      // OS auto-reset event is already unsignaled and host_signaled is false.
+      host_event_synced = true;
+    }
+    return {consume.clear_guest_signal, false, consume.resync_host_event_set,
+            consume.wake_next_waiter};
   }
 
   WaitEndAction OnCooperativeWaitEnd(size_t remaining_waiters) noexcept {

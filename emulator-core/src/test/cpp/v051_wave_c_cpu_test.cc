@@ -821,6 +821,50 @@ void TestXEventSyscallElisionAndTsanStress() {
       }
     }
 
+    bool OsQuery() {
+      std::lock_guard<std::mutex> lk(os_event_mutex);
+      return os_event_signaled;
+    }
+
+    void BeginHostWait() {
+      host_waiter_count.fetch_add(1, std::memory_order_acq_rel);
+      std::lock_guard<std::mutex> gl(global_lock);
+      SyncHostEventLocked();
+    }
+
+    void EndHostWait() {
+      host_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    void WaitCallback() {
+      std::lock_guard<std::mutex> gl(global_lock);
+      const auto action =
+          state.OnHostAutoResetConsumed(0, false, OsQuery());
+      if (action.resync_host_event_set) {
+        if (XEventCooperativeState::ShouldElideHostEventSyscall(
+                true, host_waiter_count.load(std::memory_order_acquire))) {
+          state.host_event_synced = false;
+        } else {
+          OsSet();
+          state.host_event_synced = true;
+        }
+      }
+    }
+
+    void Reset() {
+      std::lock_guard<std::mutex> gl(global_lock);
+      const auto action = state.OnReset(0);
+      if (action.reset_host_event) {
+        if (XEventCooperativeState::ShouldElideHostEventSyscall(
+                true, host_waiter_count.load(std::memory_order_acquire))) {
+          state.host_event_synced = false;
+        } else {
+          OsReset();
+          state.host_event_synced = true;
+        }
+      }
+    }
+
     void Set() {
       {
         std::lock_guard<std::mutex> gl(global_lock);
@@ -836,45 +880,46 @@ void TestXEventSyscallElisionAndTsanStress() {
       coop_cv.notify_one();
     }
 
-    bool TryCooperativeConsume() {
-      bool use_host = false;
-      {
-        std::lock_guard<std::mutex> gl(global_lock);
-        auto act = state.TryCooperativePollLocked(
-            true, host_waiter_count.load(std::memory_order_acquire), 0, false);
-        if (act.outcome ==
-            XEventCooperativeState::CooperativePollOutcome::kAcquired) {
-          return true;
-        }
-        if (act.outcome ==
-            XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
-          return false;
-        }
+    XEventCooperativeState::CooperativePollOutcome TryCooperativePollStep() {
+      std::lock_guard<std::mutex> gl(global_lock);
+      auto act = state.TryCooperativePollLocked(
+          true, host_waiter_count.load(std::memory_order_acquire), 0, false);
+      if (act.outcome ==
+          XEventCooperativeState::CooperativePollOutcome::kUseHostWait) {
         SyncHostEventLocked();
-        use_host = true;
       }
-      if (use_host && OsWaitMs(0)) {
-        std::lock_guard<std::mutex> gl(global_lock);
-        state.OnAutoResetConsumed(0, false);
-        state.host_event_synced = false;
+      return act.outcome;
+    }
+
+    bool TryCooperativeConsume() {
+      const auto outcome = TryCooperativePollStep();
+      if (outcome ==
+          XEventCooperativeState::CooperativePollOutcome::kAcquired) {
         return true;
       }
-      return false;
+      if (outcome ==
+          XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
+        return false;
+      }
+      // P0-1 fix: wrap kUseHostWait fallback Wait(0ms) + WaitCallback in
+      // BeginHostWait/EndHostWait so host_waiter_count_ stays > 0 and
+      // SyncHostEventLocked() runs before polling OS event_.
+      BeginHostWait();
+      const bool ok = OsWaitMs(0);
+      if (ok) {
+        WaitCallback();
+      }
+      EndHostWait();
+      return ok;
     }
 
     bool HostWaitConsumeMs(uint32_t ms) {
-      host_waiter_count.fetch_add(1, std::memory_order_acq_rel);
-      {
-        std::lock_guard<std::mutex> gl(global_lock);
-        SyncHostEventLocked();
-      }
+      BeginHostWait();
       const bool ok = OsWaitMs(ms);
       if (ok) {
-        std::lock_guard<std::mutex> gl(global_lock);
-        state.OnAutoResetConsumed(0, false);
-        state.host_event_synced = false;
+        WaitCallback();
       }
-      host_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
+      EndHostWait();
       return ok;
     }
   };
@@ -893,18 +938,210 @@ void TestXEventSyscallElisionAndTsanStress() {
     WAVE_C_CHECK(ev.os_syscalls.load() == 0);
     WAVE_C_CHECK(ev.HostWaitConsumeMs(500));
     WAVE_C_CHECK(ev.os_syscalls.load() == 1);
+    // P1-1: After HostWaitConsumeMs, host_event_synced must be true (not
+    // false!), so a subsequent BeginHostWait performs 0 redundant Reset calls.
+    ev.BeginHostWait();
+    ev.EndHostWait();
+    WAVE_C_CHECK(ev.os_syscalls.load() == 1);
   }
 
-  // Phase 2: concurrent TSan stress (producer + cooperative consumer + host
-  // waiter) verifying exact 1-to-1 signal conservation (zero double-acquire,
-  // zero lost wakeup, zero data races).
+  // Phase 2 (P0-1 regression — Variant A & Variant B deterministic interleavings):
+  {
+    // Variant A1: F1 observes kUseHostWait while host waiter is present; host
+    // waiter exits (1->0); F2 acquires via elided fast path; F1 proceeds to
+    // ScopedHostWait + Wait(0ms) -> BeginHostWait syncs OS event to 0, so F1
+    // MUST NOT double-acquire!
+    MockElidedAutoEvent ev;
+    ev.BeginHostWait();  // Host waiter H enters (host_waiter_count == 1).
+    ev.Set();            // Sets both host_signaled=true and OS event_=1.
+    WAVE_C_CHECK(ev.TryCooperativePollStep() ==
+                 XEventCooperativeState::CooperativePollOutcome::kUseHostWait);
+    ev.EndHostWait();    // H exits (1 -> 0).
+    WAVE_C_CHECK(ev.TryCooperativeConsume());  // F2 takes the sole signal.
+    // Now F1 runs its ScopedHostWait fallback:
+    ev.BeginHostWait();
+    WAVE_C_CHECK(!ev.OsWaitMs(0));  // Synced to 0 -> NO double-acquire!
+    ev.EndHostWait();
+
+    // Variant A2: Same interleaving, but producer calls Reset() instead of F2.
+    ev.BeginHostWait();
+    ev.Set();
+    WAVE_C_CHECK(ev.TryCooperativePollStep() ==
+                 XEventCooperativeState::CooperativePollOutcome::kUseHostWait);
+    ev.EndHostWait();
+    ev.Reset();  // Elides OsReset() because host_waiter_count == 0.
+    ev.BeginHostWait();
+    WAVE_C_CHECK(!ev.OsWaitMs(0));  // Synced to 0 -> NO spurious post-Reset acquire!
+    ev.EndHostWait();
+
+    // Variant B: F1 holds ScopedHostWait, consumes OS event_ (1->0), stalls
+    // BEFORE WaitCallback(); F2 calls TryCooperativePoll -> sees
+    // host_waiter_count > 0, falls back to ScopedHostWait + OS event_ (0) ->
+    // MUST NOT double-acquire!
+    ev.Set();
+    ev.BeginHostWait();             // F1 enters ScopedHostWait (count == 1).
+    WAVE_C_CHECK(ev.OsWaitMs(0));   // F1 consumes OS event_ (1 -> 0).
+    // F1 stalled before WaitCallback(); F2 attempts cooperative acquire:
+    WAVE_C_CHECK(!ev.TryCooperativeConsume());  // NO double-acquire!
+    ev.WaitCallback();
+    ev.EndHostWait();
+  }
+
+  // Phase 3 (P1-1 regression — OnHostAutoResetConsumed unit tests + concurrent
+  // Set() #2 arriving between Wait(kSuccess) and WaitCallback()):
+  {
+    // Unit checks on XEventCooperativeState::OnHostAutoResetConsumed:
+    XEventCooperativeState st;
+    st.ResetTo(false, true);
+    st.host_event_synced = false;
+    auto a_clear = st.OnHostAutoResetConsumed(0, false, false);
+    WAVE_C_CHECK(a_clear.clear_guest_signal);
+    WAVE_C_CHECK(!a_clear.set_guest_signal);
+    WAVE_C_CHECK(!st.host_signaled);
+    WAVE_C_CHECK(st.host_event_synced);  // P1-1: synced, not false!
+
+    // Concurrent Set() #2 with 0 waiters:
+    st.ResetTo(false, true);
+    auto a_live0 = st.OnHostAutoResetConsumed(0, false, true);
+    WAVE_C_CHECK(!a_live0.clear_guest_signal);
+    WAVE_C_CHECK(a_live0.set_guest_signal);
+    WAVE_C_CHECK(!a_live0.wake_next_waiter);
+    WAVE_C_CHECK(st.host_signaled);
+    WAVE_C_CHECK(st.host_event_synced);
+    WAVE_C_CHECK(st.OnSyncHostEventForWaiter() ==
+                 XEventCooperativeState::HostEventSyncOp::kNone);
+
+    // Concurrent Set() #2 with 1 parked waiter (capped pending == 1):
+    st.ResetTo(false, false);
+    st.OnSet(1);  // pending = 1
+    st.OnSet(1);  // still capped at 1
+    auto a_live1 = st.OnHostAutoResetConsumed(1, false, true);
+    WAVE_C_CHECK(a_live1.set_guest_signal);
+    WAVE_C_CHECK(a_live1.wake_next_waiter);
+    WAVE_C_CHECK(st.host_signaled);
+    WAVE_C_CHECK(st.host_event_synced);
+    WAVE_C_CHECK(st.pending_cooperative_wakes == 1);
+
+    // Concurrent Set() #2 with 2 parked waiters (pending == 2 -> 1, not 2!):
+    st.ResetTo(false, false);
+    st.OnSet(2);  // pending = 1
+    st.OnSet(2);  // pending = 2
+    auto a_live2 = st.OnHostAutoResetConsumed(2, false, true);
+    WAVE_C_CHECK(a_live2.set_guest_signal);
+    WAVE_C_CHECK(a_live2.wake_next_waiter);
+    WAVE_C_CHECK(st.pending_cooperative_wakes == 1);
+    // Consuming Set() #2 must clear the event (not fabricate a 3rd signal!).
+    auto a_second = st.OnHostAutoResetConsumed(2, true, false);
+    WAVE_C_CHECK(a_second.clear_guest_signal);
+    WAVE_C_CHECK(!a_second.resync_host_event_set);
+    WAVE_C_CHECK(!st.host_signaled);
+    WAVE_C_CHECK(st.host_event_synced);
+
+    // Interleaved live test: Host thread H consumes Set() #1, producer fires
+    // Set() #2 before H runs WaitCallback(), then next waiter (both host and
+    // cooperative) must still observe Set() #2!
+    MockElidedAutoEvent ev;
+    ev.BeginHostWait();
+    ev.Set();                       // Set() #1
+    WAVE_C_CHECK(ev.OsWaitMs(0));   // H consumes #1 (OS event_ 1 -> 0).
+    ev.Set();                       // Set() #2 before H's WaitCallback()!
+    ev.WaitCallback();              // Must preserve Set() #2!
+    ev.EndHostWait();
+    // Next BeginHostWait() must NOT wipe OS event_ via SyncHostEventLocked():
+    ev.BeginHostWait();
+    WAVE_C_CHECK(ev.OsQuery());
+    ev.EndHostWait();
+    // Next cooperative consumer acquires Set() #2 cleanly:
+    WAVE_C_CHECK(ev.TryCooperativeConsume());
+    WAVE_C_CHECK(!ev.TryCooperativeConsume());
+  }
+
+  // Phase 4 (P1-2 regression — WaitMultiple(WaitAny) strict NT lowest-index
+  // precedence across mixed [host-wait, elided-XEvent] arrays):
+  {
+    struct MixedWaitObject {
+      bool is_elided_event = false;
+      MockElidedAutoEvent* event = nullptr;
+      bool host_signaled = false;
+    };
+    auto poll_wait_any_nt_order = [](MixedWaitObject* objs,
+                                     uint32_t count) -> int {
+      for (uint32_t i = 0; i < count; ++i) {
+        if (objs[i].is_elided_event) {
+          const auto out = objs[i].event->TryCooperativePollStep();
+          if (out ==
+              XEventCooperativeState::CooperativePollOutcome::kAcquired) {
+            return static_cast<int>(i);
+          }
+          if (out ==
+              XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
+            continue;
+          }
+          objs[i].event->BeginHostWait();
+          const bool ok = objs[i].event->OsWaitMs(0);
+          if (ok) {
+            objs[i].event->WaitCallback();
+          }
+          objs[i].event->EndHostWait();
+          if (ok) {
+            return static_cast<int>(i);
+          }
+        } else {
+          // Non-event host primitive (e.g., XSemaphore/XMutant): poll
+          // immediately before checking i+1!
+          if (objs[i].host_signaled) {
+            objs[i].host_signaled = false;
+            return static_cast<int>(i);
+          }
+        }
+      }
+      return -1;
+    };
+
+    // Case 1: Both index 0 (host semaphore) and index 1 (elided XEvent) are
+    // signaled -> MUST return WAIT_0 + 0 and leave index 1 signaled!
+    MockElidedAutoEvent ev1;
+    ev1.Set();
+    MixedWaitObject arr1[2] = {
+        {false, nullptr, true},
+        {true, &ev1, false},
+    };
+    WAVE_C_CHECK(poll_wait_any_nt_order(arr1, 2) == 0);
+    WAVE_C_CHECK(!arr1[0].host_signaled);
+    WAVE_C_CHECK(ev1.TryCooperativeConsume());  // Index 1 was NOT consumed!
+
+    // Case 2: Index 0 unsignaled, index 1 (elided XEvent) signaled -> WAIT_0+1.
+    ev1.Set();
+    MixedWaitObject arr2[2] = {
+        {false, nullptr, false},
+        {true, &ev1, false},
+    };
+    WAVE_C_CHECK(poll_wait_any_nt_order(arr2, 2) == 1);
+    WAVE_C_CHECK(!ev1.TryCooperativeConsume());
+
+    // Case 3: Pure elided XEvents -> 0 OS syscalls.
+    MockElidedAutoEvent ev_a;
+    MockElidedAutoEvent ev_b;
+    ev_b.Set();
+    MixedWaitObject arr3[2] = {
+        {true, &ev_a, false},
+        {true, &ev_b, false},
+    };
+    WAVE_C_CHECK(poll_wait_any_nt_order(arr3, 2) == 1);
+    WAVE_C_CHECK(ev_a.os_syscalls.load() == 0);
+    WAVE_C_CHECK(ev_b.os_syscalls.load() == 0);
+  }
+
+  // Phase 5: concurrent TSan stress (producer + 2 cooperative consumers +
+  // intermittent host waiter) verifying exact 1-to-1 signal conservation (zero
+  // double-acquire under P0-1/P1-1, zero lost wakeup, zero data races).
   {
     MockElidedAutoEvent ev;
-    constexpr int kTotalSignals = 600;
+    constexpr int kTotalSignals = 800;
     std::atomic<int> consumed{0};
     std::atomic<bool> done{false};
 
-    std::thread coop_consumer([&]() {
+    auto coop_worker = [&]() {
       while (!done.load(std::memory_order_acquire)) {
         if (ev.TryCooperativeConsume()) {
           consumed.fetch_add(1, std::memory_order_acq_rel);
@@ -913,12 +1150,16 @@ void TestXEventSyscallElisionAndTsanStress() {
           ev.coop_cv.wait_for(gl, std::chrono::microseconds(100));
         }
       }
-    });
+    };
+    std::thread coop_consumer_1(coop_worker);
+    std::thread coop_consumer_2(coop_worker);
 
     std::thread host_waiter([&]() {
       while (!done.load(std::memory_order_acquire)) {
-        if (ev.HostWaitConsumeMs(2)) {
+        if (ev.HostWaitConsumeMs(1)) {
           consumed.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+          std::this_thread::yield();
         }
       }
     });
@@ -928,10 +1169,13 @@ void TestXEventSyscallElisionAndTsanStress() {
       while (consumed.load(std::memory_order_acquire) <= i) {
         std::this_thread::yield();
       }
+      // Must never exceed the number of Sets emitted so far (no double-acquire).
+      WAVE_C_CHECK(consumed.load(std::memory_order_acquire) == i + 1);
     }
     done.store(true, std::memory_order_release);
     ev.coop_cv.notify_all();
-    coop_consumer.join();
+    coop_consumer_1.join();
+    coop_consumer_2.join();
     host_waiter.join();
     WAVE_C_CHECK(consumed.load() == kTotalSignals);
   }
@@ -1048,11 +1292,38 @@ void TestWaveCBug17SourceContracts(const fs::path& cpp_dir) {
   WAVE_C_CHECK(xevent_cc.find("XEvent::TryCooperativePoll()") !=
                std::string::npos);
   WAVE_C_CHECK(xevent_cc.find("SyncHostEventLocked()") != std::string::npos);
+  // P1-1: WaitCallback checks OS event_->Query().state != 0, calls
+  // OnHostAutoResetConsumed, and guards guest_object() before dereferencing.
+  const std::string wait_cb_body =
+      ExtractFunctionBody(xevent_cc, "void XEvent::WaitCallback()");
+  WAVE_C_CHECK(wait_cb_body.find("event_->Query().state != 0") !=
+               std::string::npos);
+  WAVE_C_CHECK(wait_cb_body.find("OnHostAutoResetConsumed(") !=
+               std::string::npos);
+  WAVE_C_CHECK(wait_cb_body.find("if (guest_object())") != std::string::npos);
 
   const std::string xobj_cc = ReadSourceText(xenia / "kernel/xobject.cc");
   WAVE_C_CHECK(xobj_cc.find("TryCooperativePoll()") != std::string::npos);
   WAVE_C_CHECK(xobj_cc.find("BeginHostWait()") != std::string::npos);
   WAVE_C_CHECK(xobj_cc.find("EndHostWait()") != std::string::npos);
+  // P0-1 & P1-2: every cooperative kUseHostWait fallback wraps Wait(0ms) +
+  // WaitCallback in ScopedHostWait, and WaitMultiple(WaitAny) polls strictly in
+  // index order without deferring host_orig_idx past TryCooperativePoll.
+  const std::string wait_rem_body =
+      ExtractFunctionBody(xobj_cc, "X_STATUS XObject::WaitWithRemainingMs(");
+  const std::string sig_wait_body =
+      ExtractFunctionBody(xobj_cc, "X_STATUS XObject::SignalAndWait(");
+  const std::string wait_multi_body = ExtractFunctionBody(
+      xobj_cc, "X_STATUS XObject::WaitMultipleWithRemainingMs(");
+  WAVE_C_CHECK(wait_rem_body.find("ScopedHostWait host_wait_guard(this);") !=
+               std::string::npos);
+  WAVE_C_CHECK(
+      sig_wait_body.find("ScopedHostWait host_wait_guard(wait_object);") !=
+      std::string::npos);
+  WAVE_C_CHECK(
+      wait_multi_body.find("ScopedHostWait host_wait_guard(objects[i]);") !=
+      std::string::npos);
+  WAVE_C_CHECK(wait_multi_body.find("host_orig_idx") == std::string::npos);
 
   // RtlEnterCriticalSection same-CPU zero-spin.
   const std::string rtl_cc =

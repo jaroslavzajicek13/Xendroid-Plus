@@ -319,17 +319,26 @@ void XEvent::WaitCallback() {
       XThread* self = XThread::GetCurrentFiberThread();
       const bool caller_in_waiters =
           self && self->cooperative_wait_object() == this;
-      const auto action = coop_state_.OnAutoResetConsumed(waiters_.Count(),
-                                                          caller_in_waiters);
+      const bool os_event_still_signaled =
+          event_ && event_->Query().state != 0;
+      const auto action = coop_state_.OnHostAutoResetConsumed(
+          waiters_.Count(), caller_in_waiters, os_event_still_signaled);
       const bool elide_host_event =
           XEventCooperativeState::ShouldElideHostEventSyscall(
               GuestScheduler::enabled(),
               host_waiter_count_.load(std::memory_order_acquire));
-      if (action.clear_guest_signal) {
-        memory()->TranslateVirtual<X_KEVENT*>(guest_object())
-            ->header.signal_state = 0;
-        coop_state_.host_event_synced = false;
-      } else if (action.resync_host_event_set) {
+      if (action.set_guest_signal) {
+        if (guest_object()) {
+          memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+              ->header.signal_state = 1;
+        }
+      } else if (action.clear_guest_signal) {
+        if (guest_object()) {
+          memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+              ->header.signal_state = 0;
+        }
+      }
+      if (action.resync_host_event_set) {
         if (elide_host_event) {
           coop_state_.host_event_synced = false;
         } else if (event_) {
