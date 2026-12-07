@@ -88,6 +88,7 @@ DECLARE_bool(vulkan_in_pass_resolve_debug_read_usage);
 DECLARE_bool(log_gpu_frame_time_breakdown);
 DECLARE_bool(vulkan_resolve_clear_in_guest_pass);
 DECLARE_bool(spirv_specialize_no_alpha);
+DECLARE_bool(depth_bias_shader_offset);
 DECLARE_bool(vulkan_texture_load_coalesced);
 DECLARE_bool(vulkan_texture_load_to_image);
 DECLARE_bool(vulkan_texture_load_levels_to_image);
@@ -8592,21 +8593,38 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       const bool is_host_rt_path =
           render_target_cache_->GetPath() ==
           RenderTargetCache::Path::kHostRenderTargets;
-      const bool depth_host_is_unorm24 =
-          is_host_rt_path &&
-          render_target_cache_->GetDepthVulkanFormat(
-              regs.Get<reg::RB_DEPTH_INFO>().depth_format) ==
-              VK_FORMAT_D24_UNORM_S8_UINT;
-      const bool force_depth_bias_unorm_fallback =
-          sample_locations::ShouldForceDepthBiasShaderOffsetFallback(
-              GetVulkanDevice()->properties().depthBiasControl,
-              depth_host_is_unorm24);
-      apply_host_depth_polygon_offset =
-          pixel_shader && !pixel_shader->writes_depth() && is_host_rt_path &&
+      // BUG-13 / BUG-21 / R2-P1-1: Never call GetDepthVulkanFormat for kD24S8
+      // unconditionally before render_target_cache_->Update() - RB_DEPTH_INFO
+      // resets to kD24S8 (0), so calling it on color-only / z_enable==0 draws
+      // or before Update()'s CreateRenderTargetBackingResources() would
+      // prematurely latch D24S8FormatLatch and bypass pre-latch kD24FS8 ->
+      // kD24S8 EDRAM overlap detection.
+      if (pixel_shader && !pixel_shader->writes_depth() && is_host_rt_path &&
+          normalized_depth_control.z_enable &&
           draw_util::GetHostDepthPolygonOffsetIfNeeded(
               regs, primitive_polygonal, normalized_depth_control,
               normalized_color_mask, host_depth_polygon_offset,
-              force_depth_bias_unorm_fallback);
+              /*force_unorm_fallback=*/true)) {
+        if (cvars::depth_bias_shader_offset) {
+          apply_host_depth_polygon_offset = true;
+        } else {
+          const bool device_depth_bias_control =
+              GetVulkanDevice()->properties().depthBiasControl;
+          const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+          const bool depth_host_is_unorm24 =
+              !device_depth_bias_control &&
+              depth_info.depth_format ==
+                  xenos::DepthRenderTargetFormat::kD24S8 &&
+              render_target_cache_->PeekDepthUnorm24ForDraw(
+                  depth_info.depth_base);
+          apply_host_depth_polygon_offset =
+              sample_locations::ShouldForceDepthBiasShaderOffsetFallback(
+                  device_depth_bias_control, depth_host_is_unorm24);
+          if (!apply_host_depth_polygon_offset) {
+            host_depth_polygon_offset = {};
+          }
+        }
+      }
     }
 
     // Shader modifications.

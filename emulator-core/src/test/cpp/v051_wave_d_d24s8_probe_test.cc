@@ -249,6 +249,44 @@ void TestSourceContracts(const std::string& cpp_root) {
          std::string::npos);
   assert(vcp_cc.find("passed_unorm24_24bit=") != std::string::npos);
   assert(vcp_cc.find("passed_bit_exact_aliasing=") != std::string::npos);
+
+  // R2-P1-1: IssueDraw MUST NOT call GetDepthVulkanFormat( before
+  // render_target_cache_->Update(, because RB_DEPTH_INFO resets to kD24S8 (0)
+  // and latching before Update() would bypass pre-latch kD24FS8 -> kD24S8
+  // EDRAM overlap detection in CreateRenderTargetBackingResources().
+  const size_t issue_draw_pos =
+      vcp_cc.find("bool VulkanCommandProcessor::IssueDraw(");
+  assert(issue_draw_pos != std::string::npos);
+  const size_t rtc_update_pos =
+      vcp_cc.find("if (!render_target_cache_->Update(", issue_draw_pos);
+  assert(rtc_update_pos != std::string::npos);
+  const std::string pre_update_issue_draw =
+      vcp_cc.substr(issue_draw_pos, rtc_update_pos - issue_draw_pos);
+  assert(pre_update_issue_draw.find("GetDepthVulkanFormat(") ==
+         std::string::npos);
+  assert(pre_update_issue_draw.find("PeekDepthUnorm24ForDraw(") !=
+         std::string::npos);
+  assert(pre_update_issue_draw.find("normalized_depth_control.z_enable") !=
+         std::string::npos);
+  assert(pre_update_issue_draw.find("DepthRenderTargetFormat::kD24S8") !=
+         std::string::npos);
+  // PeekDepthUnorm24ForDraw must check pre-latch overlap without latching.
+  const size_t peek_draw_pos =
+      vrtc_cc.find("bool VulkanRenderTargetCache::PeekDepthUnorm24ForDraw(");
+  assert(peek_draw_pos != std::string::npos);
+  const size_t get_depth_fmt_pos =
+      vrtc_cc.find("VkFormat VulkanRenderTargetCache::GetDepthVulkanFormat(",
+                   peek_draw_pos);
+  assert(get_depth_fmt_pos != std::string::npos);
+  const std::string peek_draw_body =
+      vrtc_cc.substr(peek_draw_pos, get_depth_fmt_pos - peek_draw_pos);
+  assert(peek_draw_body.find("HasDepthFormatCrossAliasingOwnershipOverlap(") !=
+         std::string::npos);
+  assert(peek_draw_body.find("PeekDepthUnorm24VulkanFormatSupported()") !=
+         std::string::npos);
+  assert(peek_draw_body.find("depth_unorm24_vulkan_format_supported()") ==
+         std::string::npos);
+  assert(peek_draw_body.find("LatchOrGet(") == std::string::npos);
 }
 
 }  // namespace

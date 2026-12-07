@@ -7306,6 +7306,47 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
   return render_pass;
 }
 
+bool VulkanRenderTargetCache::PeekDepthUnorm24ForDraw(
+    uint32_t depth_base_tiles) const {
+  if (depth_unorm24_d24s8_format_latch_.IsLocked()) {
+    return PeekDepthUnorm24VulkanFormatSupported();
+  }
+  if (!PeekDepthUnorm24VulkanFormatSupported()) {
+    return false;
+  }
+  if (!depth_unorm24_bit_exact_aliasing_supported_) {
+    const RegisterFile& regs = register_file();
+    const auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+    const xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
+    const uint32_t pitch_pixels = rb_surface_info.surface_pitch;
+    uint32_t length_tiles = xenos::kEdramTileCount;
+    if (pitch_pixels && msaa_samples <= xenos::MsaaSamples::k4X) {
+      const uint32_t msaa_samples_x_log2 =
+          uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+      const uint32_t pitch_tiles_at_32bpp =
+          ((pitch_pixels << msaa_samples_x_log2) +
+           (xenos::kEdramTileWidthSamples - 1)) /
+          xenos::kEdramTileWidthSamples;
+      const uint32_t scissor_br_y =
+          regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>().br_y;
+      if (pitch_tiles_at_32bpp && scissor_br_y) {
+        const uint32_t height_samples =
+            scissor_br_y << uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
+        const uint32_t height_tiles =
+            (height_samples + (xenos::kEdramTileHeightSamples - 1)) /
+            xenos::kEdramTileHeightSamples;
+        length_tiles = std::min<uint32_t>(
+            height_tiles * pitch_tiles_at_32bpp, xenos::kEdramTileCount);
+      }
+    }
+    if (HasDepthFormatCrossAliasingOwnershipOverlap(depth_base_tiles,
+                                                    length_tiles)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 VkFormat VulkanRenderTargetCache::GetDepthVulkanFormat(
     xenos::DepthRenderTargetFormat format) const {
   if (format == xenos::DepthRenderTargetFormat::kD24S8 &&

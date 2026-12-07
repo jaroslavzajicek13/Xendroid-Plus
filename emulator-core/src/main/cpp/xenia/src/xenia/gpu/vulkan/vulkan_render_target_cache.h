@@ -885,6 +885,14 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
         EvaluateDepthUnorm24VulkanFormatCandidate());
   }
 
+  // Non-latching pre-Update query for IssueDraw's shader depth-bias fallback
+  // (BUG-13 / BUG-21 / R2-P1-1): evaluates whether guest kD24S8 will use
+  // native VK_FORMAT_D24_UNORM_S8_UINT without latching D24S8FormatLatch
+  // before RenderTargetCache::Update() creates the depth RT. When unlocked and
+  // passed_bit_exact_aliasing is false, also checks kD24FS8 EDRAM overlap so
+  // the depth-bias decision agrees with CreateRenderTargetBackingResources().
+  bool PeekDepthUnorm24ForDraw(uint32_t depth_base_tiles) const;
+
   bool depth_unorm24_vulkan_format_supported() const {
     // BUG-13 / P1-6: Atomically latch the session-wide kD24S8 host format on
     // the very first format commitment (RT creation, render pass, transfer
