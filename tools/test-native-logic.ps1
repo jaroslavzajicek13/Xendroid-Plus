@@ -206,6 +206,17 @@ if (Test-Path $WaveASrc) {
   $Passed++
 }
 
+# v0.5.1 Wave C CPU/Kernel (BUG-18 direct-ready WakeForSignal/WakeCpu/XEvent::Pulse, BUG-17 HLE fast-paths & A64 inline).
+$WaveCSrc = Join-Path $TestDir "v051_wave_c_cpu_test.cc"
+if (Test-Path $WaveCSrc) {
+  $WaveCExe = Join-Path $BuildDir "v051_wave_c_cpu_test.exe"
+  & $Compiler @CommonFlags "-pthread" $WaveCSrc -o $WaveCExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_c_cpu_test" }
+  & $WaveCExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_c_cpu_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

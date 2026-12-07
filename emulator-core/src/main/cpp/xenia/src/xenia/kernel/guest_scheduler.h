@@ -22,6 +22,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenia/kernel/guest_scheduler_wave_c_logic.h"
+
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 #include "xenia/base/threading.h"
 #include "xenia/kernel/adpf_tid_registry.h"
@@ -280,6 +282,8 @@ class InterruptibleIdleWaiter {
   std::condition_variable cv_;
   bool signaled_ = false;
 };
+
+#include "xenia/kernel/guest_scheduler_wave_c_logic.h"
 
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
@@ -631,8 +635,8 @@ class GuestScheduler {
   }
   // Out-of-line so the yield fast path stays a single relaxed bool load.
   void ReportGlobalLockHazard();
-  // Signals both ready_event and idle_waiter (if a Delay(0) fiber is parked
-  // inside IdleWaitOnFiber) on |cpu_index|.
+  // Signals idle_waiter (if a Delay(0) fiber is parked inside
+  // IdleWaitOnFiber) OR ready_event on |cpu_index|, never latching both.
   void WakeCpu(int cpu_index);
   // Counts and reports one starvation promotion on |cpu_index|.
   void NoteStarvation(int cpu_index, XThread* runner, XThread* victim,

@@ -47,10 +47,12 @@ class CooperativeWaiterFifo {
   bool Remove(XThread* thread);
   // True when |thread| is first in line (or no one is queued).
   bool MayAcquire(XThread* thread);
-  bool HasWaiters();
+  bool HasWaiters() const;
+  size_t Count() const;
+  XThread* Front() const;
 
  private:
-  std::mutex lock_;
+  mutable std::mutex lock_;
   std::deque<XThread*> waiters_;
 };
 
@@ -334,6 +336,12 @@ class XObject {
   // Bumped by a release-everyone-then-reset transition (a manual-reset pulse),
   // which is gone from the host primitive before any parked fiber re-polls it.
   virtual uint32_t cooperative_pulse_epoch() const { return 0; }
+  // True for objects whose signal satisfies at most one waiter (auto-reset
+  // XEvent), so WakeForSignal avoids thundering-herd wakes.
+  virtual bool wake_single_waiter_on_signal() const { return false; }
+  // Front waiter in the object's cooperative FIFO (if any), so WakeForSignal
+  // wakes the exact waiter CooperativeMayAcquire() permits to acquire.
+  virtual XThread* CooperativePreferredWaiter() const { return nullptr; }
   // Bumps the epoch, then wakes the dispatch threads. Call after the host
   // primitive is signaled, never before.
   void WakeCooperativeWaiters();

@@ -394,9 +394,19 @@ bool CooperativeWaiterFifo::MayAcquire(XThread* thread) {
   return waiters_.empty() || waiters_.front() == thread;
 }
 
-bool CooperativeWaiterFifo::HasWaiters() {
+bool CooperativeWaiterFifo::HasWaiters() const {
   std::lock_guard<std::mutex> lock(lock_);
   return !waiters_.empty();
+}
+
+size_t CooperativeWaiterFifo::Count() const {
+  std::lock_guard<std::mutex> lock(lock_);
+  return waiters_.size();
+}
+
+XThread* CooperativeWaiterFifo::Front() const {
+  std::lock_guard<std::mutex> lock(lock_);
+  return waiters_.empty() ? nullptr : waiters_.front();
 }
 
 namespace {

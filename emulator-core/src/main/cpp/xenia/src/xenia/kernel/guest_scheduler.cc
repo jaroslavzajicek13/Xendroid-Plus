@@ -746,11 +746,17 @@ void GuestScheduler::Shutdown() {
 
 void GuestScheduler::WakeCpu(int cpu_index) {
   Cpu& cpu = cpus_[cpu_index];
-  if (cpu.idle_waiting.load(std::memory_order_acquire)) {
-    cpu.idle_waiter.Notify();
-  }
-  if (cpu.ready_event) {
-    cpu.ready_event->Set();
+  switch (ChooseWakeCpuAction(
+      cpu.idle_waiting.load(std::memory_order_seq_cst),
+      cpu.ready_event != nullptr)) {
+    case WakeCpuAction::kNotifyIdleWaiter:
+      cpu.idle_waiter.Notify();
+      break;
+    case WakeCpuAction::kSetReadyEvent:
+      cpu.ready_event->Set();
+      break;
+    case WakeCpuAction::kNone:
+      break;
   }
 }
 
@@ -1030,7 +1036,7 @@ void GuestScheduler::LinkReadyLocked(Cpu& cpu, XThread* thread, bool at_head) {
   }
   cpu.ready_summary.store(
       cpu.ready_summary.load(std::memory_order_relaxed) | (uint32_t(1) << prio),
-      std::memory_order_relaxed);
+      std::memory_order_seq_cst);
   // Outranking the running fiber flags it, so its next JIT safepoint yields
   // and the dispatcher picks us.
   XThread* running = cpu.current_thread;
@@ -1469,7 +1475,7 @@ bool GuestScheduler::IdleWaitOnFiber(uint32_t sleep_us) {
         (cpu.blocked_head != nullptr &&
          Clock::QueryHostUptimeMillis() >= cpu.next_timed_repoll_ms);
     if (repoll_due) {
-      cpu.repoll_now.store(true, std::memory_order_relaxed);
+      cpu.repoll_now.store(true, std::memory_order_seq_cst);
     }
     can_wait = !has_ready && !repoll_due &&
                !self->scheduler_links().preempted &&
@@ -1482,9 +1488,14 @@ bool GuestScheduler::IdleWaitOnFiber(uint32_t sleep_us) {
   if (can_wait) {
     woken_early = cpu.idle_waiter.WaitForMicros(sleep_us);
   }
-  cpu.parked.store(false, std::memory_order_release);
-  cpu.idle_waiting.store(false, std::memory_order_release);
-  if (woken_early || !can_wait) {
+  cpu.parked.store(false, std::memory_order_seq_cst);
+  cpu.idle_waiting.store(false, std::memory_order_seq_cst);
+  if (IdleWaitExitShouldYield(
+          woken_early, can_wait,
+          cpu.ready_summary.load(std::memory_order_seq_cst),
+          cpu.repoll_now.load(std::memory_order_seq_cst),
+          stop_world_requested_.load(std::memory_order_seq_cst),
+          shutting_down_.load(std::memory_order_seq_cst))) {
     YieldCurrentThread(false);
     return true;
   }
@@ -1736,7 +1747,7 @@ void GuestScheduler::WakeAll() {
       if (!cpu.blocked_head) {
         continue;
       }
-      cpu.repoll_now.store(true, std::memory_order_relaxed);
+      cpu.repoll_now.store(true, std::memory_order_seq_cst);
       XThread* running = cpu.current_thread;
       if (running &&
           cpu.max_blocked_prio > ClampPriority(running->priority())) {
@@ -1747,7 +1758,7 @@ void GuestScheduler::WakeAll() {
   }
   for (int i = 0; i < kMaxCpus; ++i) {
     if (cpus_[i].has_blocked.load(std::memory_order_relaxed) &&
-        cpus_[i].parked.load()) {
+        cpus_[i].parked.load(std::memory_order_seq_cst)) {
       WakeCpu(i);
     }
   }
@@ -1770,20 +1781,54 @@ void GuestScheduler::WakeForSignal(const XObject* object) {
   bool wake[kMaxCpus] = {};
   {
     std::lock_guard<std::mutex> lock(lock_);
-    // Wake the CPUs hosting a waiter whose wait includes this object. The
-    // walk is bounded by the blocked population, which the empty-yield fast
-    // path keeps small.
+    const bool single_waiter =
+        object && object->wake_single_waiter_on_signal();
+    XThread* preferred =
+        single_waiter ? object->CooperativePreferredWaiter() : nullptr;
+
+    struct MatchedWaiter {
+      XThread* thread = nullptr;
+      int source_cpu = -1;
+    };
+    constexpr size_t kInlineCapacity = 64;
+    DirectReadyCandidate inline_cands[kInlineCapacity];
+    MatchedWaiter inline_waiters[kInlineCapacity];
+    DirectReadyAction inline_actions[kInlineCapacity];
+    std::vector<DirectReadyCandidate> heap_cands;
+    std::vector<MatchedWaiter> heap_waiters;
+    std::vector<DirectReadyAction> heap_actions;
+    size_t matched_count = 0;
+
+    auto push_candidate = [&](const DirectReadyCandidate& cand, XThread* t,
+                              int src_cpu) {
+      if (matched_count < kInlineCapacity && heap_cands.empty()) {
+        inline_cands[matched_count] = cand;
+        inline_waiters[matched_count] = {t, src_cpu};
+        ++matched_count;
+        return;
+      }
+      if (heap_cands.empty()) {
+        heap_cands.assign(inline_cands, inline_cands + matched_count);
+        heap_waiters.assign(inline_waiters, inline_waiters + matched_count);
+      }
+      heap_cands.push_back(cand);
+      heap_waiters.push_back({t, src_cpu});
+      ++matched_count;
+    };
+
+    // Collect every blocked waiter watching |object| across all CPUs so we can
+    // move off-CPU waiters directly to their target CPU's ready queue under
+    // this single lock_ acquisition (eliminating RereadyBlocked repoll storms).
     for (int i = 0; i < kMaxCpus; ++i) {
       Cpu& cpu = cpus_[i];
       if (!cpu.blocked_head) {
         continue;
       }
-      bool any_watcher = false;
-      int watcher_prio = 0;
       for (XThread* t = cpu.blocked_head; t;
            t = t->scheduler_links().ready_next) {
         auto& links = t->scheduler_links();
-        bool watches = t->cooperative_wait_object() == object;
+        const bool is_single_obj = t->cooperative_wait_object() == object;
+        bool watches = is_single_obj;
         if (!watches) {
           for (uint8_t j = 0; j < links.wait_gate_count; ++j) {
             if (links.wait_gate_objects[j] == object) {
@@ -1792,27 +1837,91 @@ void GuestScheduler::WakeForSignal(const XObject* object) {
             }
           }
         }
-        if (watches) {
-          int prio = ClampPriority(t->priority());
-          watcher_prio = any_watcher ? std::max(watcher_prio, prio) : prio;
-          any_watcher = true;
+        if (!watches) {
+          continue;
         }
+        DirectReadyCandidate cand{};
+        cand.cpu_index = i;
+        cand.priority = ClampPriority(t->priority());
+        cand.is_wait_all =
+            static_cast<XThread::CooperativeWaitKind>(links.wait_kind) ==
+            XThread::CooperativeWaitKind::kMultiAll;
+        cand.is_running_transition = links.running;
+        cand.is_fifo_preferred = (preferred != nullptr && t == preferred);
+        cand.is_single_wait_non_preferred =
+            (is_single_obj && preferred != nullptr && t != preferred);
+        push_candidate(cand, t, i);
       }
-      if (!any_watcher) {
+    }
+
+    if (matched_count == 0) {
+      return;
+    }
+
+    const DirectReadyCandidate* cands =
+        heap_cands.empty() ? inline_cands : heap_cands.data();
+    const MatchedWaiter* waiters =
+        heap_waiters.empty() ? inline_waiters : heap_waiters.data();
+    DirectReadyAction* actions = inline_actions;
+    if (!heap_cands.empty()) {
+      heap_actions.resize(matched_count);
+      actions = heap_actions.data();
+    }
+    SelectDirectReadyTargets(cands, matched_count, single_waiter, actions);
+
+    bool cpu_unlinked[kMaxCpus] = {};
+    for (size_t k = 0; k < matched_count; ++k) {
+      if (actions[k] == DirectReadyAction::kKeepBlocked) {
         continue;
       }
-      cpu.repoll_now.store(true, std::memory_order_relaxed);
-      XThread* running = cpu.current_thread;
-      // Speculative like WakeAll's, so a re-poll wake rather than a preemption.
-      if (running && watcher_prio > ClampPriority(running->priority())) {
-        running->scheduler_links().repoll_preempt = true;
-        running->thread_state()->context()->preempt_requested = 1;
+      XThread* t = waiters[k].thread;
+      const int src_cpu = waiters[k].source_cpu;
+      Cpu& src = cpus_[src_cpu];
+      if (actions[k] == DirectReadyAction::kDirectReady) {
+        auto& links = t->scheduler_links();
+        UnlinkLocked(src.blocked_head, src.blocked_tail, t);
+        links.blocked = false;
+        links.queued = true;
+        links.ready_next = nullptr;
+        stats_.rereadied.fetch_add(1, std::memory_order_relaxed);
+        const int target = CpuOf(t);
+        links.cpu = target;
+        LinkReadyLocked(cpus_[target], t, TakeHeadRequeue(links));
+        wake[target] = true;
+        cpu_unlinked[src_cpu] = true;
+      } else {
+        // Fiber is mid-transition between BlockCurrentThread() and SwitchTo();
+        // let its own dispatch CPU re-ready it once its fiber context is saved.
+        src.repoll_now.store(true, std::memory_order_seq_cst);
+        XThread* running = src.current_thread;
+        if (running && cands[k].priority > ClampPriority(running->priority())) {
+          running->scheduler_links().repoll_preempt = true;
+          running->thread_state()->context()->preempt_requested = 1;
+        }
+        wake[src_cpu] = true;
       }
-      wake[i] = true;
+    }
+
+    for (int i = 0; i < kMaxCpus; ++i) {
+      if (!cpu_unlinked[i]) {
+        continue;
+      }
+      Cpu& cpu = cpus_[i];
+      int kept_max_prio = -1;
+      for (XThread* rem = cpu.blocked_head; rem;
+           rem = rem->scheduler_links().ready_next) {
+        int prio = ClampPriority(rem->priority());
+        if (prio > kept_max_prio) {
+          kept_max_prio = prio;
+        }
+      }
+      cpu.max_blocked_prio = kept_max_prio;
+      cpu.has_blocked.store(cpu.blocked_head != nullptr,
+                            std::memory_order_relaxed);
     }
   }
   for (int i = 0; i < kMaxCpus; ++i) {
-    if (wake[i] && cpus_[i].parked.load()) {
+    if (wake[i] && cpus_[i].parked.load(std::memory_order_seq_cst)) {
       WakeCpu(i);
     }
   }
@@ -1894,7 +2003,7 @@ void GuestScheduler::BlockCurrentThread(uint64_t deadline_ms,
         epoch_gated = true;
       }
       if (epoch_gated && epoch_now != wait_epoch) {
-        cpu.repoll_now.store(true, std::memory_order_relaxed);
+        cpu.repoll_now.store(true, std::memory_order_seq_cst);
       }
     }
     auto& links = self->scheduler_links();
@@ -2114,6 +2223,16 @@ void GuestScheduler::RunLoop(int cpu_index) {
   cpu.idle_fiber = xe::threading::Fiber::CreateFromThread();
   XELOGI("GuestScheduler: CPU {} dispatch loop started", cpu_index);
 
+  AdaptivePreFutexSpinState adaptive_spin;
+  const uint64_t hot_interval_ticks =
+      ticks_per_us_ > 0.0
+          ? static_cast<uint64_t>(ticks_per_us_ * kAdaptiveSpinHotIntervalUs)
+          : 0;
+  const uint64_t spin_budget_ticks =
+      ticks_per_us_ > 0.0
+          ? static_cast<uint64_t>(ticks_per_us_ * kAdaptiveSpinBudgetUs)
+          : 0;
+
   while (!shutting_down_.load()) {
     if (stop_world_requested_.load(std::memory_order_acquire)) {
       bool can_park_cpu = false;
@@ -2133,6 +2252,7 @@ void GuestScheduler::RunLoop(int cpu_index) {
           });
           pause_parked_count_.fetch_sub(1, std::memory_order_acq_rel);
           pause_cv_.notify_all();
+          adaptive_spin.Reset();
           continue;
         }
       }
@@ -2187,33 +2307,69 @@ void GuestScheduler::RunLoop(int cpu_index) {
       continue;
     }
 
+    // Adaptive short pre-futex spin when recent wake cadence is hot (< 150 us),
+    // catching back-to-back producer->consumer handoffs before setting parked
+    // so both futex wait and futex wake syscalls are elided without burning CPU
+    // when idle.
+    if (spin_budget_ticks > 0 &&
+        dispatched_any_.load(std::memory_order_relaxed) &&
+        !stop_world_requested_.load(std::memory_order_acquire) &&
+        !shutting_down_.load(std::memory_order_acquire)) {
+      const uint64_t spin_start = Clock::host_tick_count_raw();
+      if (adaptive_spin.ShouldSpin(spin_start, hot_interval_ticks)) {
+        bool spin_hit = false;
+        do {
+          if (cpu.ready_summary.load(std::memory_order_acquire) != 0 ||
+              cpu.repoll_now.load(std::memory_order_acquire) ||
+              stop_world_requested_.load(std::memory_order_acquire) ||
+              shutting_down_.load(std::memory_order_acquire)) {
+            spin_hit = true;
+            break;
+          }
+          AdaptiveSpinPauseHint();
+        } while (Clock::host_tick_count_raw() - spin_start < spin_budget_ticks);
+        if (spin_hit) {
+          adaptive_spin.RecordWake(Clock::host_tick_count_raw());
+          continue;
+        }
+      }
+    }
+
     // Nothing ready, so sleep until the next re-poll if waiters are blocked (a
     // MarkReady wakes us sooner), otherwise idle until something is runnable.
     // Park before re-checking the queues, so a wake that saw parked still
     // false is caught here instead of slept through.
-    cpu.parked.store(true);
+    cpu.parked.store(true, std::memory_order_seq_cst);
     bool have_blocked;
     bool have_work;
     {
       std::lock_guard<std::mutex> lock(lock_);
       have_blocked = cpu.blocked_head != nullptr;
       have_work = cpu.ready_summary.load(std::memory_order_relaxed) != 0 ||
-                  cpu.repoll_now.load(std::memory_order_relaxed);
+                  cpu.repoll_now.load(std::memory_order_relaxed) ||
+                  stop_world_requested_.load(std::memory_order_acquire) ||
+                  shutting_down_.load(std::memory_order_acquire);
     }
     if (have_work) {
-      cpu.parked.store(false);
+      cpu.parked.store(false, std::memory_order_seq_cst);
+      if (ticks_per_us_ > 0.0) {
+        adaptive_spin.RecordWake(Clock::host_tick_count_raw());
+      }
       continue;
     }
     if (!have_blocked) {
       if (dispatched_any_.load()) {
         xe::threading::Wait(cpu.ready_event.get(), false);
-        cpu.parked.store(false);
+        cpu.parked.store(false, std::memory_order_seq_cst);
+        if (ticks_per_us_ > 0.0) {
+          adaptive_spin.RecordWake(Clock::host_tick_count_raw());
+        }
         continue;
       }
       // Nothing has ever run, so poll instead of sleeping forever and say so.
       xe::threading::Wait(cpu.ready_event.get(), false,
                           std::chrono::seconds(1));
-      cpu.parked.store(false);
+      cpu.parked.store(false, std::memory_order_seq_cst);
       bool warned = false;
       if (!dispatched_any_.load() && !IsPausedOrInitialPrecompiling() &&
           never_dispatched_warned_.compare_exchange_strong(warned, true)) {
@@ -2226,9 +2382,16 @@ void GuestScheduler::RunLoop(int cpu_index) {
     now = Clock::QueryHostUptimeMillis();
     uint64_t due = cpu.next_timed_repoll_ms;
     uint64_t sleep_ms = due > now ? due - now : 0;
+    if (ShouldSkipZeroTimeoutIdleWait(sleep_ms)) {
+      cpu.parked.store(false, std::memory_order_seq_cst);
+      continue;
+    }
     xe::threading::Wait(cpu.ready_event.get(), false,
                         std::chrono::milliseconds(sleep_ms));
-    cpu.parked.store(false);
+    cpu.parked.store(false, std::memory_order_seq_cst);
+    if (ticks_per_us_ > 0.0) {
+      adaptive_spin.RecordWake(Clock::host_tick_count_raw());
+    }
     stats_.idle_wakes.fetch_add(1, std::memory_order_relaxed);
   }
   XELOGI("GuestScheduler: CPU {} dispatch loop exited (shutting_down={})",
@@ -2693,7 +2856,7 @@ void GuestScheduler::Pause() {
   if (watchdog_event_) {
     watchdog_event_->Set();
   }
-  stop_world_requested_.store(true, std::memory_order_release);
+  stop_world_requested_.store(true, std::memory_order_seq_cst);
 
   auto poke_all_cpus = [this]() {
     {
@@ -2757,7 +2920,7 @@ void GuestScheduler::Pause() {
         WakeCpu(i);
       }
       xe::threading::Sleep(std::chrono::milliseconds(1));
-      stop_world_requested_.store(true, std::memory_order_release);
+      stop_world_requested_.store(true, std::memory_order_seq_cst);
     }
     poke_all_cpus();
     if (stall_iters == 2500) {

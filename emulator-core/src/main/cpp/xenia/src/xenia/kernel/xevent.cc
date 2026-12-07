@@ -38,7 +38,7 @@ void XEvent::Initialize(bool manual_reset, bool initial_state) {
                             ? X_DISPATCHER_FLAGS::DISPATCHER_MANUAL_RESET_EVENT
                             : X_DISPATCHER_FLAGS::DISPATCHER_AUTO_RESET_EVENT;
   kevent->header.signal_state = initial_state ? 1 : 0;
-  host_signaled_ = initial_state;
+  coop_state_.ResetTo(manual_reset, initial_state);
 
   if (manual_reset) {
     event_ = xe::threading::Event::CreateManualResetEvent(initial_state);
@@ -66,7 +66,7 @@ void XEvent::InitializeNative(void* native_ptr,
   }
 
   bool initial_state = header->signal_state ? true : false;
-  host_signaled_ = initial_state;
+  coop_state_.ResetTo(manual_reset_, initial_state);
   if (manual_reset_) {
     event_ = xe::threading::Event::CreateManualResetEvent(initial_state);
   } else {
@@ -122,9 +122,12 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
     auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
     old_signal_state = kevent->header.signal_state;
     kevent->header.signal_state = 1;
-    host_signaled_ = true;
-    event_->Set();
-    if (manual_reset_) {
+    const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+    const auto action = coop_state_.OnSet(waiter_count);
+    if (action.signal_host_event) {
+      event_->Set();
+    }
+    if (action.bump_pulse_epoch) {
       // Releases every waiter parked right now, even if the event is reset
       // before they run. Must follow signal_state under global_lock and precede
       // the wake below.
@@ -141,21 +144,27 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
   auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
   // KePulseEvent returns the pre-pulse signal state.
   int32_t old_signal_state;
-  // A parked cooperative waiter re-polls only after a host pulse has already
-  // reset the event, so every pulse would be lost. Deliver as a set the first
-  // waiter consumes, which for an auto-reset event with a waiter is exactly
-  // pulse semantics.
-  if (!manual_reset_ && waiters_.HasWaiters()) {
-    return Set(priority_increment, wait);
-  }
   {
+    // Check cooperative waiters inside global_critical_region_ to eliminate
+    // the TOCTOU window where an auto-reset pulse could drop its signal while
+    // a waiter is entering or leaving the cooperative wait queue.
     auto global_lock = global_critical_region_.Acquire();
     old_signal_state = kevent->header.signal_state;
-    event_->Pulse();
-    // Pulse leaves the event reset after releasing waiters.
-    kevent->header.signal_state = 0;
-    host_signaled_ = false;
-    if (manual_reset_) {
+    const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+    const auto action = coop_state_.OnPulse(waiter_count);
+    if (action.set_guest_signaled) {
+      kevent->header.signal_state = 1;
+      if (action.signal_host_event) {
+        event_->Set();
+      }
+    } else {
+      if (action.pulse_host_event) {
+        event_->Pulse();
+      }
+      // Pulse leaves the event reset after releasing waiters.
+      kevent->header.signal_state = 0;
+    }
+    if (action.bump_pulse_epoch) {
       // Releases every waiter parked right now. Must follow signal_state under
       // global_lock and precede the wake below.
       pulse_epoch_.fetch_add(1);
@@ -170,19 +179,39 @@ int32_t XEvent::Reset() {
   // KeResetEvent returns the signal state from before.
   auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
   const int32_t old_signal_state = kevent->header.signal_state;
-  kevent->header.signal_state = 0;
-  host_signaled_ = false;
-  event_->Reset();
+  const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+  const auto action = coop_state_.OnReset(waiter_count);
+  if (action.clear_guest_signal) {
+    kevent->header.signal_state = 0;
+  }
+  if (action.reset_host_event) {
+    event_->Reset();
+  }
   return old_signal_state;
 }
 
 void XEvent::WaitCallback() {
   // Auto-reset events atomically clear on successful wait; manual stay set.
   if (!manual_reset_) {
-    auto global_lock = global_critical_region_.Acquire();
-    memory()->TranslateVirtual<X_KEVENT*>(guest_object())->header.signal_state =
-        0;
-    host_signaled_ = false;
+    bool wake_next = false;
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      XThread* self = XThread::GetCurrentFiberThread();
+      const bool caller_in_waiters =
+          self && self->cooperative_wait_object() == this;
+      const auto action = coop_state_.OnAutoResetConsumed(waiters_.Count(),
+                                                          caller_in_waiters);
+      if (action.clear_guest_signal) {
+        memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+            ->header.signal_state = 0;
+      } else if (action.resync_host_event_set && event_) {
+        event_->Set();
+      }
+      wake_next = action.wake_next_waiter;
+    }
+    if (wake_next) {
+      WakeCooperativeWaiters();
+    }
   }
 }
 
@@ -198,20 +227,29 @@ void XEvent::SyncFromGuest() {
       return;
     }
     const bool guest_signaled = kevent->header.signal_state ? true : false;
-    if (guest_signaled == host_signaled_) {
+    if (guest_signaled == coop_state_.host_signaled) {
       return;
     }
-    host_signaled_ = guest_signaled;
     if (guest_signaled) {
-      event_->Set();
-      if (manual_reset_) {
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnSet(waiter_count);
+      if (action.signal_host_event) {
+        event_->Set();
+      }
+      if (action.bump_pulse_epoch) {
         // Releases every parked cooperative waiter even if the event is reset
         // before it runs; mirrors Set()/Pulse() ordering under global_lock.
         pulse_epoch_.fetch_add(1);
       }
       wake_waiters = true;
     } else {
-      event_->Reset();
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnReset(waiter_count);
+      if (action.kept_for_waiter) {
+        kevent->header.signal_state = 1;
+      } else if (action.reset_host_event) {
+        event_->Reset();
+      }
     }
   }
   if (wake_waiters) {
@@ -221,7 +259,28 @@ void XEvent::SyncFromGuest() {
 
 void XEvent::CooperativeWaitBegin(XThread* thread) { waiters_.Add(thread); }
 
-void XEvent::CooperativeWaitEnd(XThread* thread) { waiters_.Remove(thread); }
+void XEvent::CooperativeWaitEnd(XThread* thread) {
+  waiters_.Remove(thread);
+  if (manual_reset_) {
+    return;
+  }
+  bool wake_next = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    const auto action = coop_state_.OnCooperativeWaitEnd(waiters_.Count());
+    if (action.clear_guest_signal && guest_object()) {
+      memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+          ->header.signal_state = 0;
+    }
+    if (action.reset_host_event && event_) {
+      event_->Reset();
+    }
+    wake_next = action.wake_next_waiter;
+  }
+  if (wake_next) {
+    WakeCooperativeWaiters();
+  }
+}
 
 // An auto-reset set with a parked waiter belongs to the front of the queue.
 // NT wakes the first waiter directly, so a later poller must not steal it.
@@ -285,7 +344,7 @@ object_ref<XEvent> XEvent::Restore(KernelState* kernel_state,
   if (signaled) {
     evt->event_->Set();
   }
-  evt->host_signaled_ = signaled;
+  evt->coop_state_.ResetTo(evt->manual_reset_, signaled);
 
   return object_ref<XEvent>(evt);
 }
