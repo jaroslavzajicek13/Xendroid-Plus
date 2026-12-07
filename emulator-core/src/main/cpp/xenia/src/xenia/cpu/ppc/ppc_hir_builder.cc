@@ -20,6 +20,7 @@
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/string.h"
+#include "xenia/cpu/backend/backend.h"
 #include "xenia/cpu/cpu_flags.h"
 #include "xenia/cpu/hir/label.h"
 #include "xenia/cpu/ppc/ppc_context.h"
@@ -617,6 +618,13 @@ void PPCHIRBuilder::UpdateCR(uint32_t n, Value* lhs, Value* rhs,
                LoadContext(offsetof(PPCContext, xer_so), INT8_TYPE));
 
   // TOOD(benvanik): trace CR.
+}
+
+bool PPCHIRBuilder::HasOrderedFloatCompares() const {
+  return cvars::fcmp_ordered_compares && frontend_->processor()
+                                             ->backend()
+                                             ->machine_info()
+                                             ->supports_ordered_float_compare;
 }
 
 void PPCHIRBuilder::UpdateCR6(Value* src_value) {

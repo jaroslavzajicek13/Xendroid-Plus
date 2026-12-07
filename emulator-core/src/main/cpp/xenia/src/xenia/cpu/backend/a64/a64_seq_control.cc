@@ -180,6 +180,8 @@ EMITTER_OPCODE_TABLE(OPCODE_BRANCH_FALSE, BRANCH_FALSE_I8, BRANCH_FALSE_I16,
 // ============================================================================
 struct RETURN : Sequence<RETURN, I<OPCODE_RETURN, VoidOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    // Callers assume a callee returns in the Fpu mode (edge 8f2154246).
+    e.EnsureFpuFpcrModeForTransition();
     // Jump to epilog (unless this is the last instruction before epilog).
     if (i.instr->next || i.instr->block->next) {
       e.b(e.epilog_label());
@@ -346,24 +348,28 @@ EMITTER_OPCODE_TABLE(OPCODE_TRAP_TRUE, TRAP_TRUE_I8, TRAP_TRUE_I16,
 struct RETURN_TRUE_I8
     : Sequence<RETURN_TRUE_I8, I<OPCODE_RETURN_TRUE, VoidOp, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.EnsureFpuFpcrModeForTransition();
     e.cbnz(i.src1, e.epilog_label());
   }
 };
 struct RETURN_TRUE_I16
     : Sequence<RETURN_TRUE_I16, I<OPCODE_RETURN_TRUE, VoidOp, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.EnsureFpuFpcrModeForTransition();
     e.cbnz(i.src1, e.epilog_label());
   }
 };
 struct RETURN_TRUE_I32
     : Sequence<RETURN_TRUE_I32, I<OPCODE_RETURN_TRUE, VoidOp, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.EnsureFpuFpcrModeForTransition();
     e.cbnz(i.src1, e.epilog_label());
   }
 };
 struct RETURN_TRUE_I64
     : Sequence<RETURN_TRUE_I64, I<OPCODE_RETURN_TRUE, VoidOp, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.EnsureFpuFpcrModeForTransition();
     e.cbnz(i.src1, e.epilog_label());
   }
 };
@@ -388,44 +394,48 @@ struct CALL_TRUE_I8
     : Sequence<CALL_TRUE_I8, I<OPCODE_CALL_TRUE, VoidOp, I8Op, SymbolOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->is_guest());
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     e.Call(i.instr, static_cast<GuestFunction*>(i.src2.value));
     e.L(skip);
-    e.ForgetFpcrMode();
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_TRUE_I16
     : Sequence<CALL_TRUE_I16, I<OPCODE_CALL_TRUE, VoidOp, I16Op, SymbolOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->is_guest());
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     e.Call(i.instr, static_cast<GuestFunction*>(i.src2.value));
     e.L(skip);
-    e.ForgetFpcrMode();
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_TRUE_I32
     : Sequence<CALL_TRUE_I32, I<OPCODE_CALL_TRUE, VoidOp, I32Op, SymbolOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->is_guest());
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     e.Call(i.instr, static_cast<GuestFunction*>(i.src2.value));
     e.L(skip);
-    e.ForgetFpcrMode();
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_TRUE_I64
     : Sequence<CALL_TRUE_I64, I<OPCODE_CALL_TRUE, VoidOp, I64Op, SymbolOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->is_guest());
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     e.Call(i.instr, static_cast<GuestFunction*>(i.src2.value));
     e.L(skip);
-    e.ForgetFpcrMode();
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_TRUE_F32
@@ -460,7 +470,6 @@ struct CALL_INDIRECT
     } else {
       e.CallIndirect(i.instr, i.src1.reg().getIdx());
     }
-    e.ForgetFpcrMode();
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_CALL_INDIRECT, CALL_INDIRECT);
@@ -472,6 +481,7 @@ struct CALL_INDIRECT_TRUE_I8
     : Sequence<CALL_INDIRECT_TRUE_I8,
                I<OPCODE_CALL_INDIRECT_TRUE, VoidOp, I8Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     if (i.src2.is_constant) {
@@ -481,12 +491,14 @@ struct CALL_INDIRECT_TRUE_I8
       e.CallIndirect(i.instr, i.src2.reg().getIdx());
     }
     e.L(skip);
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_INDIRECT_TRUE_I16
     : Sequence<CALL_INDIRECT_TRUE_I16,
                I<OPCODE_CALL_INDIRECT_TRUE, VoidOp, I16Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     if (i.src2.is_constant) {
@@ -496,12 +508,14 @@ struct CALL_INDIRECT_TRUE_I16
       e.CallIndirect(i.instr, i.src2.reg().getIdx());
     }
     e.L(skip);
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_INDIRECT_TRUE_I32
     : Sequence<CALL_INDIRECT_TRUE_I32,
                I<OPCODE_CALL_INDIRECT_TRUE, VoidOp, I32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     if (i.src2.is_constant) {
@@ -511,12 +525,14 @@ struct CALL_INDIRECT_TRUE_I32
       e.CallIndirect(i.instr, i.src2.reg().getIdx());
     }
     e.L(skip);
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_INDIRECT_TRUE_I64
     : Sequence<CALL_INDIRECT_TRUE_I64,
                I<OPCODE_CALL_INDIRECT_TRUE, VoidOp, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    const FPCRMode entry_mode = e.fpcr_mode();
     auto& skip = e.NewCachedLabel();
     e.cbz_near(i.src1, skip);
     if (i.src2.is_constant) {
@@ -526,6 +542,7 @@ struct CALL_INDIRECT_TRUE_I64
       e.CallIndirect(i.instr, i.src2.reg().getIdx());
     }
     e.L(skip);
+    e.MergeFpcrModeAfterConditional(entry_mode);
   }
 };
 struct CALL_INDIRECT_TRUE_F32

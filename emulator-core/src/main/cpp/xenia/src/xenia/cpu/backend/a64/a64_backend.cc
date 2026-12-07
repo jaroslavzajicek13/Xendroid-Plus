@@ -774,6 +774,11 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
 
   code_offsets.body = getSize();
 
+  // ResolveFunction is host code (it may compile): it runs in the host FPCR,
+  // and the resolved function is entered in the guest's Fpu mode, which the
+  // FPCR tracker assumes at every function entry (edge fc0ed6e81).
+  EmitEnterHostFpcr();
+
   // Call ResolveFunction(context, target_address).
   mov(x0, x20);  // x0 = PPCContext*
   mov(x1, x16);  // x1 = guest address (32-bit in w16)
@@ -782,6 +787,7 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
   blr(x9);
   // x0 now holds the resolved host machine code address.
   mov(x9, x0);
+  EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
@@ -841,6 +847,10 @@ void* A64HelperEmitter::EmitPatchDirectCallThunk() {
 
   code_offsets.body = getSize();
 
+  // PatchAndResolveDirectCall is host code (may compile); keep host FPCR
+  // while patching/compiling and enter the target in guest Fpu mode.
+  EmitEnterHostFpcr();
+
   // PatchAndResolveDirectCall(context, target_address, call_site_rx).
   mov(x0, x20);     // x0 = PPCContext*
   mov(w1, w16);     // x1 = guest address (zero-extended 32->64)
@@ -848,6 +858,7 @@ void* A64HelperEmitter::EmitPatchDirectCallThunk() {
   mov(x9, reinterpret_cast<uint64_t>(&PatchAndResolveDirectCall));
   blr(x9);
   mov(x9, x0);
+  EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
@@ -2740,6 +2751,7 @@ bool A64Backend::Initialize(Processor* processor) {
 
   // Set up machine info for the register allocator.
   machine_info_.supports_extended_load_store = true;
+  machine_info_.supports_ordered_float_compare = true;
   // GPR set: x22-x28 (callee-saved) + x5-x13 (call-aware volatile GPRs).
   // x19=backend ctx, x20=context, x21=membase; x0-x4 and x14-x17 stay scratch.
   auto& gpr_set = machine_info_.register_sets[0];
@@ -3269,7 +3281,7 @@ A64CodegenFingerprint CurrentA64CodegenFingerprint() {
   return MakeA64CodegenFingerprint(
       cvars::a64_dynamic_return_site_helper, cvars::a64_direct_calls,
       cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint,
-      /*guest_mem_uxtw_fp_swap=*/true);
+      /*guest_mem_uxtw_fp_swap=*/true, /*cross_block_fpcr=*/true);
 }
 }  // namespace
 
@@ -3634,23 +3646,10 @@ void A64Backend::set_trace_func_enabled(bool value) {
   SetTraceFuncEnabled(value);
 }
 
-// PPC rounding mode (3-bit) to ARM64 FPCR value.
-// Same table as in a64_sequences.cc SET_ROUNDING_MODE.
-static constexpr uint32_t fpcr_table[8] = {
-    (0b00 << 22),              // PPC 0: nearest, IEEE
-    (0b11 << 22),              // PPC 1: toward zero, IEEE
-    (0b01 << 22),              // PPC 2: toward +inf, IEEE
-    (0b10 << 22),              // PPC 3: toward -inf, IEEE
-    (0b00 << 22) | (1 << 24),  // PPC 4: nearest, flush-to-zero
-    (0b11 << 22) | (1 << 24),  // PPC 5: toward zero, flush-to-zero
-    (0b01 << 22) | (1 << 24),  // PPC 6: toward +inf, flush-to-zero
-    (0b10 << 22) | (1 << 24),  // PPC 7: toward -inf, flush-to-zero
-};
-
 void A64Backend::SetGuestRoundingMode(void* ctx, unsigned int mode) {
   A64BackendContext* bctx = BackendContextForGuestContext(ctx);
   uint32_t control = mode & 7;
-  uint32_t fpcr_val = fpcr_table[control];
+  uint32_t fpcr_val = kGuestFpcrTable[control];
 #if XE_COMPILER_MSVC
   // MSVC ARM64 intrinsic: ARM64_FPCR = register ID 0x5A20.
   _WriteStatusReg(0x5A20, static_cast<uint64_t>(fpcr_val));

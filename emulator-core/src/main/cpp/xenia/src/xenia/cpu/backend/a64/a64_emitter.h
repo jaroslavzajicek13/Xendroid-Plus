@@ -16,6 +16,7 @@
 
 #include "xenia/base/arena.h"
 #include "xenia/base/vec128.h"
+#include "xenia/cpu/backend/a64/a64_fpcr_tracker.h"
 #include "xenia/cpu/backend/backend.h"
 #include "xenia/cpu/backend/code_cache_base.h"
 #include "xenia/cpu/function.h"
@@ -41,8 +42,6 @@ namespace a64 {
 using namespace arm64;
 class A64Backend;
 class A64CodeCache;
-
-enum class FPCRMode : uint32_t { Unknown, Fpu, Vmx };
 
 // Unfortunately due to the design of xbyak we have to pass this to the ctor.
 class XbyakA64Allocator : public Xbyak_aarch64::Allocator {
@@ -159,13 +158,55 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
 
   static void HandleStackpointOverflowError(ppc::PPCContext* context);
 
+  // FPCR mode tracking across blocks and host transitions (edge fc0ed6e81,
+  // 8f2154246, df7d6d95d). Contract: every guest function is entered and left,
+  // and every guest call made, in the scalar (Fpu) mode; the guest-to-host
+  // thunk returns in it too. Within a function the lattice is {Unknown, Fpu,
+  // Vmx} with meet(a, b) = a if a == b else Unknown; a block starts in the
+  // meet of its incoming edges once all of them were emitted (see Emit).
+  FPCRMode fpcr_mode() const { return fpcr_tracker_.mode(); }
+  // After a region that only runs on some paths (a conditional call, a host
+  // call a sequence emits on a conditional path, or TryEmitInlineHleSync
+  // whose uncontended fast-path bypasses GuestToHostThunk), the mode is the
+  // meet of the skipping path and the one the region left.
+  void MergeFpcrModeAfterConditional(FPCRMode skip_path_mode) {
+    fpcr_tracker_.MergeAfterConditional(skip_path_mode);
+  }
+  // After a helper that may wait in host code through the guest-to-host
+  // thunk, which returns in the Fpu mode.
+  void MergeFpcrModeAfterPossibleHostCall() {
+    fpcr_tracker_.MergeAfterPossibleHostCall();
+  }
+  // Only for SET_NJM, which rewrites the VMX FPCR image.
   void ForgetFpcrMode() {
-    if (fpcr_mode_ == FPCRMode::Vmx) {
+    if (fpcr_tracker_.mode() == FPCRMode::Vmx) {
       ChangeFpcrMode(FPCRMode::Fpu);
     }
-    fpcr_mode_ = FPCRMode::Unknown;
+    fpcr_tracker_.set_mode(UntrackedFpcrMode());
+  }
+  // The mode to assume where the tracker cannot follow the paths in, such as
+  // a loop header. Only a function that touches VEC128 ever enters the VMX
+  // mode, so in any other the FPCR holds the Fpu mode throughout.
+  FPCRMode UntrackedFpcrMode() const { return fpcr_tracker_.UntrackedMode(); }
+  // For cold paths whose host call clobbered the mode the tracker still holds.
+  void ReloadFpcrMode(FPCRMode mode) {
+    fpcr_tracker_.set_mode(FPCRMode::Unknown);
+    ChangeFpcrMode(mode);
+  }
+  // Before a guest call, a tail call, a return or the epilog. Unknown may be
+  // Vmx at run time only in a function that touches VEC128.
+  void EnsureFpuFpcrModeForTransition() {
+    if (fpcr_tracker_.mode() != FPCRMode::Fpu) {
+      ChangeFpcrMode(FPCRMode::Fpu);
+    }
   }
   bool ChangeFpcrMode(FPCRMode new_mode, bool already_set = false);
+  // For scalar sequences whose result depends on FPCR (FZ, rounding): fcmp,
+  // fmin/fmax, conversions, rounding, frsqrte. A vector op earlier in the
+  // block, or on a path into it, leaves the VMX mode (FZ, round to nearest),
+  // which would flush a denormal operand or round in the wrong mode (edge
+  // fc0ed6e81). Clobbers w0 when it switches.
+  void LeaveVmxFpcrMode() { ChangeFpcrMode(FPCRMode::Fpu); }
   bool IsFeatureEnabled(uint64_t feature_flag) const {
     return (feature_flags_ & feature_flag) == feature_flag;
   }
@@ -377,7 +418,9 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   int fused_cmp_branch_reg_ = -1;
   Xbyak_aarch64::Cond fused_cmp_branch_cond_ = Xbyak_aarch64::EQ;
 
-  FPCRMode fpcr_mode_ = FPCRMode::Unknown;
+  A64FpcrTracker fpcr_tracker_;
+  uint32_t BranchTargetBlockIndex(const hir::Instr* instr) const;
+  void ScanFpcrEdges(hir::HIRBuilder* builder);
   bool synchronize_stack_on_next_instruction_ = false;
   // Set per attempt while a guest function is emitted (the helper thunks keep
   // the long-range form).

@@ -310,6 +310,9 @@ enum Opcode {
   // converts quiet the NaN; the backend fixes the quiet bit out of line.
   OPCODE_SINGLE_BITS_TO_DOUBLE,
   OPCODE_DOUBLE_TO_SINGLE_BITS,
+  // Either float operand is a NaN. Only on backends with
+  // MachineInfo::supports_ordered_float_compare (XeniOS 380ba70e4).
+  OPCODE_IS_UNORDERED,
 
   __OPCODE_MAX_VALUE,  // Keep at end.
 };

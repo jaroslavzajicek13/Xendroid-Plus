@@ -197,6 +197,9 @@ done
 # v0.5.1 Xenolith Lote 1 (A8: bit_range::AnySetInRange, arm64_simd CopyAndSwap/scanners, Guard D3/D4).
 "${cxx[@]}" "${flags[@]}" -Werror "$test/xenolith_simd_bitrange_test.cc" -o "$build/xenolith_simd_bitrange_test"
 "$build/xenolith_simd_bitrange_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (A8 LDAPR, A3 [membase, wN, uxtw]+FP swap, A4 cross-block FPCR + TryEmitInlineHleSync guard).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_a64_fpcr_codegen_test.cc" -o "$build/xenolith_a64_fpcr_codegen_test"
+"$build/xenolith_a64_fpcr_codegen_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

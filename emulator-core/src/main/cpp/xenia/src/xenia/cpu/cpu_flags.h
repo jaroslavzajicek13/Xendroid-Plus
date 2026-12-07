@@ -19,6 +19,7 @@ DECLARE_string(cpu);
 DECLARE_string(load_module_map);
 
 DECLARE_string(dump_functions_at);
+DECLARE_bool(fcmp_ordered_compares);
 DECLARE_bool(disassemble_functions);
 
 DECLARE_string(log_guest_calls_at);

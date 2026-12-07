@@ -338,6 +338,17 @@ if (Test-Path $XenolithA8Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 2 (A8 LDAPR, A3 [membase, wN, uxtw]+FP swap, A4 cross-block FPCR + TryEmitInlineHleSync guard).
+$XenolithA4Src = Join-Path $TestDir "xenolith_a64_fpcr_codegen_test.cc"
+if (Test-Path $XenolithA4Src) {
+  $XenolithA4Exe = Join-Path $BuildDir "xenolith_a64_fpcr_codegen_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA4Src -o $XenolithA4Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_a64_fpcr_codegen_test" }
+  & $XenolithA4Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_a64_fpcr_codegen_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

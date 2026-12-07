@@ -1869,6 +1869,8 @@ struct RESERVED_LOAD_I32
                 offsetof(A64BackendContext,
                          try_acquire_reservation_helper_address)));
       e.blr(e.x9);
+      // A claimed granule waits in AwaitReservation through GuestToHostThunk.
+      e.MergeFpcrModeAfterPossibleHostCall();
       if (possible_mmio) {
         LoadReserveAddress(e, i.src1, e.w1);
         e.CallNativeSafe(
@@ -1899,6 +1901,8 @@ struct RESERVED_LOAD_I64
                 offsetof(A64BackendContext,
                          try_acquire_reservation_helper_address)));
       e.blr(e.x9);
+      // A claimed granule waits in AwaitReservation through GuestToHostThunk.
+      e.MergeFpcrModeAfterPossibleHostCall();
       if (possible_mmio) {
         LoadReserveAddress(e, i.src1, e.w1);
         e.CallNativeSafe(
