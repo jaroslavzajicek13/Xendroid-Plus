@@ -327,6 +327,17 @@ if (Test-Path $XenolithA1Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 1 (A8: bit_range::AnySetInRange, arm64_simd CopyAndSwap/scanners, Guard D3/D4).
+$XenolithA8Src = Join-Path $TestDir "xenolith_simd_bitrange_test.cc"
+if (Test-Path $XenolithA8Src) {
+  $XenolithA8Exe = Join-Path $BuildDir "xenolith_simd_bitrange_test.exe"
+  & $Compiler @CommonFlags "-Werror" $XenolithA8Src -o $XenolithA8Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_simd_bitrange_test" }
+  & $XenolithA8Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_simd_bitrange_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

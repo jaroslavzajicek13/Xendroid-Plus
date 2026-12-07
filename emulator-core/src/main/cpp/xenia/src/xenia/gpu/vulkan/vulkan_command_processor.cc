@@ -39,6 +39,7 @@
 #include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/android_thermal.h"
+#include "xenia/base/bit_range.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -3824,26 +3825,23 @@ void VulkanCommandProcessor::WriteShaderConstantsFromMem(
     uint32_t end_map_index =
         (start_index + num_registers + 3 - XE_GPU_REG_SHADER_CONSTANT_000_X) >>
         2;
+    // Tested a 64-bit word at a time (at most 5 words instead of up to 256
+    // bit tests per range; ported from dfdx047/Xenolith 620dcf597).
     if (current_constant_buffers_up_to_date_ & kFloatVertexBit) {
       uint32_t vertex_end = std::min(end_map_index, UINT32_C(256));
-      for (uint32_t i = map_index; i < vertex_end; ++i) {
-        if (current_float_constant_map_vertex_[i >> 6] &
-            (UINT64_C(1) << (i & 63))) {
-          current_constant_buffers_up_to_date_ &= ~kFloatVertexBit;
-          break;
-        }
+      if (map_index < vertex_end &&
+          xe::bit_range::AnySetInRange(current_float_constant_map_vertex_,
+                                       map_index, vertex_end - map_index)) {
+        current_constant_buffers_up_to_date_ &= ~kFloatVertexBit;
       }
     }
     if (end_map_index > 256 &&
         (current_constant_buffers_up_to_date_ & kFloatPixelBit)) {
-      for (uint32_t i = std::max(map_index, UINT32_C(256)); i < end_map_index;
-           ++i) {
-        uint32_t pixel_index = i - 256;
-        if (current_float_constant_map_pixel_[pixel_index >> 6] &
-            (UINT64_C(1) << (pixel_index & 63))) {
-          current_constant_buffers_up_to_date_ &= ~kFloatPixelBit;
-          break;
-        }
+      uint32_t pixel_first = std::max(map_index, UINT32_C(256)) - 256;
+      if (xe::bit_range::AnySetInRange(current_float_constant_map_pixel_,
+                                       pixel_first,
+                                       end_map_index - 256 - pixel_first)) {
+        current_constant_buffers_up_to_date_ &= ~kFloatPixelBit;
       }
     }
   }
