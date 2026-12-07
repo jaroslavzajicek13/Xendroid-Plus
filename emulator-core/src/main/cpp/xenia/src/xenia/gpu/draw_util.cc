@@ -145,6 +145,14 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
       depthcontrol.zfunc == xenos::CompareFunction::kAlways) {
     depthcontrol.z_enable = 0;
   }
+  // With the NEVER test no sample passes, so a depth write can never happen -
+  // and Mali drivers can crash on depth writes combined with a NEVER test.
+  // Stencil depth-fail operations still apply. Ported from dfdx047/Xenolith
+  // 25e19f1fb / DEGROUCHO/xendroid-mali 79439d1.
+  if (depthcontrol.z_enable &&
+      depthcontrol.zfunc == xenos::CompareFunction::kNever) {
+    depthcontrol.z_write_enable = 0;
+  }
   // Stencil is more complex and is expected to be usually enabled explicitly
   // when needed.
   return depthcontrol;

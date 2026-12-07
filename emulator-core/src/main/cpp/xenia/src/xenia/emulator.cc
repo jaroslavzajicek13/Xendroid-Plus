@@ -1835,6 +1835,17 @@ bool Emulator::SaveToStream(ByteStream* stream) {
     }
     return false;
   }
+  if (!graphics_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::SaveToStream: aborting because GPU command processor worker "
+        "did not park for checkpoint");
+    last_xsav_op_status_ = XsavOpStatus::kNotReady;
+    if (!was_paused) {
+      Resume();
+    }
+    return false;
+  }
 
   auto xxh3_hash = [](const void* data, size_t len) -> uint64_t {
     return XXH3_64bits(data, len);
@@ -2056,6 +2067,17 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
     }
     return false;
   }
+  if (!graphics_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::RestoreFromStream: aborting because GPU command processor "
+        "worker did not park for checkpoint");
+    last_xsav_op_status_ = XsavOpStatus::kNotReady;
+    if (!was_paused) {
+      Resume();
+    }
+    return false;
+  }
 
   {
     std::unique_lock<std::mutex> lock(exit_wait_mutex_);
@@ -2270,6 +2292,14 @@ bool Emulator::RestoreFromMemory(bool capture_undo) {
       }
       return false;
     }
+    if (!graphics_system_->WaitForWorkerParkedForCheckpoint(
+            std::chrono::milliseconds(1000))) {
+      last_xsav_op_status_ = XsavOpStatus::kNotReady;
+      if (!was_paused) {
+        Resume();
+      }
+      return false;
+    }
     SaveUndoSnapshot();
     ByteStream stream(buf.data(), buf.size());
     const bool restored = RestoreFromStream(&stream);
@@ -2439,6 +2469,16 @@ Emulator::XsavOpStatus Emulator::RestoreFromFileWithUndo(
       Resume();
     }
     return XsavOpStatus::kAudioPauseTimeout;
+  }
+  if (!graphics_system_->WaitForWorkerParkedForCheckpoint(
+          std::chrono::milliseconds(1000))) {
+    XELOGE(
+        "Emulator::RestoreFromFileWithUndo: aborting because GPU command "
+        "processor worker did not park for checkpoint");
+    if (!was_paused) {
+      Resume();
+    }
+    return XsavOpStatus::kNotReady;
   }
 
   if (save_undo_before_restore) {

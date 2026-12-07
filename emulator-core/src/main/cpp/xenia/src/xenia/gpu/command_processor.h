@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -415,6 +416,10 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  // Strict checkpoint synchronization for XSAV Save/Restore: returns true only
+  // once the worker is confirmed parked on pause_resume_event_ under the active
+  // Pause(). Protects against Pause()'s bounded UI-thread timeout.
+  bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout);
   void RequestMarkPauseYield(uint64_t timeout_ns = 2'000'000'000ULL);
   void ClearMarkPauseYield();
   bool ShouldYieldForMarkPause() {
@@ -1123,6 +1128,9 @@ class CommandProcessor {
   std::atomic<bool> paused_{false};
   std::atomic<uint32_t> resume_count_{0};
   std::unique_ptr<xe::threading::Event> pause_resume_event_;
+  std::mutex pause_checkpoint_mutex_;
+  std::condition_variable pause_checkpoint_cv_;
+  bool worker_parked_ = false;
   bool ShouldYieldForMarkPauseSlow();
   xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 

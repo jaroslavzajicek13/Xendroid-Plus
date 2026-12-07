@@ -16,6 +16,11 @@
 // explicit offsets must match SpirvShaderTranslator::SystemConstants, guarded
 // by the static_assert in spirv_shader_translator.h.
 layout(std140, set = 1, binding = 0) uniform XeSystemConstants {
+  // SystemConstants::flags and vertex_index_load_address, for the vertex
+  // shaders that load the guest index / factor buffer from the shared memory
+  // instead of taking it from the host index buffer (kSysFlag_VertexIndexLoad).
+  layout(offset = 0) uint xe_flags;
+  layout(offset = 4) uint xe_vertex_index_load_address;
   // Tessellation factor range: .x = min, .y = max. 1.0 is added on the CPU per
   // Xbox 360 docs. For fractional_even partitioning, min must be >= 2.0.
   layout(offset = 512) vec2 xe_tessellation_factor_range;

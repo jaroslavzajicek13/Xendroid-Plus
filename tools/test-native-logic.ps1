@@ -305,6 +305,17 @@ if (Test-Path $XenolithA6Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 1 (A7/B8/B9/B10/B15: Mali stability, acquire semaphore, held signals, CMake glob, CP Pause).
+$XenolithA7Src = Join-Path $TestDir "xenolith_mali_stability_cp_test.cc"
+if (Test-Path $XenolithA7Src) {
+  $XenolithA7Exe = Join-Path $BuildDir "xenolith_mali_stability_cp_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA7Src -o $XenolithA7Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_mali_stability_cp_test" }
+  & $XenolithA7Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_mali_stability_cp_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

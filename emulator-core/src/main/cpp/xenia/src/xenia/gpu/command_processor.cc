@@ -2134,8 +2134,15 @@ void CommandProcessor::Pause() {
     return;
   }
 
-  threading::Fence fence;
-  CallInThread([this, &fence]() {
+  // Bounded wait with shared_ptr<Fence> (dfdx047/Xenolith d823399f0 /
+  // aenu1/ax360e 55fb40b): a worker stuck mid-packet (WAIT_REG_MEM or a guest
+  // callback) must not hang the UI thread or UAF a stack-allocated fence. The
+  // worker parks until the Resume() pairing with this Pause() (counted via
+  // resume_count_), and XSAV checkpoints additionally require
+  // WaitForWorkerParkedForCheckpoint().
+  auto fence = std::make_shared<threading::Fence>();
+  const uint32_t resume_count = resume_count_.load(std::memory_order_acquire);
+  CallInThread([this, fence, resume_count]() {
     AwaitHeldSignalsAndMemexport();
     // Allow backends (e.g. Vulkan async Submit Worker) to drain all queued
     // submissions BEFORE signalling Pause() completion and parking on
@@ -2143,14 +2150,31 @@ void CommandProcessor::Pause() {
     // during onPause, surface recreation, or savestate Save/Load.
     OnPause();
     ClearMarkPauseYield();
-    fence.Signal();
+    {
+      std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+      if (resume_count_.load(std::memory_order_acquire) == resume_count) {
+        worker_parked_ = true;
+      }
+    }
+    pause_checkpoint_cv_.notify_all();
+    fence->Signal();
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.
-    threading::Wait(pause_resume_event_.get(), false);
+    while (resume_count_.load(std::memory_order_acquire) == resume_count) {
+      threading::Wait(pause_resume_event_.get(), false);
+    }
+    {
+      std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+      worker_parked_ = false;
+    }
     OnResume();
   });
 
-  fence.Wait();
+  if (!fence->WaitFor(std::chrono::milliseconds(1000))) {
+    XELOGW(
+        "CommandProcessor: the worker did not reach the pause in 1 s; it "
+        "parks when it gets there, unless resumed first");
+  }
 }
 
 void CommandProcessor::Resume() {
@@ -2158,8 +2182,25 @@ void CommandProcessor::Resume() {
     return;
   }
 
-  resume_count_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+    worker_parked_ = false;
+  }
+  resume_count_.fetch_add(1, std::memory_order_release);
   pause_resume_event_->Set();
+  pause_checkpoint_cv_.notify_all();
+}
+
+bool CommandProcessor::WaitForWorkerParkedForCheckpoint(
+    std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(pause_checkpoint_mutex_);
+  if (!paused_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  pause_checkpoint_cv_.wait_for(lock, timeout, [this]() {
+    return worker_parked_ || !paused_.load(std::memory_order_acquire);
+  });
+  return worker_parked_ && paused_.load(std::memory_order_acquire);
 }
 
 void CommandProcessor::RebindHostThreadHandle() {
@@ -2931,10 +2972,14 @@ void CommandProcessor::SubmitHeldSignals() {
 }
 
 void CommandProcessor::AwaitHeldSignalsWriting(uint32_t physical_address) {
+  // A held interrupt (!signal.destination) counts as a writer of any address:
+  // its ISR is guest code (e.g. Halo 3 / Halo: Reach waiting on a flip flag
+  // cleared by the ISR of the interrupt held just before). Ported from
+  // dfdx047/Xenolith 3ffbc06de.
   size_t await_count = held_guest_signals_.size();
   for (; await_count; --await_count) {
     const HeldGuestSignal& signal = held_guest_signals_[await_count - 1];
-    if (signal.destination &&
+    if (!signal.destination ||
         !((signal.physical_address ^ physical_address) & 0x1FFFFFFFu)) {
       break;
     }

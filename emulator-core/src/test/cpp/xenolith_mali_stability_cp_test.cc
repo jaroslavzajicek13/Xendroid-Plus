@@ -1,0 +1,423 @@
+// Xenolith Lote 1 Commit 3 (A7 + B8 + B9 + B10 + B15):
+// - A7: Mali ClipDistance/CullDistance drop, Mali proprietary 32-bit index
+//   indirection (via VK_DRIVER_ID_ARM_PROPRIETARY / ClassifyVulkanDriver, never
+//   PanVK or /dev/mali0 - D9) + tessellation VS SSBO XeGuestIndexRaw,
+//   kNever depth write disable, non-zero static stencil masks (0xFF).
+// - B8: VulkanPresenter::ReinitializeAcquireSemaphore() + LogFaultInfo().
+// - B9: CommandProcessor::AwaitHeldSignalsWriting includes held interrupts.
+// - B10: CMake CONFIGURE_DEPENDS covers gpu/shaders/*.
+// - B15: CommandProcessor::Pause() shared_ptr<Fence> + bounded WaitFor +
+//   strict WaitForWorkerParkedForCheckpoint for XSAV Save/Restore.
+//
+// Compile (Windows / WSL2 / TSan):
+//   g++ -std=c++20 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -pthread
+//       -I emulator-core/src/main/cpp/xenia/src
+//       emulator-core/src/test/cpp/xenolith_mali_stability_cp_test.cc
+//       -o xenolith_mali_stability_cp_test
+//   ./xenolith_mali_stability_cp_test <emulator-core/src/main/cpp>
+
+#include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace xe::gpu::vulkan;
+
+int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                    \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "[FAIL] %s:%d: EXPECT_TRUE(%s)\n", __FILE__,      \
+                   __LINE__, #cond);                                         \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+#define EXPECT_FALSE(cond) EXPECT_TRUE(!(cond))
+
+#define EXPECT_EQ(a, b)                                                      \
+  do {                                                                       \
+    const auto _va = (a);                                                    \
+    const auto _vb = (b);                                                    \
+    if (!(_va == _vb)) {                                                     \
+      std::fprintf(stderr, "[FAIL] %s:%d: EXPECT_EQ(%s, %s)\n", __FILE__,    \
+                   __LINE__, #a, #b);                                        \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+std::string ReadFile(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  EXPECT_TRUE(in.is_open());
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+// Mirrors CommandProcessor::AwaitHeldSignalsWriting (B9).
+struct HeldSignalModel {
+  uint32_t destination;  // 0 = interrupt, non-zero = memory write
+  uint32_t physical_address;
+};
+
+size_t ComputeHeldSignalsToAwait(const std::vector<HeldSignalModel>& signals,
+                                 uint32_t awaited_physical_address) {
+  size_t await_count = signals.size();
+  for (; await_count; --await_count) {
+    const HeldSignalModel& s = signals[await_count - 1];
+    if (!s.destination ||
+        !((s.physical_address ^ awaited_physical_address) & 0x1FFFFFFFu)) {
+      break;
+    }
+  }
+  return await_count;
+}
+
+// Mirrors CommandProcessor::Pause / Resume / WaitForWorkerParkedForCheckpoint
+// using shared_ptr<Fence> + resume_count_ + checkpoint cv (B15).
+class MockPauseableFence {
+ public:
+  void Signal() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      signaled_ = true;
+    }
+    cv_.notify_all();
+  }
+  bool WaitFor(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, timeout, [&] { return signaled_; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool signaled_ = false;
+};
+
+class MockCommandProcessorPause {
+ public:
+  MockCommandProcessorPause() {
+    worker_ = std::thread([this]() { WorkerLoop(); });
+  }
+  ~MockCommandProcessorPause() {
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      quit_ = true;
+    }
+    queue_cv_.notify_all();
+    Resume();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  void SetWorkerDelay(std::chrono::milliseconds delay) {
+    worker_delay_ms_.store(static_cast<int>(delay.count()),
+                           std::memory_order_release);
+  }
+
+  bool Pause(std::chrono::milliseconds wait_timeout) {
+    if (paused_.exchange(true)) {
+      return true;
+    }
+    auto fence = std::make_shared<MockPauseableFence>();
+    const uint32_t rc = resume_count_.load(std::memory_order_acquire);
+    Enqueue([this, fence, rc]() {
+      const int delay_ms = worker_delay_ms_.load(std::memory_order_acquire);
+      if (delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+      }
+      {
+        std::lock_guard<std::mutex> lk(cp_mu_);
+        if (resume_count_.load(std::memory_order_acquire) == rc) {
+          worker_parked_ = true;
+        }
+      }
+      cp_cv_.notify_all();
+      fence->Signal();
+      std::unique_lock<std::mutex> rk(resume_mu_);
+      resume_cv_.wait(rk, [this, rc]() {
+        return resume_count_.load(std::memory_order_acquire) != rc;
+      });
+      {
+        std::lock_guard<std::mutex> lk(cp_mu_);
+        worker_parked_ = false;
+      }
+    });
+    return fence->WaitFor(wait_timeout);
+  }
+
+  void Resume() {
+    if (!paused_.exchange(false)) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(cp_mu_);
+      worker_parked_ = false;
+    }
+    resume_count_.fetch_add(1, std::memory_order_release);
+    resume_cv_.notify_all();
+    cp_cv_.notify_all();
+  }
+
+  bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(cp_mu_);
+    if (!paused_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    cp_cv_.wait_for(lk, timeout, [this]() {
+      return worker_parked_ || !paused_.load(std::memory_order_acquire);
+    });
+    return worker_parked_ && paused_.load(std::memory_order_acquire);
+  }
+
+ private:
+  void Enqueue(std::function<void()> fn) {
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      fns_.push(std::move(fn));
+    }
+    queue_cv_.notify_one();
+  }
+
+  void WorkerLoop() {
+    for (;;) {
+      std::function<void()> fn;
+      {
+        std::unique_lock<std::mutex> lk(queue_mu_);
+        queue_cv_.wait(lk, [this]() { return quit_ || !fns_.empty(); });
+        if (quit_ && fns_.empty()) {
+          return;
+        }
+        fn = std::move(fns_.front());
+        fns_.pop();
+      }
+      fn();
+    }
+  }
+
+  std::mutex queue_mu_;
+  std::condition_variable queue_cv_;
+  std::queue<std::function<void()>> fns_;
+  bool quit_ = false;
+
+  std::atomic<bool> paused_{false};
+  std::atomic<uint32_t> resume_count_{0};
+  std::atomic<int> worker_delay_ms_{0};
+
+  std::mutex resume_mu_;
+  std::condition_variable resume_cv_;
+
+  std::mutex cp_mu_;
+  std::condition_variable cp_cv_;
+  bool worker_parked_ = false;
+
+  std::thread worker_;
+};
+
+void TestDriverClassificationGuardD9() {
+  // Arm Mali proprietary must be classified as proprietary (gets A7 workaround).
+  const auto mali_prop = ClassifyVulkanDriver(
+      kVendorIdArm, kVkDriverIdArmProprietary, "ARM Proprietary", "r44p1");
+  EXPECT_TRUE(mali_prop.is_arm_proprietary);
+  EXPECT_FALSE(mali_prop.is_panvk);
+
+  // Mesa PanVK (even on Mali hardware / malisx2 kbase wrapper) MUST NOT be
+  // classified as Arm proprietary (Guard D9).
+  const auto panvk = ClassifyVulkanDriver(
+      kVendorIdArm, kVkDriverIdMesaPanvk, "panvk", "Mesa 25.0");
+  EXPECT_FALSE(panvk.is_arm_proprietary);
+  EXPECT_TRUE(panvk.is_panvk);
+
+  const auto malisx2 = ClassifyVulkanDriver(
+      kVendorIdArm, 0u, "malisx2", "Mesa PanVK kbase");
+  EXPECT_FALSE(malisx2.is_arm_proprietary);
+  EXPECT_TRUE(malisx2.is_panvk);
+  EXPECT_TRUE(malisx2.is_malisx2);
+
+  // Turnip is neither Arm proprietary nor Qualcomm proprietary.
+  const auto turnip = ClassifyVulkanDriver(
+      kVendorIdQualcomm, kVkDriverIdMesaTurnip, "turnip", "Mesa 25.0");
+  EXPECT_FALSE(turnip.is_arm_proprietary);
+  EXPECT_FALSE(turnip.is_qualcomm_proprietary);
+}
+
+void TestHeldSignalsInterruptInclusionB9() {
+  // Unrelated memory write followed by a held interrupt followed by another
+  // unrelated memory write -> must await through index 2 (the interrupt!).
+  std::vector<HeldSignalModel> q = {
+      {1u, 0x00100000u},
+      {0u, 0x00000000u},  // interrupt
+      {1u, 0x00200000u},
+  };
+  EXPECT_EQ(ComputeHeldSignalsToAwait(q, 0x00300000u), size_t(2));
+
+  // Matching address after interrupt awaits through the matching write (3).
+  EXPECT_EQ(ComputeHeldSignalsToAwait(q, 0x00200000u), size_t(3));
+
+  // Only unrelated memory writes (no interrupts) -> await 0.
+  std::vector<HeldSignalModel> q_no_irq = {
+      {1u, 0x00100000u},
+      {1u, 0x00200000u},
+  };
+  EXPECT_EQ(ComputeHeldSignalsToAwait(q_no_irq, 0x00300000u), size_t(0));
+}
+
+void TestBoundedPauseAndStrictCheckpointB15() {
+  MockCommandProcessorPause cp;
+
+  // 1) Fast worker: Pause succeeds and strict checkpoint succeeds immediately.
+  cp.SetWorkerDelay(std::chrono::milliseconds(0));
+  EXPECT_TRUE(cp.Pause(std::chrono::milliseconds(200)));
+  EXPECT_TRUE(
+      cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(200)));
+  cp.Resume();
+  EXPECT_FALSE(
+      cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(10)));
+
+  // 2) Slow worker: Pause times out cleanly without UAF on shared_ptr<Fence>;
+  //    early Resume prevents the late lambda from staying parked forever.
+  cp.SetWorkerDelay(std::chrono::milliseconds(80));
+  EXPECT_FALSE(cp.Pause(std::chrono::milliseconds(10)));
+  // Checkpoint with short timeout fails while worker is still busy.
+  EXPECT_FALSE(
+      cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(5)));
+  // Resume before worker finishes delay -> late lambda sees resume_count
+  // changed, signals its live shared_ptr<Fence>, and exits without parking.
+  cp.Resume();
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+  // 3) Next Pause/Resume works cleanly after a timed-out pause + early resume.
+  cp.SetWorkerDelay(std::chrono::milliseconds(0));
+  EXPECT_TRUE(cp.Pause(std::chrono::milliseconds(200)));
+  EXPECT_TRUE(
+      cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(200)));
+  cp.Resume();
+}
+
+void TestSourceContracts(const std::filesystem::path& cpp_root) {
+  const auto xenia = cpp_root / "xenia/src/xenia";
+
+  // A7: ClipDistance/CullDistance drop in guest_spirv_shader_cache.cc
+  const std::string gsc =
+      ReadFile(xenia / "gpu/guest_spirv_shader_cache.cc");
+  EXPECT_TRUE(gsc.find("translator_features.clip_distance") != std::string::npos);
+  EXPECT_TRUE(gsc.find("translator_features.cull_distance") != std::string::npos);
+  EXPECT_TRUE(gsc.find("modification.vertex.vertex_kill_and = 0;") !=
+              std::string::npos);
+
+  // A7: Mali proprietary fullDrawIndexUint32 drop via is_arm_proprietary (D9)
+  const std::string vdev = ReadFile(xenia / "ui/vulkan/vulkan_device.cc");
+  EXPECT_TRUE(vdev.find("vulkan_mali_32bit_index_indirection") !=
+              std::string::npos);
+  EXPECT_TRUE(vdev.find("is_arm_proprietary") != std::string::npos);
+  EXPECT_TRUE(vdev.find("/dev/mali0") == std::string::npos);
+
+  // A7: Tessellation VS shaders & xenos_draw.glsli SSBO XeGuestIndexRaw
+  const std::string draw_glsli =
+      ReadFile(xenia / "gpu/shaders/xenos_draw.glsli");
+  EXPECT_TRUE(draw_glsli.find("layout(offset = 0) uint xe_flags;") !=
+              std::string::npos);
+  EXPECT_TRUE(
+      draw_glsli.find("layout(offset = 4) uint xe_vertex_index_load_address;") !=
+      std::string::npos);
+  for (const char* vs_name :
+       {"gpu/shaders/tessellation_adaptive.vs.glsl",
+        "gpu/shaders/tessellation_indexed.vs.glsl"}) {
+    const std::string vs = ReadFile(xenia / vs_name);
+    EXPECT_TRUE(vs.find("uint XeGuestIndexRaw()") != std::string::npos);
+    EXPECT_TRUE(vs.find("XeSharedMemory") != std::string::npos);
+    EXPECT_TRUE(vs.find("XeEndianSwap32(XeGuestIndexRaw()") !=
+                std::string::npos);
+  }
+
+  // A7: draw_util.cc kNever z_write_enable = 0
+  const std::string draw_util = ReadFile(xenia / "gpu/draw_util.cc");
+  EXPECT_TRUE(draw_util.find("depthcontrol.zfunc == xenos::CompareFunction::kNever") !=
+              std::string::npos);
+  EXPECT_TRUE(draw_util.find("depthcontrol.z_write_enable = 0;") !=
+              std::string::npos);
+
+  // A7: vulkan_pipeline_cache.cc static stencil masks 0xFF
+  const std::string vpc =
+      ReadFile(xenia / "gpu/vulkan/vulkan_pipeline_cache.cc");
+  EXPECT_TRUE(vpc.find("depth_stencil_state.front.compareMask = 0xFF;") !=
+              std::string::npos);
+  EXPECT_TRUE(vpc.find("depth_stencil_state.back.writeMask = 0xFF;") !=
+              std::string::npos);
+
+  // A7: vulkan_command_processor.cc use_interpreter + domain shader 32-bit DMA
+  const std::string vcp =
+      ReadFile(xenia / "gpu/vulkan/vulkan_command_processor.cc");
+  EXPECT_TRUE(vcp.find("Shader::IsHostVertexShaderTypeDomain(") !=
+              std::string::npos);
+
+  // B8: VulkanPresenter::ReinitializeAcquireSemaphore + LogFaultInfo
+  const std::string vp_h = ReadFile(xenia / "ui/vulkan/vulkan_presenter.h");
+  const std::string vp_cc = ReadFile(xenia / "ui/vulkan/vulkan_presenter.cc");
+  EXPECT_TRUE(vp_h.find("ReinitializeAcquireSemaphore()") != std::string::npos);
+  EXPECT_TRUE(vp_cc.find("Submission::ReinitializeAcquireSemaphore()") !=
+              std::string::npos);
+  EXPECT_TRUE(vp_cc.find("->ReinitializeAcquireSemaphore();") !=
+              std::string::npos);
+  EXPECT_TRUE(vp_cc.find("vulkan_device()->LogFaultInfo();") !=
+              std::string::npos);
+
+  // B9: AwaitHeldSignalsWriting includes !signal.destination
+  const std::string cp_cc = ReadFile(xenia / "gpu/command_processor.cc");
+  EXPECT_TRUE(cp_cc.find("if (!signal.destination ||") != std::string::npos);
+
+  // B10: CMakeLists.txt watches gpu/shaders/*
+  const std::string cmake = ReadFile(cpp_root / "CMakeLists.txt");
+  EXPECT_TRUE(cmake.find("${_xe_shader_root}/gpu/shaders/*.glsl") !=
+              std::string::npos);
+  EXPECT_TRUE(cmake.find("${_xe_shader_root}/gpu/shaders/*.glsli") !=
+              std::string::npos);
+
+  // B15: CommandProcessor::Pause shared_ptr<Fence> + WaitFor + strict XSAV wait
+  EXPECT_TRUE(cp_cc.find("std::make_shared<threading::Fence>()") !=
+              std::string::npos);
+  EXPECT_TRUE(cp_cc.find("fence->WaitFor(std::chrono::milliseconds(1000))") !=
+              std::string::npos);
+  EXPECT_TRUE(cp_cc.find("CommandProcessor::WaitForWorkerParkedForCheckpoint(") !=
+              std::string::npos);
+  const std::string emu_cc = ReadFile(xenia / "emulator.cc");
+  EXPECT_TRUE(
+      emu_cc.find("graphics_system_->WaitForWorkerParkedForCheckpoint(") !=
+      std::string::npos);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  TestDriverClassificationGuardD9();
+  TestHeldSignalsInterruptInclusionB9();
+  TestBoundedPauseAndStrictCheckpointB15();
+  if (argc > 1) {
+    TestSourceContracts(std::filesystem::path(argv[1]));
+  }
+  if (g_failures != 0) {
+    std::fprintf(stderr, "xenolith_mali_stability_cp_test: %d FAILURE(S)\n",
+                 g_failures);
+    return 1;
+  }
+  std::printf("xenolith_mali_stability_cp_test: ALL TESTS PASSED\n");
+  return 0;
+}

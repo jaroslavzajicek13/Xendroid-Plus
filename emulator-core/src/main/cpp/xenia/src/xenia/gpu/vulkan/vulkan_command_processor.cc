@@ -8511,14 +8511,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // it translates+compiles in the background: a plain (non-tessellated,
     // non-expanded) vertex shader with static control flow and no texture fetch
     // or memory export, on a device matching the interpreter's assumptions
-    // (single shared-memory binding, full 32-bit indices). When eligible, VS
-    // translation is deferred to the background creation thread.
+    // (single shared-memory binding, full 32-bit indices - or no guest 32-bit
+    // indices read in the vertex shader). When eligible, VS translation is
+    // deferred to the background creation thread.
     use_interpreter =
         cvars::vulkan_placeholder_pipelines &&
         cvars::async_shader_vs_interpreter &&
         !vertex_shader_translation->is_translated() &&
         active_vertex_shader_ucode_address_ != 0 &&
-        device_properties.fullDrawIndexUint32 &&
+        (device_properties.fullDrawIndexUint32 ||
+         regs.Get<reg::VGT_DRAW_INITIATOR>().index_size !=
+             xenos::IndexFormat::kInt32 ||
+         primitive_processing_result.index_buffer_type !=
+             PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) &&
         SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
             device_properties.maxStorageBufferRange) == 0 &&
         primitive_processing_result.host_vertex_shader_type ==
@@ -9562,15 +9567,42 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // Whether to load the guest 32-bit (usually big-endian) vertex index
   // indirectly in the vertex shader if full 32-bit indices are not supported by
   // the host. Compute memexport shaders always read their DMA indices via
-  // vertex_index_load_address when indexed.
+  // vertex_index_load_address when indexed. The tessellation vertex shaders
+  // (control point indices, adaptive edge factors) can load them too, with the
+  // shared memory in a single binding (dfdx047/Xenolith 5472a3b79).
   bool shader_32bit_index_dma =
       ((!device_properties.fullDrawIndexUint32 &&
         vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32 &&
-        primitive_processing_result.host_vertex_shader_type ==
-            Shader::HostVertexShaderType::kVertex) ||
+        (primitive_processing_result.host_vertex_shader_type ==
+             Shader::HostVertexShaderType::kVertex ||
+         (Shader::IsHostVertexShaderTypeDomain(
+              primitive_processing_result.host_vertex_shader_type) &&
+          SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
+              device_properties.maxStorageBufferRange) == 0))) ||
        memexport_vs_compute) &&
       primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA;
+  if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32 &&
+      primitive_processing_result.index_buffer_type ==
+          PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
+      !memexport_vs_compute) {
+    static uint32_t logged_32bit_dma = 0;
+    if (logged_32bit_dma < 4) {
+      ++logged_32bit_dma;
+      XELOGI(
+          "Guest 32-bit index draw from shared memory: frame {}, {} indices "
+          "at 0x{:08X}, guest prim {} host prim {} host VS type {}, endian "
+          "{}, {}",
+          frame_current_, primitive_processing_result.host_draw_vertex_count,
+          primitive_processing_result.guest_index_base,
+          uint32_t(primitive_processing_result.guest_primitive_type),
+          uint32_t(primitive_processing_result.host_primitive_type),
+          uint32_t(primitive_processing_result.host_vertex_shader_type),
+          uint32_t(primitive_processing_result.host_shader_index_endian),
+          shader_32bit_index_dma ? "loaded in the vertex shader"
+                                 : "raw host index buffer");
+    }
+  }
 
   // Update system constants before uploading them.
   UpdateSystemConstantValues(

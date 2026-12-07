@@ -507,6 +507,10 @@ class VulkanPresenter final : public Presenter {
       ~Submission();
 
       VkSemaphore acquire_semaphore() const { return acquire_semaphore_; }
+      // Replaces the acquire semaphore after a submit fails with
+      // VK_ERROR_DEVICE_LOST (dfdx047/Xenolith d823399f0 /
+      // kiequoo/Xendroid-Plus d67f28a25).
+      bool ReinitializeAcquireSemaphore();
       VkCommandPool draw_command_pool() const { return draw_command_pool_; }
       VkCommandBuffer draw_command_buffer() const {
         return draw_command_buffer_;

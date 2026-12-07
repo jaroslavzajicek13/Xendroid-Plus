@@ -39,6 +39,17 @@ DEFINE_string(
     "string (e.g. 'r43p0' or 'r49p0') when applying the Mali errata table.",
     "Vulkan");
 
+DEFINE_bool(
+    vulkan_mali_32bit_index_indirection, true,
+    "On the Arm Mali proprietary driver, handle 32-bit guest indices as if "
+    "fullDrawIndexUint32 were unsupported: the vertex shaders (including "
+    "tessellation control point indices and adaptive edge factors) load and "
+    "swap them from shared memory in a non-indexed draw, and converted index "
+    "buffers are pre-swapped. Raw big-endian 32-bit values span almost the "
+    "whole 32-bit range and can cause Mali to exhaust JIT vertex memory "
+    "regions (VK_ERROR_DEVICE_LOST). Takes effect at startup.",
+    "Vulkan");
+
 DEFINE_int32(
     vulkan_clamp_storage_buffer_range, 0,
     "If > 0, clamp the reported maxStorageBufferRange to this many bytes. "
@@ -1829,6 +1840,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (with_gpu_emulation) {
     XE_UI_VULKAN_FEATURE(robustBufferAccess)
     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
+    // The feature stays enabled on the device; only our use of it is dropped
+    // on Arm Mali proprietary drivers (detected via ClassifyVulkanDriver /
+    // VK_DRIVER_ID_ARM_PROPRIETARY, never PanVK). Ported from dfdx047/Xenolith
+    // 5472a3b79.
+    if (device->properties_.fullDrawIndexUint32 && is_arm_proprietary &&
+        cvars::vulkan_mali_32bit_index_indirection) {
+      device->properties_.fullDrawIndexUint32 = false;
+      XELOGI(
+          "* Mali: 32-bit guest indices loaded in the vertex shader, not "
+          "drawn raw (vulkan_mali_32bit_index_indirection)");
+    }
     XE_UI_VULKAN_FEATURE(independentBlend)
     XE_UI_VULKAN_FEATURE(geometryShader)
     XE_UI_VULKAN_FEATURE(tessellationShader)

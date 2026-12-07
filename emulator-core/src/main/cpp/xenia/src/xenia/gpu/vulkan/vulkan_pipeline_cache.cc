@@ -3798,6 +3798,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       depth_stencil_state.back.compareOp =
           VkCompareOp(uint32_t(VK_COMPARE_OP_NEVER) +
                       uint32_t(description.stencil_back_compare_op));
+      // The masks are always dynamic here (outside fragment shader interlock),
+      // so the spec ignores these values, but Arm drivers before r43 break the
+      // dynamic write mask with discard / alpha to coverage when the static
+      // one is 0 (ANGLE useNonZeroStencilWriteMaskStaticState). Ported from
+      // dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 742e314.
+      depth_stencil_state.front.compareMask = 0xFF;
+      depth_stencil_state.front.writeMask = 0xFF;
+      depth_stencil_state.back.compareMask = 0xFF;
+      depth_stencil_state.back.writeMask = 0xFF;
     }
   }
 

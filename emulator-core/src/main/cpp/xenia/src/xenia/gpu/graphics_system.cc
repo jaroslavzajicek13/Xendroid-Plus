@@ -613,6 +613,12 @@ void GraphicsSystem::Resume() {
   paused_.store(false, std::memory_order_seq_cst);
 }
 
+bool GraphicsSystem::WaitForWorkerParkedForCheckpoint(
+    std::chrono::milliseconds timeout) {
+  return command_processor_ &&
+         command_processor_->WaitForWorkerParkedForCheckpoint(timeout);
+}
+
 void GraphicsSystem::RebindHostThreadHandle() {
   if (kernel_state_ && frame_limiter_worker_thread_) {
     kernel_state_->RebindHostThreadHandle(frame_limiter_worker_thread_.get());
