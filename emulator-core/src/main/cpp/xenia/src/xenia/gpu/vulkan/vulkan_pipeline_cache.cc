@@ -2165,8 +2165,12 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
       return false;
     }
   } else if (depth_float24_convert_in_pixel_shader() &&
-             (description.depth_write_enable ||
-              description.depth_compare_op != xenos::CompareFunction::kAlways) &&
+             wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+                 description.depth_write_enable ||
+                     description.depth_compare_op !=
+                         xenos::CompareFunction::kAlways,
+                 description.depth_write_enable != 0,
+                 uint32_t(description.depth_compare_op)) &&
              (description.render_pass_key.depth_and_color_used & 0b1) &&
              description.render_pass_key.depth_format ==
                  xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -2710,6 +2714,15 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
         description_out.depth_compare_op = normalized_depth_control.zfunc;
       } else {
         description_out.depth_compare_op = xenos::CompareFunction::kAlways;
+      }
+      if (!pixel_shader &&
+          !wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+              description_out.depth_write_enable ||
+                  description_out.depth_compare_op !=
+                      xenos::CompareFunction::kAlways,
+              description_out.depth_write_enable != 0,
+              uint32_t(description_out.depth_compare_op))) {
+        description_out.depth_only_skip_float24 = 1;
       }
       if (normalized_depth_control.stencil_enable) {
         description_out.stencil_test_enable = 1;
@@ -3446,9 +3459,14 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     if (edram_fragment_shader_interlock) {
       shader_stage_fragment.module = depth_only_fragment_shader_;
     } else if (depth_float24_convert_in_pixel_shader() &&
-               (description.depth_write_enable ||
-                description.depth_compare_op !=
-                    xenos::CompareFunction::kAlways) &&
+               wave7_spirv::ShouldUseFloat24DepthOnlySubstitute(
+                   dynamic_state_capabilities_.extended_dynamic_state,
+                   description.depth_only_skip_float24 != 0,
+                   description.depth_write_enable ||
+                       description.depth_compare_op !=
+                           xenos::CompareFunction::kAlways,
+                   description.depth_write_enable != 0,
+                   uint32_t(description.depth_compare_op)) &&
                (description.render_pass_key.depth_and_color_used & 0b1) &&
                description.render_pass_key.depth_format ==
                    xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -3664,14 +3682,24 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     const bool is_float24_substitute_fs =
         shader_stage_fragment.module == float24_truncate_fragment_shader_ ||
         shader_stage_fragment.module == float24_round_fragment_shader_;
+    const bool depth_state_needs_f24 =
+        dynamic_state_capabilities_.extended_dynamic_state
+            ? (creation_arguments.pixel_shader != nullptr ||
+               !description.depth_only_skip_float24)
+            : wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+                  description.depth_write_enable ||
+                      description.depth_compare_op !=
+                          xenos::CompareFunction::kAlways,
+                  description.depth_write_enable != 0,
+                  uint32_t(description.depth_compare_op));
     if (wave7_spirv::ShouldEnableSampleRateShading(
             edram_fragment_shader_interlock,
             host_msaa_samples != xenos::MsaaSamples::k1X,
             vulkan_device->properties().sampleRateShading,
             fragment_shader_override != VK_NULL_HANDLE,
             creation_arguments.pixel_shader != nullptr, ps_writes_f24,
-            draw_samples_as_pixels, ps_writes_depth,
-            is_float24_substitute_fs)) {
+            draw_samples_as_pixels, ps_writes_depth, is_float24_substitute_fs,
+            depth_state_needs_f24)) {
       multisample_state.sampleShadingEnable = VK_TRUE;
       multisample_state.minSampleShading = 1.0f;
     }

@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string_buffer.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_shader.h"
@@ -152,8 +153,17 @@ uint64_t GuestSpirvShaderCache::GetPixelShaderModification(
 
     using DepthStencilMode =
         SpirvShaderTranslator::Modification::DepthStencilMode;
+    // BUG-11 Level 1: Skip kFloat24* (and its accompanying sample-rate shading
+    // and gl_FragDepth) when depth writes are disabled and the compare op is
+    // not equality-bearing ({kNever, kAlways, kLess, kGreater}) or depth test
+    // is disabled. On Xenos, z_enable == 0 also disables depth writes.
+    const bool depth_test_enable = normalized_depth_control.z_enable != 0;
+    const bool depth_write_enable =
+        depth_test_enable && normalized_depth_control.z_write_enable != 0;
     if (host_.depth_float24_convert_in_pixel_shader() &&
-        normalized_depth_control.z_enable &&
+        wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+            depth_test_enable, depth_write_enable,
+            uint32_t(normalized_depth_control.zfunc)) &&
         regs.Get<reg::RB_DEPTH_INFO>().depth_format ==
             xenos::DepthRenderTargetFormat::kD24FS8) {
       modification.pixel.depth_stencil_mode =
