@@ -2,13 +2,18 @@
 
 package xendroid.compose.ui.ingame
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,19 +42,27 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -62,6 +75,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -76,10 +90,16 @@ import xendroid.compose.ui.design.XdButtonKind
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdIconButton
 import xendroid.compose.ui.design.XdIcons
+import xendroid.compose.ui.design.XdLayout
+import xendroid.compose.ui.design.XdMotion
+import xendroid.compose.ui.design.XdRadius
 import xendroid.compose.ui.design.XdStepper
 import xendroid.compose.ui.design.XdSwitch
 import xendroid.compose.ui.design.XdText
+import xendroid.compose.ui.design.horizontalScrollFade
 import xendroid.compose.ui.design.part
+import xendroid.compose.ui.design.rememberReducedMotion
+import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.panel.GuestPanelOption
 
 /**
@@ -89,22 +109,25 @@ import xendroid.compose.ui.panel.GuestPanelOption
 @Composable
 fun InGameMenuEdge(onOpen: () -> Unit, modifier: Modifier = Modifier) {
     val description = stringResource(R.string.menu_open)
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Box(
-        modifier.width(22.dp).fillMaxHeight()
+        modifier.width(24.dp).fillMaxHeight()
             .semantics { contentDescription = description; role = Role.Button }
-            .pointerInput(onOpen) {
+            .pointerInput(onOpen, rtl) {
                 var dragged = 0f
+                val threshold = 44.dp.toPx()
                 detectHorizontalDragGestures(
                     onDragStart = { dragged = 0f },
                     onHorizontalDrag = { change, amount ->
-                        dragged += amount
-                        if (dragged > 48.dp.toPx()) {
+                        dragged += if (rtl) -amount else amount
+                        if (dragged > threshold) {
                             onOpen()
                             dragged = Float.NEGATIVE_INFINITY
                         }
                         change.consume()
                     },
                     onDragEnd = { dragged = 0f },
+                    onDragCancel = { dragged = 0f },
                 )
             },
     )
@@ -192,18 +215,35 @@ fun InGameMenu(
     modifier: Modifier = Modifier,
     /** A slider let go: what it changed is kept (the volume, for the game). */
     onSetDone: (InGameAction) -> Unit = {},
+    /** Tap on the backdrop scrim or swipe on the drawer chrome: steps back or closes the menu. */
+    onDismiss: () -> Unit = { onAction(InGameAction.RESUME) },
+    /** Draws the accent focus frame on the selected row (controller mode or active hardware nav). */
+    highlightSelection: Boolean = Xd.controller,
 ) {
     val c = Xd.colors
     val controller = Xd.controller
+    val reduced = rememberReducedMotion()
+    val reveal = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (reduced) reveal.snapTo(1f)
+        else reveal.animateTo(1f, tween(XdMotion.NORMAL_MS))
+    }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val density = LocalDensity.current
+    var dragDismissPx by remember { mutableFloatStateOf(0f) }
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val panelInteraction = remember { MutableInteractionSource() }
     BoxWithConstraints(
-        modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.5f))
-            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
+        modifier
+            .fillMaxSize()
+            .background(c.scrim.copy(alpha = c.scrim.alpha * reveal.value))
+            .focusProperties { canFocus = false }
+            .clickable(interactionSource = scrimInteraction, indication = null, onClick = onDismiss),
     ) {
         val portrait = maxHeight > maxWidth
         val short = maxHeight < 400.dp
-        // The status line only where the rows keep room for several of them.
-        val roomy = maxHeight >= 460.dp
+        // Show the telemetry strip on standard landscape phones (~390-430 dp tall), hiding only on very short split-screen heights.
+        val showStatus = maxHeight >= 350.dp
         // Hardware navigation changes the selected row, not Compose focus: the row is scrolled
         // into view instead of leaving the highlight off-screen.
         val scrollState = remember(state.page, state.confirmingQuit, state.logPicker) { ScrollState(0) }
@@ -213,33 +253,97 @@ fun InGameMenu(
             withFrameNanos { }
             selectedRow.bringIntoView()
         }
+        val drawerWidth = XdLayout.inGameDrawerWidthDp(maxWidth.value, controller).dp
+        val slideRangePx = with(density) { (if (portrait) 140.dp else drawerWidth).toPx() }
+        val dismissThresholdPx = with(density) { 68.dp.toPx() }
         val shape = if (portrait) RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
         val panel = if (portrait) Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.86f)
-        else Modifier.align(Alignment.CenterStart).width(minOf(maxWidth * 0.74f, if (controller) 660.dp else 620.dp)).fillMaxHeight()
+        else Modifier.align(Alignment.CenterStart).width(drawerWidth).fillMaxHeight()
+        val chromeSwipe = if (portrait) {
+            Modifier.pointerInput(onDismiss) {
+                detectVerticalDragGestures(
+                    onDragEnd = {
+                        val closed = dragDismissPx > dismissThresholdPx
+                        dragDismissPx = 0f
+                        if (closed) onDismiss()
+                    },
+                    onDragCancel = { dragDismissPx = 0f },
+                ) { _, dragAmount ->
+                    dragDismissPx = (dragDismissPx + dragAmount).coerceAtLeast(0f)
+                }
+            }
+        } else {
+            Modifier.pointerInput(onDismiss, rtl) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        val closed = if (rtl) dragDismissPx > dismissThresholdPx else dragDismissPx < -dismissThresholdPx
+                        dragDismissPx = 0f
+                        if (closed) onDismiss()
+                    },
+                    onDragCancel = { dragDismissPx = 0f },
+                ) { _, dragAmount ->
+                    dragDismissPx = if (rtl) (dragDismissPx + dragAmount).coerceAtLeast(0f) else (dragDismissPx + dragAmount).coerceAtMost(0f)
+                }
+            }
+        }
         Column(
-            panel.clip(shape).background(c.solid(c.sheet))
-                .windowInsetsPadding(WindowInsets.safeDrawing.part(top = !portrait, bottom = true, start = true))
+            panel
+                .graphicsLayer {
+                    val slide = (1f - reveal.value) * slideRangePx
+                    if (portrait) {
+                        translationY = slide + dragDismissPx.coerceAtLeast(0f)
+                    } else {
+                        translationX = if (rtl) slide + dragDismissPx.coerceAtLeast(0f) else -slide + dragDismissPx.coerceAtMost(0f)
+                    }
+                }
+                .clip(shape)
+                .background(c.solid(c.sheet))
+                .border(1.dp, c.panelBorder, shape)
+                .focusProperties { canFocus = false }
+                .clickable(interactionSource = panelInteraction, indication = null, onClick = {})
+                .windowInsetsPadding(WindowInsets.safeDrawing.part(top = !portrait, bottom = true, start = true, end = portrait))
                 .padding(horizontal = if (short) 12.dp else 16.dp, vertical = if (short) 10.dp else 14.dp),
             verticalArrangement = Arrangement.spacedBy(if (short) 8.dp else 10.dp),
         ) {
             val dialog = state.confirmingQuit || state.logPicker
+            if (portrait) {
+                val handleDesc = stringResource(R.string.xd_menu_drag_handle)
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(chromeSwipe)
+                        .semantics { contentDescription = handleDesc }
+                        .padding(bottom = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.width(38.dp).height(4.dp).clip(RoundedCornerShape(50)).background(c.line2))
+                }
+            }
             // Landscape keeps the height for the rows: leaving and the kept changes sit in the head, no footer.
-            Head(model, controller, compactActions = !portrait && !dialog, onClose = { onAction(InGameAction.RESUME) },
-                onQuit = { onAction(InGameAction.QUIT) }, onChanges = { onPage(InGamePage.SESSION) })
-            if (model.status.isNotEmpty() && !dialog && roomy) StatusLine(model.status)
+            Head(
+                model = model,
+                controller = controller,
+                compactActions = !portrait && !dialog,
+                onClose = { onAction(InGameAction.RESUME) },
+                onQuit = { onAction(InGameAction.QUIT) },
+                onChanges = { onPage(InGamePage.SESSION) },
+                modifier = chromeSwipe,
+            )
+            if (model.status.isNotEmpty() && !dialog && showStatus) StatusLine(model.status)
             val body = Modifier.weight(1f).fillMaxWidth()
             when {
-                dialog -> Column(body.verticalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    if (state.confirmingQuit) QuitConfirm(state, selectedRow, onQuitChoice)
-                    else LogPicker(state, model, selectedRow, onLogChoice)
+                dialog -> Column(body.verticalScrollFade(scrollState).verticalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    if (state.confirmingQuit) QuitConfirm(state, selectedRow, highlightSelection, onQuitChoice)
+                    else LogPicker(state, model, selectedRow, highlightSelection, onLogChoice)
                 }
                 portrait -> Column(body, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     PageTabs(state, controller, onPage)
-                    Rows(state, model, scrollState, selectedRow, Modifier.weight(1f).fillMaxWidth(), onSelect, onAction, onAdjust, onChoose, onSet, onSetDone)
+                    Rows(state, model, scrollState, selectedRow, highlightSelection, Modifier.weight(1f).fillMaxWidth(), onSelect, onAction, onAdjust, onChoose, onSet, onSetDone)
                 }
-                else -> Row(body, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    PageRail(state, controller, short, onPage)
-                    Rows(state, model, scrollState, selectedRow, Modifier.weight(1f).fillMaxHeight(), onSelect, onAction, onAdjust, onChoose, onSet, onSetDone)
+                else -> Row(body, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PageRail(state, controller, short, onPage, modifier = chromeSwipe)
+                    VerticalDivider(thickness = 1.dp, color = c.line)
+                    Rows(state, model, scrollState, selectedRow, highlightSelection, Modifier.weight(1f).fillMaxHeight(), onSelect, onAction, onAdjust, onChoose, onSet, onSetDone)
                 }
             }
             if (!dialog && portrait && model.savedChanges > 0) SavedLine(model, short) { onPage(InGamePage.SESSION) }
@@ -263,10 +367,17 @@ fun InGameMenu(
 
 /** The game and its state; in landscape also the kept changes (a chip to Session) and "Exit game". */
 @Composable
-private fun Head(model: InGameMenuModel, controller: Boolean, compactActions: Boolean, onClose: () -> Unit, onQuit: () -> Unit,
-                 onChanges: () -> Unit) {
+private fun Head(
+    model: InGameMenuModel,
+    controller: Boolean,
+    compactActions: Boolean,
+    onClose: () -> Unit,
+    onQuit: () -> Unit,
+    onChanges: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val c = Xd.colors
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (model.art != null) AsyncImage(model.art, null, Modifier.size(36.dp, 46.dp).clip(RoundedCornerShape(7.dp)), contentScale = ContentScale.Crop)
         Column(Modifier.weight(1f)) {
             Text(model.gameName ?: stringResource(R.string.app_name), style = XdText.h2, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -274,13 +385,19 @@ private fun Head(model: InGameMenuModel, controller: Boolean, compactActions: Bo
                 stringResource(if (model.paused) R.string.xd_menu_paused else R.string.xd_menu_running),
                 model.clock?.takeIf { it.isNotBlank() },
             ).joinToString(" · ")
-            Text(subtitle, style = XdText.small, color = c.fg3,
+            Text(subtitle, style = XdText.smallNum, color = c.fg3,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (compactActions && model.savedChanges > 0) {
+            val pillShape = RoundedCornerShape(50)
             Row(
-                Modifier.height(32.dp).clip(RoundedCornerShape(50)).background(c.acc.copy(alpha = 0.12f)).clickable(onClick = onChanges)
-                    .padding(horizontal = 10.dp),
+                Modifier
+                    .heightIn(min = 34.dp)
+                    .clip(pillShape)
+                    .background(c.acc.copy(alpha = 0.12f))
+                    .border(1.dp, c.acc.copy(alpha = 0.36f), pillShape)
+                    .clickable(role = Role.Button, onClick = onChanges)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(XdIcons.save, null, Modifier.size(14.dp), tint = c.acc)
@@ -288,51 +405,95 @@ private fun Head(model: InGameMenuModel, controller: Boolean, compactActions: Bo
             }
         }
         if (compactActions && !controller) XdButton(stringResource(R.string.menu_exit_game), onQuit, kind = XdButtonKind.GHOST, icon = XdIcons.exit)
-        if (!controller) XdIconButton(XdIcons.x, stringResource(R.string.menu_continue), onClose)
+        if (!controller) XdIconButton(XdIcons.x, stringResource(R.string.menu_continue), onClose, size = 40.dp)
     }
 }
 
 @Composable
 private fun StatusLine(status: List<MenuStat>) {
     val c = Xd.colors
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.05f))
-        .horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+    val scroll = rememberScrollState()
+    val shape = RoundedCornerShape(XdRadius.md)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, c.line, shape)
+            .horizontalScrollFade(scroll)
+            .horizontalScroll(scroll)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically,
+    ) {
         for (s in status) {
             Text(buildAnnotatedString {
                 s.label?.let { append(it); append(' ') }
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = c.fg)) { append(s.value) }
                 s.unit?.let { append(' '); append(it) }
-            }, style = XdText.small, color = c.fg2, maxLines = 1)
+            }, style = XdText.smallNum, color = c.fg2, maxLines = 1)
         }
     }
 }
 
 /** Landscape: the categories down the side, icon over label; LB and RB at the ends with a pad. */
 @Composable
-private fun PageRail(state: InGameMenuState, controller: Boolean, short: Boolean, onPage: (InGamePage) -> Unit) {
+private fun PageRail(
+    state: InGameMenuState,
+    controller: Boolean,
+    short: Boolean,
+    onPage: (InGamePage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val c = Xd.colors
-    Column(
-        Modifier.width(if (short) 76.dp else 84.dp).fillMaxHeight().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        if (controller) ButtonGlyph("LB")
-        for (page in InGamePage.entries) {
-            val selected = page == state.page
-            val shape = RoundedCornerShape(12.dp)
-            Column(
-                Modifier.fillMaxWidth().clip(shape)
-                    .background(if (selected) c.acc.copy(alpha = 0.16f) else Color.Transparent)
-                    .clickable(role = Role.Tab) { onPage(page) }.semantics { this.selected = selected }
-                    .padding(vertical = if (short) 5.dp else 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Icon(page.icon(), null, Modifier.size(20.dp), tint = if (selected) c.acc else c.fg3)
-                Text(page.label(), style = XdText.labelSm.copy(fontSize = 11.5.sp), color = if (selected) c.acc else c.fg2, maxLines = 1)
+    val scroll = rememberScrollState()
+    BoxWithConstraints(modifier.width(if (short) 80.dp else 88.dp).fillMaxHeight()) {
+        val compact = short || maxHeight < 330.dp
+        val iconSize = if (compact) 18.dp else 20.dp
+        val padV = if (compact) 4.dp else 7.dp
+        Column(
+            Modifier.fillMaxSize().verticalScrollFade(scroll).verticalScroll(scroll),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (controller) ButtonGlyph("LB", size = if (compact) 20.dp else 22.dp)
+            for (page in InGamePage.entries) {
+                val selected = page == state.page
+                val source = remember { MutableInteractionSource() }
+                val pressed by source.collectIsPressedAsState()
+                val inView = remember { BringIntoViewRequester() }
+                LaunchedEffect(selected) { if (selected) { withFrameNanos { }; inView.bringIntoView() } }
+                val shape = RoundedCornerShape(XdRadius.md)
+                val bg = when {
+                    selected -> c.acc.copy(alpha = 0.16f)
+                    pressed -> c.s2
+                    else -> Color.Transparent
+                }
+                Column(
+                    Modifier
+                        .bringIntoViewRequester(inView)
+                        .fillMaxWidth()
+                        .heightIn(min = if (compact) 40.dp else 48.dp)
+                        .clip(shape)
+                        .background(bg)
+                        .then(if (selected) Modifier.border(1.dp, c.acc.copy(alpha = 0.45f), shape) else Modifier)
+                        .clickable(interactionSource = source, indication = null, role = Role.Tab) { onPage(page) }
+                        .semantics { this.selected = selected }
+                        .padding(horizontal = 4.dp, vertical = padV),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+                ) {
+                    Icon(page.icon(), null, Modifier.size(iconSize), tint = if (selected) c.acc else c.fg3)
+                    Text(
+                        page.label(),
+                        style = XdText.labelSm.copy(fontSize = if (compact) 11.sp else 11.5.sp),
+                        color = if (selected) c.acc else c.fg2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+            if (controller) ButtonGlyph("RB", size = if (compact) 20.dp else 22.dp)
         }
-        if (controller) ButtonGlyph("RB")
     }
 }
 
@@ -340,20 +501,34 @@ private fun PageRail(state: InGameMenuState, controller: Boolean, short: Boolean
 @Composable
 private fun PageTabs(state: InGameMenuState, controller: Boolean, onPage: (InGamePage) -> Unit) {
     val c = Xd.colors
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    val scroll = rememberScrollState()
+    Row(
+        Modifier.fillMaxWidth().horizontalScrollFade(scroll).horizontalScroll(scroll),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
         if (controller) ButtonGlyph("LB")
         for (page in InGamePage.entries) {
             val selected = page == state.page
+            val source = remember { MutableInteractionSource() }
+            val pressed by source.collectIsPressedAsState()
+            val inView = remember { BringIntoViewRequester() }
+            LaunchedEffect(selected) { if (selected) { withFrameNanos { }; inView.bringIntoView() } }
+            val shape = RoundedCornerShape(50)
             Row(
-                Modifier.height(36.dp).clip(RoundedCornerShape(50))
-                    .background(if (selected) c.acc.copy(alpha = 0.18f) else Color.Transparent)
-                    .clickable(role = Role.Tab) { onPage(page) }.semantics { this.selected = selected }
-                    .padding(horizontal = 12.dp),
+                Modifier
+                    .bringIntoViewRequester(inView)
+                    .heightIn(min = 38.dp)
+                    .clip(shape)
+                    .background(when { selected -> c.acc.copy(alpha = 0.18f); pressed -> c.s2; else -> Color.Transparent })
+                    .then(if (selected) Modifier.border(1.dp, c.acc.copy(alpha = 0.45f), shape) else Modifier)
+                    .clickable(interactionSource = source, indication = null, role = Role.Tab) { onPage(page) }
+                    .semantics { this.selected = selected }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(page.icon(), null, Modifier.size(16.dp), tint = if (selected) c.acc else c.fg3)
-                Text(page.label(), style = XdText.labelSm, color = if (selected) c.acc else c.fg2, maxLines = 1)
+                Text(page.label(), style = XdText.labelSm, color = if (selected) c.acc else c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (controller) ButtonGlyph("RB")
@@ -367,6 +542,7 @@ private fun Rows(
     model: InGameMenuModel,
     scrollState: ScrollState,
     selectedRow: BringIntoViewRequester,
+    highlightSelection: Boolean,
     modifier: Modifier,
     onSelect: (Int) -> Unit,
     onAction: (InGameAction) -> Unit,
@@ -375,7 +551,7 @@ private fun Rows(
     onSet: (InGameAction, Float) -> Unit,
     onSetDone: (InGameAction) -> Unit,
 ) {
-    Column(modifier.verticalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier.verticalScrollFade(scrollState).verticalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (state.page == InGamePage.HUD) model.hudPreview?.let { HudPreviewBox(it) }
         var group: MenuGroup? = null
         state.actions().forEachIndexed { index, action ->
@@ -391,11 +567,14 @@ private fun Rows(
                 GuestPanelOption(
                     label = if (state.page in state.advanced) stringResource(R.string.menu_fewer_options)
                     else stringResource(R.string.menu_more_options, state.advancedCount()),
-                    selected = selected, subtle = true, modifier = rowModifier.padding(top = 4.dp),
+                    selected = selected,
+                    highlightSelection = highlightSelection,
+                    subtle = true,
+                    modifier = rowModifier.padding(top = 4.dp),
                     onClick = { onSelect(index); onAction(action) },
                 )
             } else {
-                MenuRow(action, value, selected, if (selected) state.chip else -1, rowModifier,
+                MenuRow(action, value, selected, highlightSelection, if (selected && highlightSelection) state.chip else -1, rowModifier,
                     onClick = { onSelect(index); onAction(action) },
                     onAdjust = { delta -> onSelect(index); onAdjust(action, delta) },
                     onChoose = { option -> onSelect(index); onChoose(action, option) },
@@ -411,6 +590,7 @@ private fun Rows(
 /** Round 2: the HUD as set now, over a dark stand-in for the game, with steady sample figures. */
 @Composable
 private fun HudPreviewBox(preview: HudPreview) {
+    val c = Xd.colors
     val shape = RoundedCornerShape(12.dp)
     val sample = remember {
         xendroid.compose.HudSample(fps = 60.0, frameMs = 16.7, submissionsPerSecond = 60.0, cpu = 42f, gpu = 76, ramUsed = 6_600_000_000L,
@@ -420,15 +600,29 @@ private fun HudPreviewBox(preview: HudPreview) {
     }
     val graph = remember { List(60) { i -> 57f + 3f * kotlin.math.sin(i / 3f) - if (i in 40..42) 18f else 0f } }
     val scale = preview.scale.coerceIn(0.6f, 1.1f)
+    val previewScroll = rememberScrollState()
     Box(
-        Modifier.fillMaxWidth().heightIn(min = 72.dp).clip(shape)
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp)
+            .clip(shape)
             .background(androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF1C2A33), Color(0xFF3B3022))))
+            .border(1.dp, c.line, shape)
             .padding(6.dp),
     ) {
         if (preview.style.layout == xendroid.compose.core.HudLayout.HORIZONTAL) {
-            xendroid.compose.HudBar(sample, preview.detail, preview.metrics, preview.look, preview.style, scale,
-                graph = if (preview.style.graph) graph else null,
-                modifier = Modifier.align(if (preview.style.edge == xendroid.compose.core.HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .align(if (preview.style.edge == xendroid.compose.core.HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter)
+                    .horizontalScrollFade(previewScroll)
+                    .horizontalScroll(previewScroll),
+            ) {
+                xendroid.compose.HudBar(
+                    sample, preview.detail, preview.metrics, preview.look, preview.style, scale,
+                    graph = if (preview.style.graph) graph else null,
+                )
+            }
         } else {
             xendroid.compose.HudView(sample, preview.detail, preview.metrics, preview.look, scale,
                 style = preview.style, graph = if (preview.style.graph) graph else null)
@@ -449,6 +643,7 @@ private fun MenuRow(
     action: InGameAction,
     value: MenuValue,
     selected: Boolean,
+    highlightSelection: Boolean,
     /** The chip under the controller's cursor (MULTI); -1 when the row is not selected. */
     chip: Int,
     modifier: Modifier,
@@ -461,15 +656,16 @@ private fun MenuRow(
     val c = Xd.colors
     val shape = RoundedCornerShape(12.dp)
     val kind = action.kind
+    val visualFocus = selected && highlightSelection
     // Pills, chips and the slider take their own taps; the other rows act on a tap anywhere.
     val tappable = kind == RowKind.TOGGLE || kind == RowKind.CYCLE || kind == RowKind.BUTTON
     Column(
-        modifier.fillMaxWidth().heightIn(min = 46.dp)
+        modifier.fillMaxWidth().heightIn(min = 48.dp)
             // U02: the controller's highlight is the screen reader's "selected", for the row and its title.
             .semantics(mergeDescendants = true) { this.selected = selected }
             .clip(shape)
-            .background(if (selected) c.acc.copy(alpha = 0.2f).compositeOver(c.solid(c.s1)) else c.s1)
-            .then(if (selected) Modifier.border(2.dp, c.acc, shape) else Modifier)
+            .background(if (visualFocus) c.acc.copy(alpha = 0.2f).compositeOver(c.solid(c.s1)) else c.s1)
+            .border(if (visualFocus) 2.dp else 1.dp, if (visualFocus) c.acc else c.line, shape)
             .then(if (tappable) Modifier.clickable(enabled = value.enabled, role = Role.Button, onClick = onClick) else Modifier)
             .alpha(if (value.enabled) 1f else 0.45f)
             .padding(horizontal = 14.dp, vertical = 9.dp),
@@ -494,7 +690,7 @@ private fun MenuRow(
                     value.text?.let { Text(it, style = XdText.mono.copy(fontSize = 12.5.sp), color = c.fg) }
                 }
                 Slider(value = value.fraction, onValueChange = onSet, onValueChangeFinished = onSetDone, steps = value.steps, enabled = value.enabled,
-                    modifier = Modifier.fillMaxWidth().height(26.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
                     colors = SliderDefaults.colors(thumbColor = c.acc, activeTrackColor = c.acc, inactiveTrackColor = c.solid(c.s4),
                         activeTickColor = c.onAcc.copy(alpha = 0.4f), inactiveTickColor = c.fg3.copy(alpha = 0.4f)))
             }
@@ -536,16 +732,18 @@ private fun OptionPill(text: String, on: Boolean, check: Boolean, cursor: Boolea
     val c = Xd.colors
     val shape = RoundedCornerShape(50)
     Row(
-        Modifier.height(32.dp).clip(shape)
+        Modifier
+            .heightIn(min = 36.dp)
+            .clip(shape)
             .background(if (on) c.acc.copy(alpha = 0.22f).compositeOver(c.solid(c.s2)) else c.s2)
             .then(if (on || cursor) Modifier.border(if (cursor) 2.dp else 1.dp, if (cursor) c.fg else c.acc.copy(alpha = 0.6f), shape) else Modifier)
             .clickable(enabled = enabled, role = if (check) Role.Checkbox else Role.RadioButton, onClick = onClick)
             .semantics { selected = on }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         if (check && on) Icon(XdIcons.check, null, Modifier.size(14.dp), tint = c.acc)
-        Text(text, style = XdText.chip, color = if (on) c.fg else c.fg2, maxLines = 1)
+        Text(text, style = XdText.chip, color = if (on) c.fg else c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -553,8 +751,15 @@ private fun OptionPill(text: String, on: Boolean, check: Boolean, cursor: Boolea
 @Composable
 private fun SavedLine(model: InGameMenuModel, short: Boolean, onOpen: () -> Unit) {
     val c = Xd.colors
+    val shape = RoundedCornerShape(10.dp)
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(c.acc.copy(alpha = 0.1f)).clickable(onClick = onOpen)
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 38.dp)
+            .clip(shape)
+            .background(c.acc.copy(alpha = 0.1f))
+            .border(1.dp, c.acc.copy(alpha = 0.32f), shape)
+            .clickable(role = Role.Button, onClick = onOpen)
             .padding(horizontal = 12.dp, vertical = if (short) 5.dp else 7.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -566,22 +771,35 @@ private fun SavedLine(model: InGameMenuModel, short: Boolean, onOpen: () -> Unit
 }
 
 @Composable
-private fun QuitConfirm(state: InGameMenuState, selectedRow: BringIntoViewRequester, onQuitChoice: (Boolean) -> Unit) {
+private fun QuitConfirm(
+    state: InGameMenuState,
+    selectedRow: BringIntoViewRequester,
+    highlightSelection: Boolean,
+    onQuitChoice: (Boolean) -> Unit,
+) {
     val c = Xd.colors
     Text(stringResource(R.string.menu_exit_question), style = XdText.h2, color = c.fg, modifier = Modifier.padding(top = 8.dp))
     Text(stringResource(R.string.menu_exit_warning), style = XdText.bodySm, color = c.fg2)
     GuestPanelOption(
-        label = stringResource(R.string.menu_cancel), selected = state.selected == 0, onClick = { onQuitChoice(false) },
+        label = stringResource(R.string.menu_cancel), selected = state.selected == 0, highlightSelection = highlightSelection,
+        icon = XdIcons.back, onClick = { onQuitChoice(false) },
         modifier = Modifier.padding(top = 6.dp).then(if (state.selected == 0) Modifier.bringIntoViewRequester(selectedRow) else Modifier),
     )
     GuestPanelOption(
-        label = stringResource(R.string.menu_exit_game), selected = state.selected == 1, onClick = { onQuitChoice(true) }, danger = true,
+        label = stringResource(R.string.menu_exit_game), selected = state.selected == 1, highlightSelection = highlightSelection,
+        icon = XdIcons.exit, onClick = { onQuitChoice(true) }, danger = true,
         modifier = if (state.selected == 1) Modifier.bringIntoViewRequester(selectedRow) else Modifier,
     )
 }
 
 @Composable
-private fun LogPicker(state: InGameMenuState, model: InGameMenuModel, selectedRow: BringIntoViewRequester, onLogChoice: (Int) -> Unit) {
+private fun LogPicker(
+    state: InGameMenuState,
+    model: InGameMenuModel,
+    selectedRow: BringIntoViewRequester,
+    highlightSelection: Boolean,
+    onLogChoice: (Int) -> Unit,
+) {
     val c = Xd.colors
     Text(stringResource(R.string.menu_logs_title), style = XdText.h2, color = c.fg)
     Text(stringResource(R.string.xd_menu_logs_note), style = XdText.note, color = c.fg3)
@@ -589,7 +807,7 @@ private fun LogPicker(state: InGameMenuState, model: InGameMenuModel, selectedRo
         model.logSessions.map { stringResource(R.string.menu_logs_session, it.label, (it.bytes / 1024).toInt()) } +
         stringResource(R.string.menu_back)
     labels.forEachIndexed { index, label ->
-        GuestPanelOption(label, selected = state.selected == index,
+        GuestPanelOption(label, selected = state.selected == index, highlightSelection = highlightSelection,
             modifier = if (state.selected == index) Modifier.bringIntoViewRequester(selectedRow) else Modifier,
             onClick = { onLogChoice(index) })
     }

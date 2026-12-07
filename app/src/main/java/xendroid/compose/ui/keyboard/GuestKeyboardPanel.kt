@@ -43,10 +43,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import xendroid.compose.Emulator
 import xendroid.compose.R
+import xendroid.compose.ui.design.LocalSwapConfirm
 import xendroid.compose.ui.design.Xd
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdText
+import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.panel.GuestPanelFrame
 
 /**
@@ -71,18 +73,20 @@ fun GuestKeyboardPanel(
     art: Any? = null,
 ) {
     val c = Xd.colors
+    val swap = LocalSwapConfirm.current
     val focusRequester = remember(request.id) { FocusRequester() }
     // With a controller the grid types; the phone's keyboard would only cover the game.
     LaunchedEffect(request.id, c.controller) { if (!c.controller) runCatching { focusRequester.requestFocus() } }
     val hints = listOf(
-        XdHint("A", stringResource(R.string.xd_kb_type)), XdHint("X", stringResource(R.string.xd_kb_delete)),
+        XdHint(if (swap) "B" else "A", stringResource(R.string.xd_kb_type)), XdHint("X", stringResource(R.string.xd_kb_delete)),
         XdHint("Y", stringResource(R.string.xd_kb_space)), XdHint("LB/RB", stringResource(R.string.xd_kb_cursor)),
         XdHint("L3", stringResource(R.string.xd_kb_shift)), XdHint("R3", stringResource(R.string.xd_kb_symbols)),
         XdHint("≡", stringResource(R.string.xd_kb_done)),
     )
+    val bodyScroll = rememberScrollState()
     GuestPanelFrame(request.id, stringResource(R.string.xd_gp_asks_text), modifier, gameName, art, hints, imePadding = true,
         maxWidth = 760.dp) { compact ->
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+        Column(Modifier.weight(1f, fill = false).verticalScrollFade(bodyScroll).verticalScroll(bodyScroll),
             verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)) {
             val description = request.description.orEmpty().trim().ifEmpty { request.title.orEmpty().trim() }
             if (description.isNotEmpty()) Text(description, style = XdText.label, color = c.fg, maxLines = if (compact) 1 else 3,

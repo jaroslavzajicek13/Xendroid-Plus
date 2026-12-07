@@ -3,11 +3,15 @@ package xendroid.compose.ui.panel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -17,6 +21,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import xendroid.compose.ui.design.Xd
 import xendroid.compose.ui.design.XdIcons
+import xendroid.compose.ui.design.XdSize
 import xendroid.compose.ui.design.XdText
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,8 +58,13 @@ fun GuestPanelOption(
     /** Lote 7: an icon before the label, and a line under it (a disc's file, what Cancel does). */
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
     subtitle: String? = null,
+    /** Draws the accent focus ring when [selected] (always keeps accessibility semantics). */
+    highlightSelection: Boolean = true,
 ) {
     val c = Xd.colors
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val visualFocus = selected && highlightSelection
     val shape = RoundedCornerShape(12.dp)
     val checked = label.endsWith(" ✓")
     val text = label.removeSuffix(" ✓")
@@ -64,23 +74,30 @@ fun GuestPanelOption(
     Row(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 46.dp)
+            .heightIn(min = XdSize.touchMin)
             // U02: the controller highlight is the screen reader's "selected" too.
             .semantics { this.selected = selected }
             .clip(shape)
             .background(when {
-                selected -> c.acc.copy(alpha = 0.22f).compositeOver(c.solid(c.s1))
+                visualFocus -> c.acc.copy(alpha = 0.22f).compositeOver(c.solid(c.s1))
+                pressed -> c.s2
                 subtle -> Color.Transparent
                 else -> c.s1
             })
-            .then(if (selected) Modifier.border(2.dp, c.acc, shape) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(
+                when {
+                    visualFocus -> Modifier.border(2.dp, c.acc, shape)
+                    !subtle -> Modifier.border(1.dp, c.line, shape)
+                    else -> Modifier
+                }
+            )
+            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .alpha(if (enabled) 1f else 0.42f)
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = if (selected) c.acc else c.fg3)
+        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = if (visualFocus) c.acc else if (danger) c.dangerText else c.fg3)
         Column(Modifier.weight(1f)) {
             Text(
                 text = title,
@@ -91,7 +108,7 @@ fun GuestPanelOption(
             )
             if (subtitle != null) Text(subtitle, style = XdText.small, color = c.fg3, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (value != null) Text(value, style = XdText.labelSm, color = if (selected) c.fg else c.fg2, maxLines = 2,
+        if (value != null) Text(value, style = XdText.labelSm, color = if (visualFocus) c.fg else c.fg2, maxLines = 2,
             overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.widthIn(max = 210.dp))
         if (checked) Icon(XdIcons.check, null, Modifier.size(18.dp), tint = c.acc)
     }

@@ -109,9 +109,10 @@ object XdLayout {
         return safeMax.coerceAtMost(340f)
     }
 
-    fun inGameDrawerWidthDp(windowWidthDp: Float): Float {
-        val maxSafe = (windowWidthDp - 48f).coerceAtLeast(260f.coerceAtMost(windowWidthDp))
-        return (windowWidthDp * 0.56f).coerceIn(360f, 464f).coerceAtMost(maxSafe)
+    fun inGameDrawerWidthDp(windowWidthDp: Float, controller: Boolean = false): Float {
+        val cap = if (controller) 648f else 608f
+        val maxSafe = (windowWidthDp - 56f).coerceAtLeast(300f.coerceAtMost(windowWidthDp))
+        return (windowWidthDp * 0.72f).coerceIn(360f, cap).coerceAtMost(maxSafe)
     }
 
     fun detailPanelWidthDp(windowWidthDp: Float): Float =
