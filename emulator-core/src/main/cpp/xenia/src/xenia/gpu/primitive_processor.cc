@@ -628,14 +628,33 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
           }
           break;
         case xenos::PrimitiveType::kLineLoop:
-          // Plus 1 element (if there's anything to draw) in the strip, still
-          // auto-indexed, but the added excess index should be treated as 0 by
-          // the vertex shaders.
+          // Plus 1 element (if there's anything to draw) in the strip, which
+          // must be vertex 0. The DXBC translator maps the excess index to 0
+          // (line_loop_closing_index), but the SPIR-V one never did, so on
+          // Vulkan the closing segment went to vertex N, past the loop. Draw
+          // the strip through a converted index buffer ending in 0 instead,
+          // which is correct with either translator (auto-indexed counts fit
+          // 16 bits, and primitive reset is off here). Ported from
+          // dfdx047/Xenolith 25e19f1fb / TheCafeGuy/XDroid360 6e75cb2e2.
           assert_true(host_primitive_type == xenos::PrimitiveType::kLineStrip);
           cacheable.host_draw_vertex_count =
               GetLineLoopStripIndexCount(cacheable.host_draw_vertex_count);
           if (cacheable.host_draw_vertex_count) {
             line_loop_closing_index = cacheable.host_draw_vertex_count - 1;
+            cacheable.index_buffer_type =
+                ProcessedIndexBufferType::kHostConverted;
+            auto host_indices = reinterpret_cast<uint16_t*>(
+                RequestHostConvertedIndexBufferForCurrentFrame(
+                    xenos::IndexFormat::kInt16,
+                    cacheable.host_draw_vertex_count, false, 0,
+                    cacheable.host_index_buffer_handle));
+            if (!host_indices) {
+              return false;
+            }
+            for (uint32_t i = 0; i < line_loop_closing_index; ++i) {
+              host_indices[i] = uint16_t(i);
+            }
+            host_indices[line_loop_closing_index] = 0;
           }
           break;
         case xenos::PrimitiveType::kQuadList:

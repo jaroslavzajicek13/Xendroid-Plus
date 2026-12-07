@@ -182,6 +182,9 @@ done
 # v0.5.1 Wave D (BUG-23 VFS cache partition isolation, LRU quota & 6 GiB guard).
 "${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_vfs_cache_test.cc" -o "$build/v051_wave_d_vfs_cache_test"
 "$build/v051_wave_d_vfs_cache_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A2: SPIR-V translator fixes + kLineLoop IB).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/xenolith_spirv_lineloop_test.cc" -o "$build/xenolith_spirv_lineloop_test"
+"$build/xenolith_spirv_lineloop_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

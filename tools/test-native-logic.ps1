@@ -283,6 +283,17 @@ if (Test-Path $WaveDVfsSrc) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 1 (A2: SPIR-V translator fixes + kLineLoop IB).
+$XenolithA2Src = Join-Path $TestDir "xenolith_spirv_lineloop_test.cc"
+if (Test-Path $XenolithA2Src) {
+  $XenolithA2Exe = Join-Path $BuildDir "xenolith_spirv_lineloop_test.exe"
+  & $Compiler @CommonFlags "-Werror" $XenolithA2Src -o $XenolithA2Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_spirv_lineloop_test" }
+  & $XenolithA2Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_spirv_lineloop_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

@@ -1478,17 +1478,30 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                 spv::OpFAdd, type_float_, z_coordinate_ref, z_offset);
           }
           assert_true(data_is_3d != spv::NoResult);
+          assert_true(z_size != spv::NoResult);
           SpirvBuilder::IfBuilder if_data_is_3d(
               data_is_3d, spv::SelectionControlDontFlattenMask, *builder_);
           spv::Id z_3d;
           {
-            assert_true(z_size != spv::NoResult);
             z_3d = builder_->createNoContractionBinOp(spv::OpFDiv, type_float_,
                                                       z_coordinate_ref, z_size);
           }
+          if_data_is_3d.makeBeginElse();
+          spv::Id z_stacked;
+          {
+            // Clamp the layer index as on the normalized path below, so an Inf
+            // or NaN coordinate does not select an undefined array layer (the
+            // DXBC translator clamps here too). Ported from dfdx047/Xenolith
+            // 25e19f1fb / TheCafeGuy/XDroid360 6e75cb2e2.
+            z_stacked = builder_->createTriBuiltinCall(
+                type_float_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+                z_coordinate_ref, const_float_0_,
+                builder_->createNoContractionBinOp(
+                    spv::OpFSub, type_float_, z_size,
+                    builder_->makeFloatConstant(1.0f)));
+          }
           if_data_is_3d.makeEndIf();
-          z_coordinate_ref =
-              if_data_is_3d.createMergePhi(z_3d, z_coordinate_ref);
+          z_coordinate_ref = if_data_is_3d.createMergePhi(z_3d, z_stacked);
         } else {
           // Denormalize the Z coordinate for a stacked texture, and apply the
           // offset.
@@ -2025,10 +2038,14 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             } break;
             case xenos::FetchOpDimension::k2D: {
               if (instr.attributes.use_register_gradients) {
+                // i = 0 is the horizontal gradient (ddx), 1 the vertical
+                // (ddy), as in the 3D and cube paths and the DXBC translator;
+                // this used to load them swapped (dfdx047/Xenolith 25e19f1fb /
+                // TheCafeGuy/XDroid360 6e75cb2e2).
                 for (uint32_t i = 0; i < 2; ++i) {
                   spv::Id register_gradient_3d =
-                      builder_->createLoad(i ? var_main_tfetch_gradients_h_
-                                             : var_main_tfetch_gradients_v_,
+                      builder_->createLoad(i ? var_main_tfetch_gradients_v_
+                                             : var_main_tfetch_gradients_h_,
                                            spv::NoPrecision);
                   spv::Id register_gradient_x =
                       builder_->createCompositeExtract(register_gradient_3d,
