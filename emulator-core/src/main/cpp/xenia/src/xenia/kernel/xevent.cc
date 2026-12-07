@@ -112,6 +112,96 @@ void XEvent::RecordSetter() {
   }
 }
 
+void XEvent::SyncHostEventLocked() {
+  if (!event_) {
+    return;
+  }
+  switch (coop_state_.OnSyncHostEventForWaiter()) {
+    case XEventCooperativeState::HostEventSyncOp::kSet:
+      event_->Set();
+      break;
+    case XEventCooperativeState::HostEventSyncOp::kReset:
+      event_->Reset();
+      break;
+    case XEventCooperativeState::HostEventSyncOp::kNone:
+      break;
+  }
+}
+
+void XEvent::BeginHostWait() {
+  host_waiter_count_.fetch_add(1, std::memory_order_acq_rel);
+  auto global_lock = global_critical_region_.Acquire();
+  SyncHostEventLocked();
+}
+
+void XEvent::EndHostWait() {
+  host_waiter_count_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void XEvent::SyncFromHostEventAfterDirectSignal() {
+  bool wake = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (!event_) {
+      return;
+    }
+    const auto [type, state] = event_->Query();
+    (void)type;
+    const bool signaled = state != 0;
+    coop_state_.host_event_synced = true;
+    if (signaled && !coop_state_.host_signaled) {
+      if (guest_object()) {
+        memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+            ->header.signal_state = 1;
+      }
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnSet(waiter_count);
+      if (action.bump_pulse_epoch) {
+        pulse_epoch_.fetch_add(1);
+      }
+      wake = true;
+    }
+  }
+  if (wake) {
+    WakeCooperativeWaiters();
+  }
+}
+
+XObject::CooperativePollResult XEvent::TryCooperativePoll() {
+  bool wake_next = false;
+  CooperativePollResult result = CooperativePollResult::kUseHostWait;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    const uint32_t host_waiters =
+        host_waiter_count_.load(std::memory_order_acquire);
+    XThread* self = XThread::GetCurrentFiberThread();
+    const bool caller_in_waiters =
+        self && self->cooperative_wait_object() == this;
+    const auto action = coop_state_.TryCooperativePollLocked(
+        GuestScheduler::enabled(), host_waiters, waiters_.Count(),
+        caller_in_waiters);
+    if (action.outcome ==
+        XEventCooperativeState::CooperativePollOutcome::kUseHostWait) {
+      SyncHostEventLocked();
+      return CooperativePollResult::kUseHostWait;
+    }
+    if (action.outcome ==
+        XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
+      return CooperativePollResult::kNotSignaled;
+    }
+    if (action.clear_guest_signal && guest_object()) {
+      memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+          ->header.signal_state = 0;
+    }
+    wake_next = action.wake_next_waiter;
+    result = CooperativePollResult::kAcquired;
+  }
+  if (wake_next) {
+    WakeCooperativeWaiters();
+  }
+  return result;
+}
+
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   set_priority_increment(priority_increment);
   RecordSetter();
@@ -124,8 +214,17 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
     kevent->header.signal_state = 1;
     const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
     const auto action = coop_state_.OnSet(waiter_count);
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
     if (action.signal_host_event) {
-      event_->Set();
+      if (elide_host_event) {
+        coop_state_.host_event_synced = false;
+      } else {
+        event_->Set();
+        coop_state_.host_event_synced = true;
+      }
     }
     if (action.bump_pulse_epoch) {
       // Releases every waiter parked right now, even if the event is reset
@@ -152,14 +251,28 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
     old_signal_state = kevent->header.signal_state;
     const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
     const auto action = coop_state_.OnPulse(waiter_count);
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
     if (action.set_guest_signaled) {
       kevent->header.signal_state = 1;
       if (action.signal_host_event) {
-        event_->Set();
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
       }
     } else {
       if (action.pulse_host_event) {
-        event_->Pulse();
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Pulse();
+          coop_state_.host_event_synced = true;
+        }
       }
       // Pulse leaves the event reset after releasing waiters.
       kevent->header.signal_state = 0;
@@ -185,7 +298,14 @@ int32_t XEvent::Reset() {
     kevent->header.signal_state = 0;
   }
   if (action.reset_host_event) {
-    event_->Reset();
+    if (XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire))) {
+      coop_state_.host_event_synced = false;
+    } else {
+      event_->Reset();
+      coop_state_.host_event_synced = true;
+    }
   }
   return old_signal_state;
 }
@@ -201,11 +321,21 @@ void XEvent::WaitCallback() {
           self && self->cooperative_wait_object() == this;
       const auto action = coop_state_.OnAutoResetConsumed(waiters_.Count(),
                                                           caller_in_waiters);
+      const bool elide_host_event =
+          XEventCooperativeState::ShouldElideHostEventSyscall(
+              GuestScheduler::enabled(),
+              host_waiter_count_.load(std::memory_order_acquire));
       if (action.clear_guest_signal) {
         memory()->TranslateVirtual<X_KEVENT*>(guest_object())
             ->header.signal_state = 0;
-      } else if (action.resync_host_event_set && event_) {
-        event_->Set();
+        coop_state_.host_event_synced = false;
+      } else if (action.resync_host_event_set) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else if (event_) {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
       }
       wake_next = action.wake_next_waiter;
     }
@@ -230,11 +360,20 @@ void XEvent::SyncFromGuest() {
     if (guest_signaled == coop_state_.host_signaled) {
       return;
     }
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
     if (guest_signaled) {
       const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
       const auto action = coop_state_.OnSet(waiter_count);
       if (action.signal_host_event) {
-        event_->Set();
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
       }
       if (action.bump_pulse_epoch) {
         // Releases every parked cooperative waiter even if the event is reset
@@ -248,7 +387,12 @@ void XEvent::SyncFromGuest() {
       if (action.kept_for_waiter) {
         kevent->header.signal_state = 1;
       } else if (action.reset_host_event) {
-        event_->Reset();
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Reset();
+          coop_state_.host_event_synced = true;
+        }
       }
     }
   }
@@ -272,8 +416,15 @@ void XEvent::CooperativeWaitEnd(XThread* thread) {
       memory()->TranslateVirtual<X_KEVENT*>(guest_object())
           ->header.signal_state = 0;
     }
-    if (action.reset_host_event && event_) {
-      event_->Reset();
+    if (action.reset_host_event) {
+      if (XEventCooperativeState::ShouldElideHostEventSyscall(
+              GuestScheduler::enabled(),
+              host_waiter_count_.load(std::memory_order_acquire))) {
+        coop_state_.host_event_synced = false;
+      } else if (event_) {
+        event_->Reset();
+        coop_state_.host_event_synced = true;
+      }
     }
     wake_next = action.wake_next_waiter;
   }
@@ -288,6 +439,15 @@ bool XEvent::CooperativeMayAcquire(XThread* thread) {
   return manual_reset_ || waiters_.MayAcquire(thread);
 }
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
+  auto global_lock = global_critical_region_.Acquire();
+  if (XEventCooperativeState::ShouldElideHostEventSyscall(
+          GuestScheduler::enabled(),
+          host_waiter_count_.load(std::memory_order_acquire))) {
+    *out_type = manual_reset_ ? 0u : 1u;
+    *out_state = coop_state_.host_signaled ? 1u : 0u;
+    return;
+  }
+  SyncHostEventLocked();
   auto [type, state] = event_->Query();
 
   *out_type = type;
@@ -302,20 +462,27 @@ bool XEvent::Save(ByteStream* stream) {
   }
 
   bool signaled = false;
-  if (event_) {
-    auto result =
-        xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-    if (result == xe::threading::WaitResult::kSuccess) {
-      signaled = true;
-    } else if (result == xe::threading::WaitResult::kTimeout) {
-      signaled = false;
-    } else {
-      assert_always();
-    }
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (!coop_state_.host_event_synced ||
+        coop_state_.pending_cooperative_wakes > 0) {
+      signaled = coop_state_.host_signaled ||
+                 coop_state_.pending_cooperative_wakes > 0;
+    } else if (event_) {
+      auto result = xe::threading::Wait(event_.get(), false,
+                                        std::chrono::milliseconds(0));
+      if (result == xe::threading::WaitResult::kSuccess) {
+        signaled = true;
+      } else if (result == xe::threading::WaitResult::kTimeout) {
+        signaled = false;
+      } else {
+        assert_always();
+      }
 
-    if (signaled) {
-      // Restore the event in-case it's an auto-reset.
-      event_->Set();
+      if (signaled) {
+        // Restore the event in-case it's an auto-reset.
+        event_->Set();
+      }
     }
   }
 

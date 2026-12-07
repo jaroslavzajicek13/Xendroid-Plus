@@ -34,6 +34,16 @@ inline uint32_t ComputeCriticalSectionSpinLimit(uint32_t guest_spin_count,
   return guest_spin_count;
 }
 
+// Under GuestScheduler, a cooperative fiber spinning on a critical section
+// owned by another fiber on the SAME dispatch CPU can never observe the owner
+// release until the caller yields/blocks, so force spin_count = 0 immediately.
+inline constexpr bool ShouldZeroCriticalSectionSpinForCoresidentOwner(
+    bool scheduler_enabled, bool on_fiber, int owner_dispatch_cpu,
+    int self_dispatch_cpu) noexcept {
+  return scheduler_enabled && on_fiber && owner_dispatch_cpu >= 0 &&
+         owner_dispatch_cpu == self_dispatch_cpu;
+}
+
 inline void PauseCriticalSectionSpin() {
 #if defined(__aarch64__) || defined(_M_ARM64)
 #if defined(_MSC_VER)

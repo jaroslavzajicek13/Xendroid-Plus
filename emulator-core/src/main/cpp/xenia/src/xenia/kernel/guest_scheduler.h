@@ -445,6 +445,13 @@ class GuestScheduler {
   // (Crysis 3's workers), and each round trip takes lock_ four times.
   bool YieldExecution();
 
+  // Fast-path check for NtYieldExecution_entry before constructing
+  // ScopedCheckpointYield or doing extra TLS lookups. Returns true iff nothing
+  // else is runnable on this dispatch CPU and no APC/preempt/sleep/pause needs
+  // the slow path, so the caller can return X_STATUS_NO_YIELD_PERFORMED.
+  bool TryFastNoYieldExecution(XThread* self,
+                               bool kernel_apc_deliverable) const;
+
   // Parks the running guest fiber on its CPU's blocked list and yields. Returns
   // once the dispatcher re-readies it so the wait can re-poll. A single-object
   // wait on an epoch-bumping type is re-readied only when the epoch moves past
@@ -515,15 +522,20 @@ class GuestScheduler {
   // blocked fibers are intrusive FIFOs linked through
   // XThread::scheduler_links().ready_next (a thread is in at most one list).
   struct Cpu {
-    // Ready fibers by priority level, ready_summary flagging the non-empty
-    // levels so the highest ready priority is one bit scan away.
+    // Ready fibers by priority level, yield_fast.ready_summary flagging the
+    // non-empty levels so the highest ready priority is one bit scan away.
     XThread* ready_head[32] = {};
     XThread* ready_tail[32] = {};
-    // Atomic only so YieldCurrentThread's fast path can test it without
-    // taking lock_; every mutation still happens under the lock, so relaxed
-    // ordering is enough. A stale zero there costs one skipped yield, which
-    // the next call or the quantum watchdog picks up.
-    std::atomic<uint32_t> ready_summary{0};
+    // Packed lock-free view published to PPCContext::yield_fast_state while a
+    // fiber executes on this CPU so A64 JIT inline NtYieldExecution can test
+    // ready_summary and repoll_now without leaving JIT. Every mutation of
+    // ready_summary still happens under lock_.
+    struct alignas(8) YieldFastState {
+      std::atomic<uint32_t> ready_summary{0};
+      std::atomic<uint8_t> repoll_now{0};
+      uint8_t reserved[3] = {};
+    };
+    YieldFastState yield_fast;
     // The fiber currently running on this CPU, for the preemption check.
     XThread* current_thread = nullptr;
     // Set under lock_ by a voluntary yield, so the next DequeueReady prefers
@@ -547,9 +559,6 @@ class GuestScheduler {
     // Raw-tick end of the running fiber's slice, stamped by SwitchTo and
     // compared by the watchdog. Guarded by lock_.
     uint64_t quantum_deadline_tick = 0;
-    // Makes RunLoop re-poll blocked waiters now instead of on the backoff
-    // timer. Set by WakeAll, consumed lock-free by RunLoop.
-    std::atomic<bool> repoll_now{false};
     // True while RunLoop sleeps in a ready_event wait. Wakers skip the
     // SetEvent syscall otherwise, a busy dispatch thread re-checks its queues
     // anyway. RunLoop re-checks them after setting this, so a wake that only
@@ -628,8 +637,8 @@ class GuestScheduler {
   // Clears one priority bit of a CPU's ready summary. Callers hold lock_; the
   // atomic exists only for the lock-free test in YieldCurrentThread.
   static void ClearReadyLevel(Cpu& cpu, int level) {
-    cpu.ready_summary.store(
-        cpu.ready_summary.load(std::memory_order_relaxed) &
+    cpu.yield_fast.ready_summary.store(
+        cpu.yield_fast.ready_summary.load(std::memory_order_relaxed) &
             ~(uint32_t(1) << level),
         std::memory_order_relaxed);
   }

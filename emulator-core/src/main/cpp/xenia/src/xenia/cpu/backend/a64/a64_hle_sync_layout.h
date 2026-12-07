@@ -29,15 +29,22 @@ enum class InlineHleSyncKind : uint8_t {
   kKeReleaseSpinLockFromRaisedIrql,
   kKfAcquireSpinLock,
   kKfReleaseSpinLock,
+  kNtYieldExecution,
 };
 
-// Verified by static_assert in xboxkrnl_rtl.cc and xboxkrnl_threading.cc.
+// Verified by static_assert in xboxkrnl_rtl.cc, xboxkrnl_threading.cc, and
+// guest_scheduler.cc.
 constexpr uint32_t kKpcrCurrentIrqlOffset = 0x18;
 constexpr uint32_t kKpcrCurrentThreadOffset = 0x100;
+constexpr uint32_t kKthreadKernelApcListOffset = 0x74;
+constexpr uint32_t kKthreadSuspendCountOffset = 0xBC;
 constexpr uint32_t kRtlCsLockCountOffset = 0x10;
 constexpr uint32_t kRtlCsRecursionCountOffset = 0x14;
 constexpr uint32_t kRtlCsOwningThreadOffset = 0x18;
 constexpr uint32_t kSpinLockOwnerOffset = 0x0;
+constexpr uint32_t kYieldFastReadySummaryOffset = 0x0;
+constexpr uint32_t kYieldFastRepollNowOffset = 0x4;
+constexpr uint32_t kStatusNoYieldPerformed = 0x40000024u;
 constexpr uint32_t kGuestPhysicalShiftBoundary = 0xE0000000u;
 
 inline InlineHleSyncKind ClassifyInlineHleSync(std::string_view export_name) {
@@ -67,6 +74,9 @@ inline InlineHleSyncKind ClassifyInlineHleSync(std::string_view export_name) {
   }
   if (export_name == "KfReleaseSpinLock") {
     return InlineHleSyncKind::kKfReleaseSpinLock;
+  }
+  if (export_name == "NtYieldExecution") {
+    return InlineHleSyncKind::kNtYieldExecution;
   }
   return InlineHleSyncKind::kNone;
 }

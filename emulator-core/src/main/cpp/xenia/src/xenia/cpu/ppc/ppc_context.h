@@ -444,6 +444,12 @@ typedef struct alignas(64) PPCContext_s {
   // this names a block it provably reached.
   uint32_t last_safepoint_pc;
 
+  // Transient host pointer to the active GuestScheduler dispatch CPU's
+  // YieldFastState (ready_summary + repoll_now), published by SwitchTo() when
+  // guest_yield_sleep_us == 0 and cleared on switch-out. Used by the A64 JIT
+  // inline NtYieldExecution fast-path; lives inside existing 64B tail padding.
+  const void* yield_fast_state;
+
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {
     static_assert(std::is_pointer_v<T>);

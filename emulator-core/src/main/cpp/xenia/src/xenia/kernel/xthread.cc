@@ -831,6 +831,7 @@ void XThread::Execute() {
   // On Windows, setjmp/longjmp is used because MSVC's longjmp performs SEH
   // stack unwinding which already calls destructors.
   uint32_t next_address;
+  reentry_host_stack_top_ = reinterpret_cast<uintptr_t>(&next_address);
 #if !XE_PLATFORM_WIN32
   // setjmp is always armed; Reenter() picks longjmp or the exception path.
   // bionic setjmp saves the signal mask, so longjmp restores SIGRTMIN itself.
@@ -903,6 +904,7 @@ void XThread::Execute() {
   // Disarm first: exit rundown routines run guest code, and a fiber switch
   // from there must take the exception path, not jump back into these loops.
   reentry_armed_ = false;
+  reentry_host_stack_top_ = 0;
   Exit(!want_exit_code ? 0 : exit_code);
 }
 
@@ -1796,6 +1798,7 @@ void XThread::ExecuteRestored() {
   const bool want_exit_code = !creation_params_.xapi_thread_startup;
   int exit_code = 0;
   uint32_t next_address = 0;
+  reentry_host_stack_top_ = reinterpret_cast<uintptr_t>(&next_address);
 
 #if !XE_PLATFORM_WIN32
   reentry_armed_ = true;
@@ -1864,6 +1867,7 @@ void XThread::ExecuteRestored() {
 #endif
 
   reentry_armed_ = false;
+  reentry_host_stack_top_ = 0;
   Exit(!want_exit_code ? 0 : exit_code);
 }
 

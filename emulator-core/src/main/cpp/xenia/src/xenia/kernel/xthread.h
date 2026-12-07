@@ -942,8 +942,13 @@ class XThread : public XObject, public cpu::Thread {
   // hold object_refs); excluded cases fall back to the exception throw.
   bool reentry_armed_ = false;
   uint32_t reentry_nested_guest_depth_ = 0;
+  // Base host stack pointer recorded in Execute()/ExecuteRestored() on the
+  // active fiber/thread stack so KeSetCurrentStackPointers only triggers
+  // Reenter() once consumed host stack depth reaches 64 KB.
+  uintptr_t reentry_host_stack_top_ = 0;
 
  public:
+  uintptr_t reentry_host_stack_top() const { return reentry_host_stack_top_; }
   void EnterNestedGuestCall() { ++reentry_nested_guest_depth_; }
   void LeaveNestedGuestCall() {
     if (reentry_nested_guest_depth_) {

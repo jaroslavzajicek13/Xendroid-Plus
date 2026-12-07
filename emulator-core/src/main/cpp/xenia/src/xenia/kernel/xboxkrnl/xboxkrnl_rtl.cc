@@ -16,6 +16,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/pe_image.h"
 #include "xenia/cpu/backend/a64/a64_hle_sync_layout.h"
+#include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -626,15 +627,36 @@ void RtlEnterCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
   CriticalSectionPrefetchW(&cs->lock_count);
-  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
+  XThread* current_thread = XThread::GetCurrentThread();
+  uint32_t cur_thread = current_thread->guest_object();
   uint32_t spin_count = ComputeCriticalSectionSpinLimit(
       uint32_t(cs->header.absolute) * 256u, cvars::critical_section_max_spin);
 
-  if (cs->owning_thread == cur_thread) {
+  const uint32_t owner_thread = cs->owning_thread;
+  if (owner_thread == cur_thread) {
     // We already own the lock.
     xe::atomic_inc(&cs->lock_count);
     cs->recursion_count++;
     return;
+  }
+
+  // Avoid burning spin iterations when the owning fiber is scheduled/parked on
+  // the same GuestScheduler dispatch CPU and cannot run until we yield/block.
+  if (spin_count > 0 && owner_thread != 0 && GuestScheduler::enabled()) {
+    if (XThread* self = XThread::GetCurrentFiberThread()) {
+      if ((owner_thread & 0x3u) == 0 &&
+          self->memory()->LookupHeap(owner_thread) != nullptr) {
+        auto* owner_kthread =
+            self->memory()->TranslateVirtual<X_KTHREAD*>(owner_thread);
+        auto* self_kthread = self->guest_object<X_KTHREAD>();
+        auto* scheduler = self->kernel_state()->guest_scheduler();
+        if (ShouldZeroCriticalSectionSpinForCoresidentOwner(
+                true, true, scheduler->DispatchCpuOf(owner_kthread->current_cpu),
+                scheduler->DispatchCpuOf(self_kthread->current_cpu))) {
+          spin_count = 0;
+        }
+      }
+    }
   }
 
   // Spin loop

@@ -225,6 +225,11 @@ struct XEventCooperativeState {
   bool host_signaled = false;
   uint32_t pending_cooperative_wakes = 0;
   bool reset_deferred = false;
+  // Mirrors whether the underlying OS Event matches |host_signaled|. When
+  // GuestScheduler is enabled and host_waiter_count == 0, Set/Reset/Pulse
+  // skip event_->Set()/Reset() syscalls and set host_event_synced = false;
+  // any host waiter arriving later syncs event_ on demand under the lock.
+  bool host_event_synced = true;
 
   struct SetAction {
     bool bump_pulse_epoch = false;
@@ -256,11 +261,61 @@ struct XEventCooperativeState {
     bool wake_next_waiter = false;
   };
 
+  enum class HostEventSyncOp : uint8_t {
+    kNone = 0,
+    kSet,
+    kReset,
+  };
+
+  enum class CooperativePollOutcome : uint8_t {
+    kUseHostWait = 0,
+    kNotSignaled,
+    kAcquired,
+  };
+
+  struct CooperativePollAction {
+    CooperativePollOutcome outcome = CooperativePollOutcome::kUseHostWait;
+    bool clear_guest_signal = false;
+    bool wake_next_waiter = false;
+  };
+
+  static constexpr bool ShouldElideHostEventSyscall(
+      bool scheduler_enabled, uint32_t host_waiter_count) noexcept {
+    return scheduler_enabled && host_waiter_count == 0;
+  }
+
   void ResetTo(bool is_manual_reset, bool initial_signaled) noexcept {
     manual_reset = is_manual_reset;
     host_signaled = initial_signaled;
     pending_cooperative_wakes = 0;
     reset_deferred = false;
+    host_event_synced = true;
+  }
+
+  HostEventSyncOp OnSyncHostEventForWaiter() noexcept {
+    if (host_event_synced) {
+      return HostEventSyncOp::kNone;
+    }
+    host_event_synced = true;
+    return host_signaled ? HostEventSyncOp::kSet : HostEventSyncOp::kReset;
+  }
+
+  CooperativePollAction TryCooperativePollLocked(
+      bool scheduler_enabled, uint32_t host_waiter_count, size_t waiters_count,
+      bool caller_in_waiters) noexcept {
+    if (!ShouldElideHostEventSyscall(scheduler_enabled, host_waiter_count)) {
+      return {CooperativePollOutcome::kUseHostWait, false, false};
+    }
+    if (!host_signaled) {
+      return {CooperativePollOutcome::kNotSignaled, false, false};
+    }
+    if (manual_reset) {
+      return {CooperativePollOutcome::kAcquired, false, false};
+    }
+    const auto consume = OnAutoResetConsumed(waiters_count, caller_in_waiters);
+    host_event_synced = false;
+    return {CooperativePollOutcome::kAcquired, consume.clear_guest_signal,
+            consume.wake_next_waiter};
   }
 
   SetAction OnSet(size_t cooperative_waiter_count) noexcept {
@@ -353,6 +408,40 @@ struct XEventCooperativeState {
     return {false, false, false};
   }
 };
+
+// ---------------------------------------------------------------------------
+// BUG-17: KeSetCurrentStackPointers host stack depth reentry threshold.
+// ---------------------------------------------------------------------------
+
+// Only trigger PrepareForReentry() + Reenter() (longjmp / DWARF exception
+// unwind) once consumed host stack depth reaches 64 KB on the active fiber or
+// thread stack, protecting against host stack overflow while avoiding unwind
+// overhead on 99%+ of shallow guest fiber switches.
+inline constexpr size_t kFiberReentryStackThresholdBytes = 64u * 1024u;
+
+inline constexpr bool ShouldReenterForFiberStackSwitch(
+    uintptr_t stack_top, uintptr_t current_sp,
+    size_t threshold_bytes = kFiberReentryStackThresholdBytes) noexcept {
+  if (stack_top == 0 || current_sp == 0 || current_sp >= stack_top) {
+    return true;
+  }
+  return (stack_top - current_sp) >= threshold_bytes;
+}
+
+// ---------------------------------------------------------------------------
+// BUG-17: NtYieldExecution fast-path predicate (C++ & A64 inline mirror).
+// ---------------------------------------------------------------------------
+
+inline constexpr bool CanFastNoYieldExecution(
+    bool scheduler_enabled, bool on_dispatch_fiber, uint32_t yield_sleep_us,
+    bool terminate_pending, bool kernel_apc_deliverable, bool preempted,
+    uint32_t suspend_count, uint8_t preempt_requested, uint32_t ready_summary,
+    bool repoll_now, bool stop_world_requested) noexcept {
+  return scheduler_enabled && on_dispatch_fiber && yield_sleep_us == 0 &&
+         !terminate_pending && !kernel_apc_deliverable && !preempted &&
+         suspend_count == 0 && preempt_requested == 0 && ready_summary == 0 &&
+         !repoll_now && !stop_world_requested;
+}
 
 }  // namespace kernel
 }  // namespace xe

@@ -328,6 +328,20 @@ class XObject {
   virtual bool CooperativeMayAcquire(XThread* thread) { return true; }
 
  public:
+  // Optional fast cooperative poll for objects (XEvent) that elide underlying
+  // OS Event syscalls when zero non-fiber host waiters are waiting.
+  enum class CooperativePollResult : uint8_t {
+    kUseHostWait = 0,
+    kNotSignaled,
+    kAcquired,
+  };
+  virtual CooperativePollResult TryCooperativePoll() {
+    return CooperativePollResult::kUseHostWait;
+  }
+  // Tracks active host (non-fiber) waits / WaitAll calls that require the
+  // underlying OS WaitHandle to be kept synchronized.
+  virtual void BeginHostWait() {}
+  virtual void EndHostWait() {}
   // Bumped by every state change that could satisfy a cooperative waiter, so
   // the scheduler can skip re-polling a parked waiter until it moves.
   uint32_t cooperative_signal_epoch() const {

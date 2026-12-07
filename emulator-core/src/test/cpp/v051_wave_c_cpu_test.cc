@@ -4,6 +4,10 @@
 //   WaitAll safety, running-transition safety), zero-timeout Wait(0ms) skip,
 //   adaptive pre-futex spin-wait, WakeCpu else-if no-phantom-latch + TSan
 //   lost-wakeup stress, XEvent::Pulse TOCTOU & Set/Reset race stress.
+// - BUG-17: XEvent host-waiter syscall elision & on-demand sync TSan stress,
+//   RtlEnterCriticalSection same-CPU zero-spin, KeSetCurrentStackPointers 64 KB
+//   stack-depth reentry threshold, NtYieldExecution fast-path & A64 inline
+//   ARMv8.0-A baseline contracts.
 
 #include <algorithm>
 #include <array>
@@ -23,8 +27,10 @@
 #include <vector>
 
 #define XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY 1
+#include "xenia/cpu/backend/a64/a64_hle_sync_layout.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/guest_scheduler_wave_c_logic.h"
+#include "xenia/kernel/xboxkrnl/critical_section_spin.h"
 
 namespace {
 
@@ -693,6 +699,438 @@ void TestWaveCBug18SourceContracts(const fs::path& cpp_dir) {
                std::string::npos);
 }
 
+// 6. XEvent syscall elision & on-demand host-waiter sync + TSan stress (BUG-17).
+void TestXEventSyscallElisionAndTsanStress() {
+  // (a) Deterministic elision & on-demand sync rules.
+  WAVE_C_CHECK(XEventCooperativeState::ShouldElideHostEventSyscall(true, 0));
+  WAVE_C_CHECK(!XEventCooperativeState::ShouldElideHostEventSyscall(true, 1));
+  WAVE_C_CHECK(!XEventCooperativeState::ShouldElideHostEventSyscall(false, 0));
+
+  {
+    XEventCooperativeState st;
+    st.ResetTo(/*is_manual_reset=*/false, /*initial_signaled=*/false);
+    WAVE_C_CHECK(st.host_event_synced);
+    WAVE_C_CHECK(st.OnSyncHostEventForWaiter() ==
+                 XEventCooperativeState::HostEventSyncOp::kNone);
+
+    // Cooperative Set() with 0 host waiters skips syscall and marks unsynced.
+    st.OnSet(0);
+    st.host_event_synced = false;
+    // Cooperative poll consumes without syscall when host_waiter_count == 0.
+    auto poll1 = st.TryCooperativePollLocked(true, 0, 0, false);
+    WAVE_C_CHECK(poll1.outcome ==
+                 XEventCooperativeState::CooperativePollOutcome::kAcquired);
+    WAVE_C_CHECK(poll1.clear_guest_signal && !st.host_signaled &&
+                 !st.host_event_synced);
+
+    // Second poll sees unsignaled without syscall.
+    auto poll2 = st.TryCooperativePollLocked(true, 0, 0, false);
+    WAVE_C_CHECK(poll2.outcome ==
+                 XEventCooperativeState::CooperativePollOutcome::kNotSignaled);
+
+    // Set() while elided, then a host waiter arrives -> OnSync returns kSet!
+    st.OnSet(0);
+    st.host_event_synced = false;
+    WAVE_C_CHECK(st.OnSyncHostEventForWaiter() ==
+                 XEventCooperativeState::HostEventSyncOp::kSet);
+    WAVE_C_CHECK(st.host_event_synced);
+
+    // With host_waiter_count > 0, TryCooperativePollLocked delegates to host
+    // event so cooperative and host waiters cannot double-acquire auto-reset.
+    auto poll3 = st.TryCooperativePollLocked(true, 1, 0, false);
+    WAVE_C_CHECK(poll3.outcome ==
+                 XEventCooperativeState::CooperativePollOutcome::kUseHostWait);
+
+    // Elided Reset() followed by host waiter -> OnSync returns kReset!
+    st.OnReset(0);
+    st.host_event_synced = false;
+    WAVE_C_CHECK(st.OnSyncHostEventForWaiter() ==
+                 XEventCooperativeState::HostEventSyncOp::kReset);
+    WAVE_C_CHECK(st.host_event_synced);
+  }
+
+  // (b) Manual-reset cooperative poll stays signaled on repeated acquires.
+  {
+    XEventCooperativeState st;
+    st.ResetTo(/*is_manual_reset=*/true, /*initial_signaled=*/false);
+    st.OnSet(0);
+    st.host_event_synced = false;
+    auto p1 = st.TryCooperativePollLocked(true, 0, 0, false);
+    auto p2 = st.TryCooperativePollLocked(true, 0, 0, false);
+    WAVE_C_CHECK(p1.outcome ==
+                 XEventCooperativeState::CooperativePollOutcome::kAcquired);
+    WAVE_C_CHECK(p2.outcome ==
+                 XEventCooperativeState::CooperativePollOutcome::kAcquired);
+    WAVE_C_CHECK(!p1.clear_guest_signal && st.host_signaled);
+  }
+
+  // (c) Multi-threaded TSan stress: producer + cooperative fiber consumer +
+  //     intermittent host waiter racing on an auto-reset event.
+  struct MockElidedAutoEvent {
+    std::mutex global_lock;
+    XEventCooperativeState state;
+    std::atomic<uint32_t> host_waiter_count{0};
+
+    // Simulated OS auto-reset event (separate mutex to verify lock order).
+    std::mutex os_event_mutex;
+    std::condition_variable os_event_cv;
+    bool os_event_signaled = false;
+    std::atomic<uint64_t> os_syscalls{0};
+
+    // Cooperative wakeup cv.
+    std::condition_variable coop_cv;
+
+    MockElidedAutoEvent() { state.ResetTo(false, false); }
+
+    void OsSet() {
+      os_syscalls.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lk(os_event_mutex);
+        os_event_signaled = true;
+      }
+      os_event_cv.notify_one();
+    }
+
+    void OsReset() {
+      os_syscalls.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lk(os_event_mutex);
+      os_event_signaled = false;
+    }
+
+    bool OsWaitMs(uint32_t ms) {
+      std::unique_lock<std::mutex> lk(os_event_mutex);
+      const bool ok = os_event_cv.wait_for(
+          lk, std::chrono::milliseconds(ms),
+          [this]() { return os_event_signaled; });
+      if (ok) {
+        os_event_signaled = false;  // auto-reset
+      }
+      return ok;
+    }
+
+    void SyncHostEventLocked() {
+      switch (state.OnSyncHostEventForWaiter()) {
+        case XEventCooperativeState::HostEventSyncOp::kSet:
+          OsSet();
+          break;
+        case XEventCooperativeState::HostEventSyncOp::kReset:
+          OsReset();
+          break;
+        case XEventCooperativeState::HostEventSyncOp::kNone:
+          break;
+      }
+    }
+
+    void Set() {
+      {
+        std::lock_guard<std::mutex> gl(global_lock);
+        state.OnSet(0);
+        if (XEventCooperativeState::ShouldElideHostEventSyscall(
+                true, host_waiter_count.load(std::memory_order_acquire))) {
+          state.host_event_synced = false;
+        } else {
+          OsSet();
+          state.host_event_synced = true;
+        }
+      }
+      coop_cv.notify_one();
+    }
+
+    bool TryCooperativeConsume() {
+      bool use_host = false;
+      {
+        std::lock_guard<std::mutex> gl(global_lock);
+        auto act = state.TryCooperativePollLocked(
+            true, host_waiter_count.load(std::memory_order_acquire), 0, false);
+        if (act.outcome ==
+            XEventCooperativeState::CooperativePollOutcome::kAcquired) {
+          return true;
+        }
+        if (act.outcome ==
+            XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
+          return false;
+        }
+        SyncHostEventLocked();
+        use_host = true;
+      }
+      if (use_host && OsWaitMs(0)) {
+        std::lock_guard<std::mutex> gl(global_lock);
+        state.OnAutoResetConsumed(0, false);
+        state.host_event_synced = false;
+        return true;
+      }
+      return false;
+    }
+
+    bool HostWaitConsumeMs(uint32_t ms) {
+      host_waiter_count.fetch_add(1, std::memory_order_acq_rel);
+      {
+        std::lock_guard<std::mutex> gl(global_lock);
+        SyncHostEventLocked();
+      }
+      const bool ok = OsWaitMs(ms);
+      if (ok) {
+        std::lock_guard<std::mutex> gl(global_lock);
+        state.OnAutoResetConsumed(0, false);
+        state.host_event_synced = false;
+      }
+      host_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
+      return ok;
+    }
+  };
+
+  // Phase 1: pure cooperative Set/Consume -> ZERO OS syscalls!
+  {
+    MockElidedAutoEvent ev;
+    for (int i = 0; i < 200; ++i) {
+      ev.Set();
+      WAVE_C_CHECK(ev.TryCooperativeConsume());
+      WAVE_C_CHECK(!ev.TryCooperativeConsume());
+    }
+    WAVE_C_CHECK(ev.os_syscalls.load() == 0);
+    // Now a host waiter arrives AFTER an elided Set() -> on-demand sync!
+    ev.Set();
+    WAVE_C_CHECK(ev.os_syscalls.load() == 0);
+    WAVE_C_CHECK(ev.HostWaitConsumeMs(500));
+    WAVE_C_CHECK(ev.os_syscalls.load() == 1);
+  }
+
+  // Phase 2: concurrent TSan stress (producer + cooperative consumer + host
+  // waiter) verifying exact 1-to-1 signal conservation (zero double-acquire,
+  // zero lost wakeup, zero data races).
+  {
+    MockElidedAutoEvent ev;
+    constexpr int kTotalSignals = 600;
+    std::atomic<int> consumed{0};
+    std::atomic<bool> done{false};
+
+    std::thread coop_consumer([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        if (ev.TryCooperativeConsume()) {
+          consumed.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+          std::unique_lock<std::mutex> gl(ev.global_lock);
+          ev.coop_cv.wait_for(gl, std::chrono::microseconds(100));
+        }
+      }
+    });
+
+    std::thread host_waiter([&]() {
+      while (!done.load(std::memory_order_acquire)) {
+        if (ev.HostWaitConsumeMs(2)) {
+          consumed.fetch_add(1, std::memory_order_acq_rel);
+        }
+      }
+    });
+
+    for (int i = 0; i < kTotalSignals; ++i) {
+      ev.Set();
+      while (consumed.load(std::memory_order_acquire) <= i) {
+        std::this_thread::yield();
+      }
+    }
+    done.store(true, std::memory_order_release);
+    ev.coop_cv.notify_all();
+    coop_consumer.join();
+    host_waiter.join();
+    WAVE_C_CHECK(consumed.load() == kTotalSignals);
+  }
+}
+
+// 7. RtlEnterCriticalSection same-CPU zero-spin (BUG-17).
+void TestCriticalSectionSameCpuZeroSpin() {
+  using xe::kernel::xboxkrnl::ShouldZeroCriticalSectionSpinForCoresidentOwner;
+  for (int cpu = 0; cpu < 6; ++cpu) {
+    WAVE_C_CHECK(
+        ShouldZeroCriticalSectionSpinForCoresidentOwner(true, true, cpu, cpu));
+    WAVE_C_CHECK(!ShouldZeroCriticalSectionSpinForCoresidentOwner(
+        true, true, cpu, (cpu + 1) % 6));
+  }
+  WAVE_C_CHECK(
+      !ShouldZeroCriticalSectionSpinForCoresidentOwner(false, true, 0, 0));
+  WAVE_C_CHECK(
+      !ShouldZeroCriticalSectionSpinForCoresidentOwner(true, false, 0, 0));
+  WAVE_C_CHECK(
+      !ShouldZeroCriticalSectionSpinForCoresidentOwner(true, true, -1, -1));
+}
+
+// 8. KeSetCurrentStackPointers 64 KB stack-depth threshold (BUG-17).
+void TestFiberReentryStackThreshold() {
+  static_assert(kFiberReentryStackThresholdBytes == 64u * 1024u);
+  constexpr uintptr_t kTop = 0x7000100000ULL;
+
+  // Uninitialized stack_top or bogus sp -> safe fallback to Reenter().
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(0, kTop - 4096));
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(kTop, 0));
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(kTop, kTop));
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(kTop, kTop + 64));
+
+  // Shallow depths (< 64 KB) skip Reenter().
+  WAVE_C_CHECK(!ShouldReenterForFiberStackSwitch(kTop, kTop - 512));
+  WAVE_C_CHECK(!ShouldReenterForFiberStackSwitch(kTop, kTop - 4096));
+  WAVE_C_CHECK(!ShouldReenterForFiberStackSwitch(
+      kTop, kTop - (kFiberReentryStackThresholdBytes - 1)));
+
+  // At or above 64 KB -> trigger Reenter() to prevent host stack overflow.
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(
+      kTop, kTop - kFiberReentryStackThresholdBytes));
+  WAVE_C_CHECK(ShouldReenterForFiberStackSwitch(kTop, kTop - 131072));
+}
+
+// 9. NtYieldExecution fast-path predicate & A64 inline layout (BUG-17).
+void TestNtYieldExecutionFastPathAndA64Layout() {
+  // All guards clear -> fast no-yield returns true.
+  WAVE_C_CHECK(CanFastNoYieldExecution(true, true, 0, false, false, false, 0, 0,
+                                       0, false, false));
+  // Every single guard condition must disable the fast path when tripped.
+  WAVE_C_CHECK(!CanFastNoYieldExecution(false, true, 0, false, false, false, 0,
+                                        0, 0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, false, 0, false, false, false, 0,
+                                        0, 0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 50, false, false, false, 0,
+                                        0, 0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, true, false, false, 0, 0,
+                                        0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, true, false, 0, 0,
+                                        0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, true, 0, 0,
+                                        0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, false, 1,
+                                        0, 0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, false, 0,
+                                        1, 0, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, false, 0,
+                                        0, 1u, false, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, false, 0,
+                                        0, 0, true, false));
+  WAVE_C_CHECK(!CanFastNoYieldExecution(true, true, 0, false, false, false, 0,
+                                        0, 0, false, true));
+
+  // A64 inline HLE sync classification and layout constants.
+  namespace a64sync = xe::cpu::backend::a64;
+  using K = a64sync::InlineHleSyncKind;
+  WAVE_C_CHECK(a64sync::ClassifyInlineHleSync("NtYieldExecution") ==
+               K::kNtYieldExecution);
+  WAVE_C_CHECK(a64sync::ClassifyInlineHleSync("RtlEnterCriticalSection") ==
+               K::kRtlEnterCriticalSection);
+  WAVE_C_CHECK(a64sync::ClassifyInlineHleSync("RtlLeaveCriticalSection") ==
+               K::kRtlLeaveCriticalSection);
+  WAVE_C_CHECK(a64sync::ShouldEmitInlineHleSync(true, false, false, false,
+                                                K::kNtYieldExecution));
+  WAVE_C_CHECK(!a64sync::ShouldEmitInlineHleSync(false, false, false, false,
+                                                 K::kNtYieldExecution));
+  WAVE_C_CHECK(!a64sync::ShouldEmitInlineHleSync(true, true, false, false,
+                                                 K::kNtYieldExecution));
+  WAVE_C_CHECK(!a64sync::ShouldEmitInlineHleSync(true, false, true, false,
+                                                 K::kNtYieldExecution));
+  static_assert(a64sync::kKthreadKernelApcListOffset == 0x74);
+  static_assert(a64sync::kKthreadSuspendCountOffset == 0xBC);
+  static_assert(a64sync::kYieldFastReadySummaryOffset == 0x0);
+  static_assert(a64sync::kYieldFastRepollNowOffset == 0x4);
+  static_assert(a64sync::kStatusNoYieldPerformed == 0x40000024u);
+}
+
+// 10. Source contracts for BUG-17 (including ARMv8.0-A baseline check!).
+void TestWaveCBug17SourceContracts(const fs::path& cpp_dir) {
+  const fs::path xenia = cpp_dir / "xenia/src/xenia";
+
+  // XEvent syscall elision & on-demand sync.
+  const std::string xevent_h = ReadSourceText(xenia / "kernel/xevent.h");
+  const std::string xevent_cc = ReadSourceText(xenia / "kernel/xevent.cc");
+  WAVE_C_CHECK(xevent_h.find("std::atomic<uint32_t> host_waiter_count_{0};") !=
+               std::string::npos);
+  WAVE_C_CHECK(xevent_cc.find("ShouldElideHostEventSyscall(") !=
+               std::string::npos);
+  WAVE_C_CHECK(xevent_cc.find("void XEvent::BeginHostWait()") !=
+               std::string::npos);
+  WAVE_C_CHECK(xevent_cc.find("void XEvent::EndHostWait()") !=
+               std::string::npos);
+  WAVE_C_CHECK(xevent_cc.find("XEvent::TryCooperativePoll()") !=
+               std::string::npos);
+  WAVE_C_CHECK(xevent_cc.find("SyncHostEventLocked()") != std::string::npos);
+
+  const std::string xobj_cc = ReadSourceText(xenia / "kernel/xobject.cc");
+  WAVE_C_CHECK(xobj_cc.find("TryCooperativePoll()") != std::string::npos);
+  WAVE_C_CHECK(xobj_cc.find("BeginHostWait()") != std::string::npos);
+  WAVE_C_CHECK(xobj_cc.find("EndHostWait()") != std::string::npos);
+
+  // RtlEnterCriticalSection same-CPU zero-spin.
+  const std::string rtl_cc =
+      ReadSourceText(xenia / "kernel/xboxkrnl/xboxkrnl_rtl.cc");
+  const std::string enter_cs =
+      ExtractFunctionBody(rtl_cc, "void RtlEnterCriticalSection_entry(");
+  WAVE_C_CHECK(
+      enter_cs.find("ShouldZeroCriticalSectionSpinForCoresidentOwner(") !=
+      std::string::npos);
+  WAVE_C_CHECK(enter_cs.find("spin_count = 0;") != std::string::npos);
+
+  // KeSetCurrentStackPointers 64 KB stack threshold & NtYieldExecution fast
+  // path before ScopedCheckpointYield.
+  const std::string thr_cc =
+      ReadSourceText(xenia / "kernel/xboxkrnl/xboxkrnl_threading.cc");
+  const std::string stack_body =
+      ExtractFunctionBody(thr_cc, "void KeSetCurrentStackPointers_entry(");
+  WAVE_C_CHECK(stack_body.find("ShouldReenterForFiberStackSwitch(") !=
+               std::string::npos);
+  WAVE_C_CHECK(stack_body.find("reentry_host_stack_top()") !=
+               std::string::npos);
+
+  const std::string yield_body =
+      ExtractFunctionBody(thr_cc, "dword_result_t NtYieldExecution_entry(");
+  const size_t fast_pos = yield_body.find("TryFastNoYieldExecution(");
+  const size_t scope_pos =
+      yield_body.find("XThread::ScopedCheckpointYield yield_scope(");
+  WAVE_C_CHECK(fast_pos != std::string::npos);
+  WAVE_C_CHECK(scope_pos != std::string::npos);
+  WAVE_C_CHECK(fast_pos < scope_pos);
+
+  const std::string xthread_cc = ReadSourceText(xenia / "kernel/xthread.cc");
+  const std::string exec_body =
+      ExtractFunctionBody(xthread_cc, "void XThread::Execute()");
+  const std::string exec_restored_body =
+      ExtractFunctionBody(xthread_cc, "void XThread::ExecuteRestored()");
+  WAVE_C_CHECK(exec_body.find("reentry_host_stack_top_ =") !=
+               std::string::npos);
+  WAVE_C_CHECK(exec_restored_body.find("reentry_host_stack_top_ =") !=
+               std::string::npos);
+
+  // GuestScheduler SwitchTo publishes and clears yield_fast_state.
+  const std::string sched_cc =
+      ReadSourceText(xenia / "kernel/guest_scheduler.cc");
+  const std::string switch_body =
+      ExtractFunctionBody(sched_cc, "void GuestScheduler::SwitchTo(");
+  WAVE_C_CHECK(switch_body.find("ctx->yield_fast_state =") !=
+               std::string::npos);
+  WAVE_C_CHECK(switch_body.find("ctx->yield_fast_state = nullptr;") !=
+               std::string::npos);
+
+  // A64Emitter: inline kRtlEnterCriticalSection, kRtlLeaveCriticalSection,
+  // kNtYieldExecution using ARMv8.0-A baseline instructions only (no LSE!).
+  const std::string a64_cc =
+      ReadSourceText(xenia / "cpu/backend/a64/a64_emitter.cc");
+  const std::string inline_body =
+      ExtractFunctionBody(a64_cc, "bool A64Emitter::TryEmitInlineHleSync(");
+  WAVE_C_CHECK(inline_body.find("case InlineHleSyncKind::kRtlEnterCriticalSection:") !=
+               std::string::npos);
+  WAVE_C_CHECK(inline_body.find("case InlineHleSyncKind::kRtlLeaveCriticalSection:") !=
+               std::string::npos);
+  WAVE_C_CHECK(inline_body.find("case InlineHleSyncKind::kNtYieldExecution:") !=
+               std::string::npos);
+  WAVE_C_CHECK(inline_body.find("ldaxr(") != std::string::npos);
+  WAVE_C_CHECK(inline_body.find("stlxr(") != std::string::npos);
+  WAVE_C_CHECK(inline_body.find("clrex(") != std::string::npos);
+  WAVE_C_CHECK(inline_body.find("kKthreadKernelApcListOffset") !=
+               std::string::npos);
+  WAVE_C_CHECK(inline_body.find("kKthreadSuspendCountOffset") !=
+               std::string::npos);
+  WAVE_C_CHECK(inline_body.find("kStatusNoYieldPerformed") !=
+               std::string::npos);
+  // Strict ARMv8.0-A baseline check: no unconditional LSE atomics.
+  WAVE_C_CHECK(inline_body.find("casal(") == std::string::npos);
+  WAVE_C_CHECK(inline_body.find("ldadd") == std::string::npos);
+  WAVE_C_CHECK(inline_body.find("swpal") == std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -700,8 +1138,14 @@ int main(int argc, char** argv) {
   TestZeroTimeoutSkipAndAdaptiveSpin();
   TestWakeCpuNoPhantomLatchAndTsanStress();
   TestXEventCooperativeStateAndTsanStress();
+  TestXEventSyscallElisionAndTsanStress();
+  TestCriticalSectionSameCpuZeroSpin();
+  TestFiberReentryStackThreshold();
+  TestNtYieldExecutionFastPathAndA64Layout();
   if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
-    TestWaveCBug18SourceContracts(fs::path(argv[1]));
+    const fs::path cpp_dir(argv[1]);
+    TestWaveCBug18SourceContracts(cpp_dir);
+    TestWaveCBug17SourceContracts(cpp_dir);
   }
   std::puts("v051_wave_c_cpu_test: PASS");
   return 0;

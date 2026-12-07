@@ -1929,6 +1929,51 @@ bool A64Emitter::TryEmitInlineHleSync(const GuestFunction* extern_function,
       b(done);
       break;
     }
+    case InlineHleSyncKind::kNtYieldExecution: {
+      // ARMv8.0-A baseline fast-path for NtYieldExecution when running a
+      // cooperative fiber with nothing else runnable on this dispatch CPU, no
+      // preemption/pause/terminate pending, no suspend, and no queued kernel
+      // APC. Any other state falls back to NtYieldExecution_entry.
+      static_assert(offsetof(ppc::PPCContext, yield_fast_state) < 4096 &&
+                    (offsetof(ppc::PPCContext, yield_fast_state) % 8) == 0);
+      constexpr uint32_t yield_fast_off =
+          static_cast<uint32_t>(offsetof(ppc::PPCContext, yield_fast_state));
+
+      ldr(x14, ptr(x20, yield_fast_off));
+      cbz_near(x14, slow);
+
+      ldrb(w16, ptr(x20, preempt_off));
+      cbnz_near(w16, slow);
+
+      ldr(w15, ptr(x14, kYieldFastReadySummaryOffset));
+      cbnz_near(w15, slow);
+      ldrb(w16, ptr(x14, kYieldFastRepollNowOffset));
+      cbnz_near(w16, slow);
+
+      ldr(w1, ptr(x20, r13_off));
+      emit_guest_ptr_guard(w1, true, slow);
+      add(x3, x21, w1, UXTW);
+      ldr(w4, ptr(x3, kKpcrCurrentThreadOffset));
+      cbz_near(w4, slow);
+      rev(w5, w4);
+      emit_guest_ptr_guard(w5, true, slow);
+      add(x6, x21, w5, UXTW);
+
+      ldrb(w16, ptr(x6, kKthreadSuspendCountOffset));
+      cbnz_near(w16, slow);
+
+      // Kernel APC list empty iff apc_lists[0].flink_ptr == &apc_lists[0].
+      ldr(w16, ptr(x6, kKthreadKernelApcListOffset));
+      rev(w16, w16);
+      add(w17, w5, kKthreadKernelApcListOffset);
+      cmp(w16, w17);
+      b_near(NE, slow);
+
+      mov(w16, kStatusNoYieldPerformed);
+      str(x16, ptr(x20, r3_off));
+      b(done);
+      break;
+    }
     case InlineHleSyncKind::kNone:
       return false;
   }

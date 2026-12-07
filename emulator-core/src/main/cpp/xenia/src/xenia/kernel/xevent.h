@@ -64,6 +64,12 @@ class XEvent : public XObject {
   XThread* CooperativePreferredWaiter() const override {
     return manual_reset_ ? nullptr : waiters_.Front();
   }
+  // Reconciles host_signaled_ after host-path XObject::SignalAndWait signaled
+  // event_ directly without going through XEvent::Set().
+  void SyncFromHostEventAfterDirectSignal();
+  CooperativePollResult TryCooperativePoll() override;
+  void BeginHostWait() override;
+  void EndHostWait() override;
 
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return event_.get(); }
@@ -76,6 +82,10 @@ class XEvent : public XObject {
 
  private:
   void RecordCreator();
+  // Synchronizes event_ to coop_state_.host_signaled when a non-fiber host
+  // waiter or Query/Save arrives after elided Set/Reset calls. Caller holds
+  // global_critical_region_.
+  void SyncHostEventLocked();
 
   bool manual_reset_ = false;
   uint32_t last_set_thread_ = 0;
@@ -97,6 +107,10 @@ class XEvent : public XObject {
   // Parked cooperative waiters, so Pulse knows one will consume a set.
   CooperativeWaiterFifo waiters_;
   std::atomic<uint32_t> pulse_epoch_{0};
+  // Count of non-fiber host threads (and WaitAll polls) currently using
+  // |event_|. When 0 under GuestScheduler, Set/Reset/Pulse elide event_
+  // syscalls and synchronize on demand in BeginHostWait().
+  std::atomic<uint32_t> host_waiter_count_{0};
 };
 
 }  // namespace kernel

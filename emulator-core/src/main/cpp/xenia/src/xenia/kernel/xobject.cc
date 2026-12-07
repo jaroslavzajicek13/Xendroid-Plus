@@ -556,45 +556,72 @@ X_STATUS XObject::WaitWithRemainingMs(uint32_t wait_reason,
       self->set_cooperative_wait_shape(XThread::CooperativeWaitKind::kSingle,
                                        &wait_handle_id, 1);
     }
-    X_STATUS status = CooperativeWait(
-        scheduler, self, kthread, this, alertable != 0, deadline_ms,
-        [&](bool parked) -> std::optional<X_STATUS> {
-          // Released by a pulse that already reset the host primitive.
-          if (cooperative_pulse_epoch() != entry_pulse_epoch) {
-            if (self) {
+  X_STATUS status = CooperativeWait(
+      scheduler, self, kthread, this, alertable != 0, deadline_ms,
+      [&](bool parked) -> std::optional<X_STATUS> {
+        // Released by a pulse that already reset the host primitive.
+        if (cooperative_pulse_epoch() != entry_pulse_epoch) {
+          if (self) {
+            self->BoostOnWake(priority_increment());
+          }
+          WaitCallback();
+          return AcquireStatus();
+        }
+        // Only the front-of-queue fiber may take a permit (no-op for events).
+        if (!CooperativeMayAcquire(self)) {
+          return std::nullopt;
+        }
+        const CooperativePollResult fast_poll = TryCooperativePoll();
+        if (fast_poll == CooperativePollResult::kAcquired) {
+          if (self && parked) {
+            self->BoostOnWake(priority_increment());
+          }
+          return AcquireStatus();
+        }
+        if (fast_poll == CooperativePollResult::kNotSignaled) {
+          return std::nullopt;
+        }
+        auto poll = xe::threading::Wait(wait_handle, alertable ? true : false,
+                                        std::chrono::milliseconds(0));
+        switch (poll) {
+          case xe::threading::WaitResult::kSuccess: {
+            if (self && parked) {
               self->BoostOnWake(priority_increment());
             }
             WaitCallback();
             return AcquireStatus();
           }
-          // Only the front-of-queue fiber may take a permit (no-op for events).
-          if (!CooperativeMayAcquire(self)) {
-            return std::nullopt;
-          }
-          auto poll = xe::threading::Wait(wait_handle, alertable ? true : false,
-                                          std::chrono::milliseconds(0));
-          switch (poll) {
-            case xe::threading::WaitResult::kSuccess: {
-              if (self && parked) {
-                self->BoostOnWake(priority_increment());
-              }
-              WaitCallback();
-              return AcquireStatus();
-            }
-            case xe::threading::WaitResult::kUserCallback:
-              return X_STATUS_USER_APC;
-            case xe::threading::WaitResult::kTimeout:
-              return std::nullopt;  // not signaled yet
-            default:
-            case xe::threading::WaitResult::kAbandoned:
-            case xe::threading::WaitResult::kFailed:
-              return X_STATUS_ABANDONED_WAIT_0;
-          }
-        },
-        interruptible);
+          case xe::threading::WaitResult::kUserCallback:
+            return X_STATUS_USER_APC;
+          case xe::threading::WaitResult::kTimeout:
+            return std::nullopt;  // not signaled yet
+          default:
+          case xe::threading::WaitResult::kAbandoned:
+          case xe::threading::WaitResult::kFailed:
+            return X_STATUS_ABANDONED_WAIT_0;
+        }
+      },
+      interruptible);
     LeaveCooperativeWait(self);
     return status;
   }
+
+  struct ScopedHostWait {
+    explicit ScopedHostWait(XObject* obj) : obj_(obj) {
+      if (obj_) {
+        obj_->BeginHostWait();
+      }
+    }
+    ~ScopedHostWait() {
+      if (obj_) {
+        obj_->EndHostWait();
+      }
+    }
+    ScopedHostWait(const ScopedHostWait&) = delete;
+    ScopedHostWait& operator=(const ScopedHostWait&) = delete;
+    XObject* obj_;
+  };
+  ScopedHostWait host_wait_guard(this);
 
   auto timeout_ms = (remaining_host_ms != UINT64_MAX)
                         ? std::chrono::milliseconds(remaining_host_ms)
@@ -708,6 +735,17 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
           if (!wait_object->CooperativeMayAcquire(self)) {
             return std::nullopt;
           }
+          const CooperativePollResult fast_poll =
+              wait_object->TryCooperativePoll();
+          if (fast_poll == CooperativePollResult::kAcquired) {
+            if (self && parked) {
+              self->BoostOnWake(wait_object->priority_increment());
+            }
+            return wait_object->AcquireStatus();
+          }
+          if (fast_poll == CooperativePollResult::kNotSignaled) {
+            return std::nullopt;
+          }
           auto poll = xe::threading::Wait(
               wait_object->GetWaitHandleForCurrentThread(0),
               alertable ? true : false, std::chrono::milliseconds(0));
@@ -733,6 +771,31 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
     return status;
   }
 
+  struct ScopedSignalAndWaitHostGuard {
+    ScopedSignalAndWaitHostGuard(XObject* s, XObject* w) : sig_(s), wait_(w) {
+      if (sig_) {
+        sig_->BeginHostWait();
+      }
+      if (wait_ && wait_ != sig_) {
+        wait_->BeginHostWait();
+      }
+    }
+    ~ScopedSignalAndWaitHostGuard() {
+      if (wait_ && wait_ != sig_) {
+        wait_->EndHostWait();
+      }
+      if (sig_) {
+        sig_->EndHostWait();
+      }
+    }
+    ScopedSignalAndWaitHostGuard(const ScopedSignalAndWaitHostGuard&) = delete;
+    ScopedSignalAndWaitHostGuard& operator=(
+        const ScopedSignalAndWaitHostGuard&) = delete;
+    XObject* sig_;
+    XObject* wait_;
+  };
+  ScopedSignalAndWaitHostGuard host_wait_guard(signal_object, wait_object);
+
   auto timeout_ms =
       opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
                         TimeoutTicksToMs(*opt_timeout)))
@@ -743,6 +806,9 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
       signal_object->GetWaitHandle(),
       wait_object->GetWaitHandleForCurrentThread(0), alertable ? true : false,
       timeout_ms);
+  if (signal_object->type() == Type::Event && GuestScheduler::enabled()) {
+    static_cast<XEvent*>(signal_object)->SyncFromHostEventAfterDirectSignal();
+  }
 
   switch (result) {
     case xe::threading::WaitResult::kSuccess:
@@ -876,31 +942,75 @@ X_STATUS XObject::WaitMultipleWithRemainingMs(
                            : X_STATUS(X_STATUS_ABANDONED_WAIT_0 + i);
               }
             }
-            auto r = xe::threading::WaitAny(wait_handles, count,
+            xe::threading::WaitHandle* host_handles[kMaxWaitHandles];
+            uint32_t host_orig_idx[kMaxWaitHandles];
+            uint32_t host_count = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+              const CooperativePollResult fast_poll =
+                  objects[i]->TryCooperativePoll();
+              if (fast_poll == CooperativePollResult::kAcquired) {
+                if (self && parked) {
+                  self->BoostOnWake(objects[i]->priority_increment());
+                }
+                X_STATUS status = objects[i]->AcquireStatus();
+                return status == X_STATUS_SUCCESS
+                           ? X_STATUS(i)
+                           : X_STATUS(X_STATUS_ABANDONED_WAIT_0 + i);
+              }
+              if (fast_poll == CooperativePollResult::kUseHostWait) {
+                host_handles[host_count] = wait_handles[i];
+                host_orig_idx[host_count] = i;
+                ++host_count;
+              }
+            }
+            if (host_count == 0) {
+              return std::nullopt;
+            }
+            auto r = xe::threading::WaitAny(host_handles, host_count,
                                             alertable ? true : false,
                                             std::chrono::milliseconds(0));
             switch (r.first) {
               case xe::threading::WaitResult::kSuccess: {
-                objects[r.second]->WaitCallback();
+                const uint32_t orig = host_orig_idx[r.second];
+                objects[orig]->WaitCallback();
                 if (self && parked) {
-                  self->BoostOnWake(objects[r.second]->priority_increment());
+                  self->BoostOnWake(objects[orig]->priority_increment());
                 }
-                X_STATUS status = objects[r.second]->AcquireStatus();
+                X_STATUS status = objects[orig]->AcquireStatus();
                 return status == X_STATUS_SUCCESS
-                           ? X_STATUS(r.second)
-                           : X_STATUS(X_STATUS_ABANDONED_WAIT_0 + r.second);
+                           ? X_STATUS(orig)
+                           : X_STATUS(X_STATUS_ABANDONED_WAIT_0 + orig);
               }
               case xe::threading::WaitResult::kUserCallback:
                 return X_STATUS_USER_APC;
               case xe::threading::WaitResult::kTimeout:
                 return std::nullopt;
               case xe::threading::WaitResult::kAbandoned:
-                return X_STATUS(X_STATUS_ABANDONED_WAIT_0 + r.second);
+                return X_STATUS(X_STATUS_ABANDONED_WAIT_0 +
+                                host_orig_idx[r.second]);
               default:
               case xe::threading::WaitResult::kFailed:
                 return X_STATUS_UNSUCCESSFUL;
             }
           }
+          struct ScopedMultiHostWait {
+            ScopedMultiHostWait(XObject** objs, uint32_t n)
+                : objs_(objs), n_(n) {
+              for (uint32_t i = 0; i < n_; ++i) {
+                objs_[i]->BeginHostWait();
+              }
+            }
+            ~ScopedMultiHostWait() {
+              for (uint32_t i = n_; i-- > 0;) {
+                objs_[i]->EndHostWait();
+              }
+            }
+            ScopedMultiHostWait(const ScopedMultiHostWait&) = delete;
+            ScopedMultiHostWait& operator=(const ScopedMultiHostWait&) = delete;
+            XObject** objs_;
+            uint32_t n_;
+          };
+          ScopedMultiHostWait wait_all_guard(objects, count);
           auto r = xe::threading::WaitAll(wait_handles, count,
                                           alertable ? true : false,
                                           std::chrono::milliseconds(0));
@@ -933,6 +1043,24 @@ X_STATUS XObject::WaitMultipleWithRemainingMs(
           }
         });
   }
+
+  struct ScopedHostWaitMulti {
+    ScopedHostWaitMulti(XObject** objs, uint32_t n) : objs_(objs), n_(n) {
+      for (uint32_t i = 0; i < n_; ++i) {
+        objs_[i]->BeginHostWait();
+      }
+    }
+    ~ScopedHostWaitMulti() {
+      for (uint32_t i = n_; i-- > 0;) {
+        objs_[i]->EndHostWait();
+      }
+    }
+    ScopedHostWaitMulti(const ScopedHostWaitMulti&) = delete;
+    ScopedHostWaitMulti& operator=(const ScopedHostWaitMulti&) = delete;
+    XObject** objs_;
+    uint32_t n_;
+  };
+  ScopedHostWaitMulti host_wait_guard(objects, count);
 
   auto timeout_ms = (remaining_host_ms != UINT64_MAX)
                         ? std::chrono::milliseconds(remaining_host_ms)
