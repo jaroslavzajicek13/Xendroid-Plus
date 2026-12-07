@@ -38,7 +38,10 @@ DECLARE_bool(texture_lookup_memo);
 DECLARE_bool(texture_partial_reload);
 DECLARE_bool(tiled_shared_memory);
 DECLARE_bool(vulkan_direct_host_resolve_depth_to_8888);
+DECLARE_bool(vulkan_direct_host_resolve_to_texture);
+DECLARE_bool(vulkan_in_pass_resolve);
 DECLARE_bool(vulkan_resolve_draw_barriers_at_resolve);
+DECLARE_bool(vulkan_resolve_to_texture);
 
 DEFINE_bool(
     vulkan_resolve_to_texture_serve, true,
@@ -1824,10 +1827,45 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
     if (dfn.vkCreateImageView(device, &view_create_info, nullptr,
                               &storage_view) == VK_SUCCESS) {
       if (resolve_dest_uint_format != VK_FORMAT_UNDEFINED) {
-        vulkan_texture->SetResolveDestStorageView(storage_view);
-        resolve_dest_textures_.emplace(key.base_page << 12, vulkan_texture);
+        const uint32_t array_layers =
+            (!is_3d && key.dimension == xenos::DataDimension::k2DOrStacked)
+                ? depth_or_array_size
+                : 1u;
+        std::vector<VkImageView> slice_views;
+        bool slices_ok = true;
+        if (array_layers > 1u) {
+          slice_views.reserve(array_layers - 1u);
+          for (uint32_t slice = 1u; slice < array_layers; ++slice) {
+            VkImageViewCreateInfo slice_view_info = view_create_info;
+            slice_view_info.subresourceRange.baseArrayLayer = slice;
+            slice_view_info.subresourceRange.layerCount = 1u;
+            VkImageView slice_view = VK_NULL_HANDLE;
+            if (dfn.vkCreateImageView(device, &slice_view_info, nullptr,
+                                      &slice_view) != VK_SUCCESS) {
+              slices_ok = false;
+              break;
+            }
+            slice_views.push_back(slice_view);
+          }
+        }
+        if (slices_ok) {
+          vulkan_texture->SetResolveDestStorageView(storage_view,
+                                                    std::move(slice_views));
+          resolve_dest_textures_.emplace(key.base_page << 12, vulkan_texture);
+        } else {
+          for (VkImageView slice_view : slice_views) {
+            dfn.vkDestroyImageView(device, slice_view, nullptr);
+          }
+          if (!load_to_image_storage) {
+            dfn.vkDestroyImageView(device, storage_view, nullptr);
+            storage_view = VK_NULL_HANDLE;
+          }
+          XELOGW(
+              "VulkanTextureCache: failed to create 2D array resolve-dest "
+              "slice storage views; this texture keeps the upload path");
+        }
       }
-      if (load_to_image_storage) {
+      if (load_to_image_storage && storage_view != VK_NULL_HANDLE) {
         vulkan_texture->SetLoadStorageView(storage_view, storage_uint_format);
       }
     } else {
@@ -1863,6 +1901,10 @@ VkImageView VulkanTextureCache::GetResolveDestStorageView(
       continue;
     }
     const TextureKey& key = texture->key();
+    if (key.dimension != xenos::DataDimension::k2DOrStacked ||
+        key.GetDepthOrArraySize() > 1u) {
+      continue;
+    }
     const uint32_t texture_size =
         std::max(texture->GetGuestBaseSize(), uint32_t(1));
     if (!resolve_opts::MatchesInPassResolveDestCandidate(
@@ -1928,6 +1970,9 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
   // 1D990000), then taking the closest preceding base.
   VulkanTexture* best = nullptr;
   uint32_t best_base = 0;
+  uint32_t best_base_delta = 0;
+  uint32_t best_slice = 0;
+  uint32_t best_array_layers = 1u;
   bool best_exact_format = false;
   for (const auto& pair : resolve_dest_textures_) {
     VulkanTexture* texture = pair.second;
@@ -1944,16 +1989,36 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
            key.format == xenos::TextureFormat::k_8_8_8_8))) {
       continue;
     }
+    const uint32_t array_layers =
+        key.dimension == xenos::DataDimension::k2DOrStacked
+            ? key.GetDepthOrArraySize()
+            : 1u;
+    uint32_t cand_slice = 0;
+    uint32_t cand_delta = base - pair.first;
+    if (array_layers > 1u) {
+      const uint32_t slice_bytes =
+          texture->guest_layout().base.array_slice_stride_bytes;
+      if (!resolve_opts::MatchResolveDest2DArraySlice(
+              cand_delta, slice_bytes, array_layers, cand_slice) ||
+          texture->resolve_dest_slice_storage_view(cand_slice) ==
+              VK_NULL_HANDLE) {
+        continue;
+      }
+      cand_delta = 0;
+    }
     if (resolve_opts::ShouldPreferComputeResolveDestCandidate(
             best != nullptr, best_base, best_exact_format, pair.first,
             exact_format)) {
       best = texture;
       best_base = pair.first;
+      best_base_delta = cand_delta;
+      best_slice = cand_slice;
+      best_array_layers = array_layers;
       best_exact_format = exact_format;
     }
   }
   if (base_delta_out) {
-    *base_delta_out = best ? base - best_base : 0;
+    *base_delta_out = best ? best_base_delta : 0;
   }
   if (!best) {
     return VK_NULL_HANDLE;
@@ -1965,9 +2030,11 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
     info_out->pitch = key.pitch;
     info_out->format = uint32_t(key.format);
     info_out->endian = uint32_t(key.endianness);
+    info_out->layer = best_slice;
+    info_out->array_layers = best_array_layers;
     info_out->texture = best;
   }
-  return best->resolve_dest_storage_view();
+  return best->resolve_dest_slice_storage_view(best_slice);
 }
 
 void VulkanTextureCache::BeginResolveDestComputeStore(
@@ -2027,6 +2094,7 @@ void VulkanTextureCache::BeginResolveStoreRangeWrite(
     uint32_t width, uint32_t height) {
   auto global_lock = global_critical_region::Acquire();
   resolve_store_in_flight_ = static_cast<VulkanTexture*>(info.texture);
+  resolve_store_layer_ = info.layer;
   resolve_store_x0_ = x0;
   resolve_store_y0_ = y0;
   resolve_store_width_ = width;
@@ -2042,24 +2110,18 @@ void VulkanTextureCache::EndResolveStoreRangeWrite() {
   }
   // The texels the resolve wrote to the memory are in the image too, so a
   // valid image stays valid. An invalid one is revalidated once stores have
-  // rewritten all of its rows, top to bottom (strips of one surface, or a
-  // single resolve of all of it) - with the watch armed from the first strip,
-  // so a write between strips resets the count.
-  const TextureKey& key = texture->key();
-  const uint32_t width = key.GetWidth(), height = key.GetHeight();
-  if (!texture->store_tracked_valid() && resolve_store_x0_ <= 0 &&
-      int64_t(resolve_store_x0_) + resolve_store_width_ >= int64_t(width) &&
-      resolve_store_y0_ <= int32_t(texture->store_covered_rows())) {
-    int64_t rows = int64_t(resolve_store_y0_) + resolve_store_height_;
-    if (rows > int64_t(texture->store_covered_rows())) {
-      texture->SetStoreCoveredRows(
-          uint32_t(std::min(rows, int64_t(UINT32_MAX))));
-    }
-    if (texture->store_covered_rows() >= height) {
-      texture->SetStoreTrackedValid(true);
-    }
+  // rewritten all of its rows (horizontal strips) or all of its columns
+  // (vertical strips, e.g. RoF 560x720 + 528x720 and AC1 4096x1024 shadow
+  // atlas), across every layer for promoted 2D arrays - with the watch armed
+  // from the first store so any intervening write resets both axes and all
+  // slices.
+  if (!texture->store_tracked_valid() &&
+      texture->RecordResolveStoreRect(resolve_store_layer_, resolve_store_x0_,
+                                      resolve_store_y0_, resolve_store_width_,
+                                      resolve_store_height_)) {
+    texture->SetStoreTrackedValid(true);
   }
-  if (texture->store_tracked_valid() || texture->store_covered_rows()) {
+  if (texture->store_tracked_valid() || texture->HasAnyStoreCoverage()) {
     ArmResolveStoreWatch(*texture);
   }
 }
@@ -2401,12 +2463,13 @@ bool VulkanTextureCache::ShouldPromoteToResolveDest(
     if (!key.tiled || key.packed_mips || key.mip_max_level) {
       continue;
     }
-    // One layer only: a stacked texture takes the rows of a plain 2D resolve
-    // as its layers in memory - Gears of War 3 resolves its color grading
-    // volume (16 layers of 16x16) as one 16x512 strip - but the store into the
-    // image, through a 2D view, reaches its first layer alone.
-    if (key.dimension != xenos::DataDimension::k2DOrStacked ||
-        key.GetDepthOrArraySize() > 1 || d.is_array) {
+    // Plain 2D textures and 2D arrays resolved slice-by-slice (not 3D/cube,
+    // not copy_dest_array). Rejects stacked volumes resolved as a single tall
+    // 2D strip (e.g. GoW3 16x16x16 resolved as 16x512).
+    if (!resolve_opts::CanPromoteResolveDestDimension(
+            key.dimension == xenos::DataDimension::k2DOrStacked,
+            key.GetDepthOrArraySize(), d.is_array != 0, d.y0, d.height,
+            key.GetHeight())) {
       continue;
     }
     if (d.endian >= 4 || uint32_t(key.endianness) != d.endian) {
@@ -2486,14 +2549,24 @@ VkFormat VulkanTextureCache::GetResolveDestUintFormat(
       break;
     case VK_FORMAT_R32G32_SFLOAT:
     case VK_FORMAT_R16G16B16A16_SFLOAT:
-      if (load_shader == kLoadShaderIndex64bpb) {
+    case VK_FORMAT_R16G16B16A16_SNORM:
+      if (resolve_opts::ShouldPromote64bppResolveDest(
+              load_shader == kLoadShaderIndex64bpb, false, false,
+              cvars::vulkan_direct_host_resolve_to_texture,
+              cvars::vulkan_in_pass_resolve &&
+                  cvars::vulkan_resolve_to_texture)) {
         resolve_dest_uint_format = VK_FORMAT_R32G32_UINT;
       }
       break;
-    // The other exception: unsigned k_10_11_11, whose expansion to 16 bits
-    // per component a variant of the full color direct resolve stores.
+    // 64bpp k_16_16_16_16 UNORM (BUG-15) and unsigned k_10_11_11 expanded to
+    // 16 bits per component by the full color direct resolve variant.
     case VK_FORMAT_R16G16B16A16_UNORM:
-      if (load_shader == kLoadShaderIndexR11G11B10ToRGBA16) {
+      if (resolve_opts::ShouldPromote64bppResolveDest(
+              load_shader == kLoadShaderIndex64bpb,
+              load_shader == kLoadShaderIndexR11G11B10ToRGBA16, true,
+              cvars::vulkan_direct_host_resolve_to_texture,
+              cvars::vulkan_in_pass_resolve &&
+                  cvars::vulkan_resolve_to_texture)) {
         resolve_dest_uint_format = VK_FORMAT_R32G32_UINT;
       }
       break;
@@ -3754,6 +3827,12 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
     }
     in_hazard_tracking_list_ = false;
   }
+  for (VkImageView slice_view : resolve_dest_slice_views_) {
+    if (slice_view != VK_NULL_HANDLE) {
+      dfn.vkDestroyImageView(device, slice_view, nullptr);
+    }
+  }
+  resolve_dest_slice_views_.clear();
   if (resolve_dest_storage_view_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, resolve_dest_storage_view_, nullptr);
     auto& mutable_cache = const_cast<VulkanTextureCache&>(vulkan_texture_cache);

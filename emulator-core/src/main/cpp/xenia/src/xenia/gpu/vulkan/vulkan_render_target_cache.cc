@@ -887,6 +887,25 @@ const VulkanRenderTargetCache::DirectHostResolveShaderCode
                   resolve_host_color_full_32bpp_4xmsaa_2x2_tex_r11g11b10_cs),
               XE_DHR_SHADER(
                   resolve_host_color_full_32bpp_4xmsaa_2x2_tex_r11g11b10_cs)}},
+            // Fast 64bpp color (4 pixels per thread, rg32ui).
+            {{XE_DHR_SHADER(resolve_host_color_64bpp_1xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_uint_64bpp_1xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_64bpp_2xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_uint_64bpp_2xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_64bpp_4xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_uint_64bpp_4xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_64bpp_4xmsaa_2x2_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_uint_64bpp_4xmsaa_2x2_tex_cs)}},
+            // Full color to 64bpp (4 pixels per thread, rg32ui).
+            {{XE_DHR_SHADER(resolve_host_color_full_64bpp_1xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_full_uint_64bpp_1xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_full_64bpp_2xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_full_uint_64bpp_2xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_full_64bpp_4xmsaa_tex_cs),
+              XE_DHR_SHADER(resolve_host_color_full_uint_64bpp_4xmsaa_tex_cs)},
+             {XE_DHR_SHADER(resolve_host_color_full_64bpp_4xmsaa_2x2_tex_cs),
+              XE_DHR_SHADER(
+                  resolve_host_color_full_uint_64bpp_4xmsaa_2x2_tex_cs)}},
 };
 
 const VulkanRenderTargetCache::DirectHostResolveShaderCode
@@ -3860,7 +3879,8 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
   if (cvars::vulkan_direct_host_resolve_to_texture &&
       (IsDrawResolutionScaled() ||
        (copy_shader_is_full_color &&
-        copy_shader != draw_util::ResolveCopyShaderIndex::kFull32bpp))) {
+        copy_shader != draw_util::ResolveCopyShaderIndex::kFull32bpp &&
+        copy_shader != draw_util::ResolveCopyShaderIndex::kFull64bpp))) {
     texture_refusal = "resolution scale or copy shader";
   } else if (cvars::vulkan_direct_host_resolve_to_texture) {
     // Only a texture reading the memory as the resolve writes it: same pitch,
@@ -3889,11 +3909,20 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
           int32_t(resolve_info.copy_dest_x0) + texture_delta_x;
       const int32_t origin_y =
           int32_t(resolve_info.copy_dest_y0) + texture_delta_y;
+      const uint32_t resolve_height =
+          uint32_t(resolve_info.height_div_8)
+          << xenos::kResolveAlignmentPixelsLog2;
       if (origin_x < 0 || origin_y < 0 ||
           uint32_t(origin_x) >= texture_info.width ||
           uint32_t(origin_y) >= texture_info.height) {
         texture_view = VK_NULL_HANDLE;
         texture_refusal = "outside the texture";
+      } else if (texture_info.array_layers > 1u &&
+                 (resolve_info.copy_dest_info.copy_dest_array ||
+                  uint64_t(origin_y) + uint64_t(resolve_height) >
+                      uint64_t(texture_info.height))) {
+        texture_view = VK_NULL_HANDLE;
+        texture_refusal = "multi-slice or array-tiled resolve";
       } else if (resolve_is_depth && xenos::TextureFormat(texture_info.format) ==
                                          xenos::TextureFormat::k_24_8_FLOAT) {
         texture_depth_flags = kDirectHostResolveDepthFlagTextureFloat24;
@@ -4110,9 +4139,20 @@ bool VulkanRenderTargetCache::TryDirectHostResolveCopy(
     source.is_64bpp = is_64bpp;
     source.is_depth = resolve_is_depth;
     source.source_is_uint = source_is_uint;
-    if (texture_view != VK_NULL_HANDLE && !is_64bpp) {
-      if (xenos::TextureFormat(texture_info.format) ==
-          xenos::TextureFormat::k_10_11_11) {
+    if (texture_view != VK_NULL_HANDLE) {
+      const bool dest_is_64bpp =
+          !resolve_is_depth &&
+          (copy_shader_is_full_color
+               ? (copy_shader == draw_util::ResolveCopyShaderIndex::kFull64bpp)
+               : is_64bpp);
+      if (dest_is_64bpp) {
+        source.texture_pipeline = GetDirectHostResolveTexturePipeline(
+            copy_shader_is_full_color
+                ? DirectHostResolveTextureKind::kFullColor64bpp
+                : DirectHostResolveTextureKind::kFastColor64bpp,
+            source_msaa, source_is_uint, source_is_2x2);
+      } else if (xenos::TextureFormat(texture_info.format) ==
+                 xenos::TextureFormat::k_10_11_11) {
         // The texture holds the 16-bit-per-component expansion of the packed
         // pixels: only the full color variant expanding them may store into
         // it (none otherwise, so the texture is uploaded).

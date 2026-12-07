@@ -1123,8 +1123,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     // Full color into a k_10_11_11 texture, storing the expansion to 16 bits
     // per component its upload makes (float sources only).
     kFullColor32bppR11G11B10,
+    // BUG-15: 64bpp fast and full color resolves storing directly into the
+    // R32G32_UINT (rg32ui) alias of 64bpp destination textures.
+    kFastColor64bpp,
+    kFullColor64bpp,
   };
-  static constexpr size_t kDirectHostResolveTextureKindCount = 4;
+  static constexpr size_t kDirectHostResolveTextureKindCount = 6;
   static const DirectHostResolveShaderCode kDirectHostResolveTextureShaders
       [kDirectHostResolveTextureKindCount][kDirectHostResolveMsaaCount]
       [kDirectHostResolveSourceUintCount];

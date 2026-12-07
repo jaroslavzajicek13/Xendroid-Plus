@@ -225,86 +225,96 @@ inline bool EvaluateResolveDestsCoverSurface(
     uint32_t begin;
     uint32_t end;
   };
-  Span spans[kHistory];
-  size_t span_count = 0;
+  struct SpanList {
+    Span items[kHistory];
+    size_t count = 0;
 
-  auto insert_span = [&](uint32_t begin, uint32_t end) -> bool {
-    if (begin >= end) {
+    void Clear() { count = 0; }
+
+    bool Insert(uint32_t begin, uint32_t end) {
+      if (begin >= end) {
+        return true;
+      }
+      size_t i = 0;
+      while (i < count && items[i].end < begin) {
+        ++i;
+      }
+      uint32_t merged_begin = begin;
+      uint32_t merged_end = end;
+      size_t k = i;
+      while (k < count && items[k].begin <= merged_end) {
+        merged_begin = std::min(merged_begin, items[k].begin);
+        merged_end = std::max(merged_end, items[k].end);
+        ++k;
+      }
+      if (k > i) {
+        items[i] = {merged_begin, merged_end};
+        const size_t removed = k - i - 1;
+        if (removed > 0) {
+          for (size_t j = i + 1; j + removed < count; ++j) {
+            items[j] = items[j + removed];
+          }
+          count -= removed;
+        }
+        return true;
+      }
+      if (count >= kHistory) {
+        return false;
+      }
+      for (size_t j = count; j > i; --j) {
+        items[j] = items[j - 1];
+      }
+      items[i] = {begin, end};
+      ++count;
       return true;
     }
-    size_t i = 0;
-    while (i < span_count && spans[i].end < begin) {
-      ++i;
-    }
-    uint32_t merged_begin = begin;
-    uint32_t merged_end = end;
-    size_t k = i;
-    while (k < span_count && spans[k].begin <= merged_end) {
-      merged_begin = std::min(merged_begin, spans[k].begin);
-      merged_end = std::max(merged_end, spans[k].end);
-      ++k;
-    }
-    if (k > i) {
-      spans[i] = {merged_begin, merged_end};
-      const size_t removed = k - i - 1;
-      if (removed > 0) {
-        for (size_t j = i + 1; j + removed < span_count; ++j) {
-          spans[j] = spans[j + removed];
-        }
-        span_count -= removed;
-      }
-      return true;
-    }
-    if (span_count >= kHistory) {
-      return false;
-    }
-    for (size_t j = span_count; j > i; --j) {
-      spans[j] = spans[j - 1];
-    }
-    spans[i] = {begin, end};
-    ++span_count;
-    return true;
-  };
 
-  auto subtract_span = [&](uint32_t cut_begin, uint32_t cut_end) {
-    if (cut_begin >= cut_end || !span_count) {
-      return;
-    }
-    size_t i = 0;
-    while (i < span_count) {
-      if (spans[i].end <= cut_begin) {
-        ++i;
-        continue;
+    void Subtract(uint32_t cut_begin, uint32_t cut_end) {
+      if (cut_begin >= cut_end || !count) {
+        return;
       }
-      if (spans[i].begin >= cut_end) {
-        break;
-      }
-      if (cut_begin <= spans[i].begin && cut_end >= spans[i].end) {
-        for (size_t j = i; j + 1 < span_count; ++j) {
-          spans[j] = spans[j + 1];
+      size_t i = 0;
+      while (i < count) {
+        if (items[i].end <= cut_begin) {
+          ++i;
+          continue;
         }
-        --span_count;
-      } else if (cut_begin <= spans[i].begin) {
-        spans[i].begin = cut_end;
-        break;
-      } else if (cut_end >= spans[i].end) {
-        spans[i].end = cut_begin;
-        ++i;
-      } else {
-        if (span_count >= kHistory) {
-          span_count = 0;
+        if (items[i].begin >= cut_end) {
           break;
         }
-        for (size_t j = span_count; j > i + 1; --j) {
-          spans[j] = spans[j - 1];
+        if (cut_begin <= items[i].begin && cut_end >= items[i].end) {
+          for (size_t j = i; j + 1 < count; ++j) {
+            items[j] = items[j + 1];
+          }
+          --count;
+        } else if (cut_begin <= items[i].begin) {
+          items[i].begin = cut_end;
+          break;
+        } else if (cut_end >= items[i].end) {
+          items[i].end = cut_begin;
+          ++i;
+        } else {
+          if (count >= kHistory) {
+            count = 0;
+            break;
+          }
+          for (size_t j = count; j > i + 1; --j) {
+            items[j] = items[j - 1];
+          }
+          items[i + 1] = {cut_end, items[i].end};
+          items[i].end = cut_begin;
+          ++count;
+          break;
         }
-        spans[i + 1] = {cut_end, spans[i].end};
-        spans[i].end = cut_begin;
-        ++span_count;
-        break;
       }
     }
+
+    bool Covers(uint32_t extent) const {
+      return count == 1u && items[0].begin == 0u && items[0].end == extent;
+    }
   };
+  SpanList row_spans;
+  SpanList col_spans;
 
   const uint64_t surf_begin = uint64_t(base);
   const uint64_t surf_end = surf_begin + uint64_t(size_bytes);
@@ -334,38 +344,55 @@ inline bool EvaluateResolveDestsCoverSurface(
         !d.is_array && d.base_format == base_format && d.endian < 4u &&
         d.endian == endian;
     if (d.wrote_texture != 0u && matches_surface) {
-      if (static_cast<int32_t>(d.y0) < 0) {
+      if (static_cast<int32_t>(d.x0) < 0 || static_cast<int32_t>(d.y0) < 0) {
         continue;
       }
-      if (d.x0 == 0u && d.width >= width) {
-        const uint32_t s_begin = std::min(d.y0, height);
-        const uint32_t s_end = uint32_t(std::min<uint64_t>(
+      const bool full_width = (d.x0 == 0u && d.width >= width);
+      const bool full_height = (d.y0 == 0u && d.height >= height);
+      if (full_width) {
+        const uint32_t r_begin = std::min(d.y0, height);
+        const uint32_t r_end = uint32_t(std::min<uint64_t>(
             uint64_t(d.y0) + uint64_t(d.height), uint64_t(height)));
-        if (!insert_span(s_begin, s_end)) {
-          return false;
+        if (!row_spans.Insert(r_begin, r_end)) {
+          row_spans.Clear();
         }
-      } else if (d.base != base) {
-        // A partial-width strip at a shifted base could have targeted a
-        // distinct promoted texture overlapping this surface.
-        span_count = 0;
+      }
+      if (full_height && (d.base == base || d.x0 > 0u || full_width)) {
+        const uint32_t c_begin = std::min(d.x0, width);
+        const uint32_t c_end = uint32_t(std::min<uint64_t>(
+            uint64_t(d.x0) + uint64_t(d.width), uint64_t(width)));
+        if (!col_spans.Insert(c_begin, c_end)) {
+          col_spans.Clear();
+        }
+      } else if (!full_width && d.base != base) {
+        // A partial strip/column at a shifted base (with x0 == 0 for columns)
+        // could have targeted a distinct promoted texture overlapping this
+        // surface.
+        row_spans.Clear();
+        col_spans.Clear();
       }
     } else {
       // Any later overlapping resolve that did not store into this texture
       // invalidates the previously recorded coverage. Only a same-base,
-      // structurally matching resolve has reliable row coordinates (refused
-      // strips leave dest_delta_y == 0).
+      // structurally matching resolve has reliable texel coordinates (refused
+      // strips leave dest_delta_x/y == 0).
       if (!matches_surface || d.base != base ||
-          static_cast<int32_t>(d.y0) < 0) {
-        span_count = 0;
+          static_cast<int32_t>(d.x0) < 0 || static_cast<int32_t>(d.y0) < 0) {
+        row_spans.Clear();
+        col_spans.Clear();
       } else {
-        const uint32_t s_begin = std::min(d.y0, height);
-        const uint32_t s_end = uint32_t(std::min<uint64_t>(
+        const uint32_t r_begin = std::min(d.y0, height);
+        const uint32_t r_end = uint32_t(std::min<uint64_t>(
             uint64_t(d.y0) + uint64_t(d.height), uint64_t(height)));
-        subtract_span(s_begin, s_end);
+        row_spans.Subtract(r_begin, r_end);
+        const uint32_t c_begin = std::min(d.x0, width);
+        const uint32_t c_end = uint32_t(std::min<uint64_t>(
+            uint64_t(d.x0) + uint64_t(d.width), uint64_t(width)));
+        col_spans.Subtract(c_begin, c_end);
       }
     }
   }
-  return span_count == 1u && spans[0].begin == 0u && spans[0].end == height;
+  return row_spans.Covers(height) || col_spans.Covers(width);
 }
 
 // BUG-04: Strict pitch / base-format / endian candidate filtering mirroring
@@ -539,6 +566,173 @@ constexpr bool ShouldPreferComputeResolveDestCandidate(
     return cand_exact_format;
   }
   return cand_base > best_base;
+}
+
+// BUG-15: 64bpp resolve-dest promotion gating. Allows promoting 64bpp uint
+// aliases (R32G32_UINT) when a store path that can actually write 64bpp is
+// enabled (direct host compute 64bpp store or in-pass resolve to texture),
+// avoiding asymmetric loss of UBWC/AFBC when neither path is active.
+constexpr bool ShouldPromote64bppResolveDest(
+    bool is_64bpb_load_shader, bool is_r11g11b10_load_shader,
+    bool is_rgba16_unorm, bool direct_host_64bpp_store_enabled,
+    bool in_pass_64bpp_store_enabled) {
+  if (is_rgba16_unorm && is_r11g11b10_load_shader) {
+    return direct_host_64bpp_store_enabled;
+  }
+  if (!is_64bpb_load_shader) {
+    return false;
+  }
+  return direct_host_64bpp_store_enabled || in_pass_64bpp_store_enabled;
+}
+
+// BUG-15: Bounded merged-interval coverage tracker for EndResolveStoreRangeWrite.
+// Handles both monotonic top-to-bottom / left-to-right strips (RoF 560x720 +
+// 528x720) and out-of-order cascades (AC1 4096x1024 4x1024x1024 shadow atlas).
+template <size_t kMaxSpans = 8>
+struct StoreAxisCoverage {
+  struct Span {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+  };
+  Span spans[kMaxSpans]{};
+  uint32_t count = 0;
+
+  constexpr void Clear() { count = 0; }
+  constexpr bool Any() const { return count > 0u; }
+
+  constexpr uint32_t CoveredPrefix() const {
+    return (count > 0u && spans[0].begin == 0u) ? spans[0].end : 0u;
+  }
+
+  constexpr bool IsFullyCovered(uint32_t extent) const {
+    return extent > 0u && count == 1u && spans[0].begin == 0u &&
+           spans[0].end >= extent;
+  }
+
+  constexpr bool Insert(int32_t origin, uint32_t length, uint32_t limit) {
+    if (!length || !limit) {
+      return false;
+    }
+    const int64_t raw_end = int64_t(origin) + int64_t(length);
+    if (raw_end <= 0 || int64_t(origin) >= int64_t(limit)) {
+      return false;
+    }
+    const uint32_t begin = origin <= 0 ? 0u : uint32_t(origin);
+    const uint32_t end =
+        uint32_t(std::min<int64_t>(raw_end, int64_t(limit)));
+    if (begin >= end) {
+      return false;
+    }
+    uint32_t i = 0;
+    while (i < count && spans[i].end < begin) {
+      ++i;
+    }
+    uint32_t merged_begin = begin;
+    uint32_t merged_end = end;
+    uint32_t k = i;
+    while (k < count && spans[k].begin <= merged_end) {
+      merged_begin = std::min(merged_begin, spans[k].begin);
+      merged_end = std::max(merged_end, spans[k].end);
+      ++k;
+    }
+    if (k > i) {
+      spans[i] = {merged_begin, merged_end};
+      const uint32_t removed = k - i - 1u;
+      if (removed > 0u) {
+        for (uint32_t j = i + 1u; j + removed < count; ++j) {
+          spans[j] = spans[j + removed];
+        }
+        count -= removed;
+      }
+      return true;
+    }
+    if (count >= kMaxSpans) {
+      return false;
+    }
+    for (uint32_t j = count; j > i; --j) {
+      spans[j] = spans[j - 1u];
+    }
+    spans[i] = {begin, end};
+    ++count;
+    return true;
+  }
+};
+
+struct StoreRectCoverage {
+  StoreAxisCoverage<8> rows{};
+  StoreAxisCoverage<8> cols{};
+
+  constexpr void Clear() {
+    rows.Clear();
+    cols.Clear();
+  }
+
+  constexpr bool Any() const { return rows.Any() || cols.Any(); }
+
+  constexpr bool IsFullyCovered(uint32_t tex_width, uint32_t tex_height) const {
+    return rows.IsFullyCovered(tex_height) || cols.IsFullyCovered(tex_width);
+  }
+
+  // Records a stored rectangle into full-width row spans and/or full-height
+  // column spans. Returns true if the texture slice is now fully covered.
+  constexpr bool RecordRect(int32_t x0, int32_t y0, uint32_t rect_width,
+                            uint32_t rect_height, uint32_t tex_width,
+                            uint32_t tex_height) {
+    if (!rect_width || !rect_height || !tex_width || !tex_height) {
+      return false;
+    }
+    if (x0 <= 0 && int64_t(x0) + int64_t(rect_width) >= int64_t(tex_width)) {
+      rows.Insert(y0, rect_height, tex_height);
+    }
+    if (y0 <= 0 && int64_t(y0) + int64_t(rect_height) >= int64_t(tex_height)) {
+      cols.Insert(x0, rect_width, tex_width);
+    }
+    return IsFullyCovered(tex_width, tex_height);
+  }
+};
+
+// BUG-15: 2D array (k2DOrStacked, not 3D/cube) shadow map slice promotion and
+// exact base_delta == slice * slice_bytes matching (RoF 1024x1024 x 2).
+// Rejects GoW3-style multi-slice stacked resolves (e.g. 16x512 into 16x16 x 16)
+// by requiring resolve_y0 + resolve_height <= tex_height and !resolve_is_array.
+constexpr uint32_t kMaxPromotedResolveDestArrayLayers = 32u;
+
+constexpr bool CanPromoteResolveDestDimension(bool is_2d_or_stacked,
+                                              uint32_t array_layers,
+                                              bool resolve_is_array,
+                                              uint32_t resolve_y0,
+                                              uint32_t resolve_height,
+                                              uint32_t tex_height) {
+  if (!is_2d_or_stacked || resolve_is_array || array_layers == 0u) {
+    return false;
+  }
+  if (array_layers == 1u) {
+    return true;
+  }
+  if (array_layers > kMaxPromotedResolveDestArrayLayers || tex_height == 0u) {
+    return false;
+  }
+  return uint64_t(resolve_y0) + uint64_t(resolve_height) <=
+         uint64_t(tex_height);
+}
+
+constexpr bool MatchResolveDest2DArraySlice(uint32_t base_delta,
+                                            uint32_t slice_bytes,
+                                            uint32_t array_layers,
+                                            uint32_t& slice_out) {
+  slice_out = 0u;
+  if (array_layers <= 1u || slice_bytes == 0u) {
+    return false;
+  }
+  if ((base_delta % slice_bytes) != 0u) {
+    return false;
+  }
+  const uint32_t slice = base_delta / slice_bytes;
+  if (slice >= array_layers) {
+    return false;
+  }
+  slice_out = slice;
+  return true;
 }
 
 }  // namespace resolve_opts

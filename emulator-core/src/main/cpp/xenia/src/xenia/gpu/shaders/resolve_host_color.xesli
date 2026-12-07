@@ -1169,6 +1169,21 @@ void XeResolveHostColorFullMain(
                        packed_01, packed_23);
     XeResolveHostColorApplyHalfPixelOffset64(resolve_info, pixel_index,
                                              packed_01, packed_23);
+    #if XE_RESOLVE_HOST_TEXTURE
+      #if !XE_RESOLVE_HOST_TEXTURE_64BPP
+        #error 64bpp full color resolves into textures require XE_RESOLVE_HOST_TEXTURE_64BPP.
+      #endif
+      XeResolveHostTextureStore4_64bpp(
+          int2_xe(int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_x)),
+                  int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_y))),
+          pixel_index, packed_01, packed_23);
+      if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+           XE_RESOLVE_HOST_COLOR_FLAG_TEXTURE_ONLY) != 0u) {
+        return;
+      }
+    #endif
     uint dest_address = XeResolveDestPixelAddress(resolve_info, pixel_index,
                                                   3u);
     byte_buffer_align16_store16_xe(
@@ -1350,6 +1365,21 @@ void XeResolveHostColorMain(
     XeResolveHostColorApplyHalfPixelOffset64(resolve_info, pixel_index,
                                              pixels_01, pixels_23);
     XeResolveSwap4PixelsRedBlue64bpp(resolve_info, pixels_01, pixels_23);
+    #if XE_RESOLVE_HOST_TEXTURE
+      #if !XE_RESOLVE_HOST_TEXTURE_64BPP
+        #error 64bpp fast color resolves into textures require XE_RESOLVE_HOST_TEXTURE_64BPP.
+      #endif
+      XeResolveHostTextureStore4_64bpp(
+          int2_xe(int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_x)),
+                  int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_y))),
+          pixel_index, pixels_01, pixels_23);
+      if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+           XE_RESOLVE_HOST_COLOR_FLAG_TEXTURE_ONLY) != 0u) {
+        return;
+      }
+    #endif
     uint dest_address = XeResolveDestPixelAddress(resolve_info, pixel_index,
                                                   3u);
     byte_buffer_align16_store16_xe(

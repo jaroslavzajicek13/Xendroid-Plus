@@ -67,6 +67,7 @@ class VulkanTextureCache final : public TextureCache {
   // pass (BUG-02).
   struct ResolveDestTextureInfo {
     uint32_t width = 0, height = 0, pitch = 0, format = 0, endian = 0;
+    uint32_t layer = 0, array_layers = 1;
     // The texture itself, for the calls below (opaque to the caller).
     void* texture = nullptr;
   };
@@ -182,6 +183,7 @@ class VulkanTextureCache final : public TextureCache {
   // store_tracked_valid): the texture a direct host resolve stored into, while
   // its write to the memory is being marked, and the rectangle it stored.
   VulkanTexture* resolve_store_in_flight_ = nullptr;
+  uint32_t resolve_store_layer_ = 0;
   int32_t resolve_store_x0_ = 0, resolve_store_y0_ = 0;
   uint32_t resolve_store_width_ = 0, resolve_store_height_ = 0;
   // Watches the base level memory of a texture for writes other than its own
@@ -546,6 +548,10 @@ class VulkanTextureCache final : public TextureCache {
 
    private:
     VkImageView resolve_dest_storage_view_ = VK_NULL_HANDLE;
+    // BUG-15: Per-slice 2D uint storage views for promoted k2DOrStacked array
+    // textures (layers 1..array_layers-1; layer 0 is resolve_dest_storage_view_).
+    // Destroyed in ~VulkanTexture().
+    std::vector<VkImageView> resolve_dest_slice_views_;
     // R32_UINT alias of the base level for texture loads straight into the
     // image (vulkan_texture_load_to_image); may be resolve_dest_storage_view_.
     VkImageView load_storage_view_ = VK_NULL_HANDLE;
@@ -566,9 +572,12 @@ class VulkanTextureCache final : public TextureCache {
     // store_watch_handle_, as the base watch is gone once outdated). Accessed
     // with the global critical region held.
     bool store_tracked_valid_ = false;
-    // Rows [0, store_covered_rows_) rewritten by stores since the image became
-    // invalid; revalidates it once they reach the height.
-    uint32_t store_covered_rows_ = 0;
+    // BUG-15: Full-width row and full-height column spans rewritten by stores
+    // since the image became invalid (single-layer textures use inline
+    // store_coverage_; 2D arrays also track per-slice coverage and revalidate
+    // only once every slice is covered).
+    resolve_opts::StoreRectCoverage store_coverage_{};
+    std::vector<resolve_opts::StoreRectCoverage> store_slice_coverage_;
     SharedMemory::WatchHandle store_watch_handle_ = nullptr;
     // vulkan_resolve_dest_diag: what last made the image invalid
     // (StoreInvalidation), and with a resolve storing into another texture
@@ -593,8 +602,19 @@ class VulkanTextureCache final : public TextureCache {
     VkImageView resolve_dest_storage_view() const {
       return resolve_dest_storage_view_;
     }
-    void SetResolveDestStorageView(VkImageView view) {
+    VkImageView resolve_dest_slice_storage_view(uint32_t slice) const {
+      if (slice == 0u) {
+        return resolve_dest_storage_view_;
+      }
+      const size_t idx = size_t(slice - 1u);
+      return idx < resolve_dest_slice_views_.size()
+                 ? resolve_dest_slice_views_[idx]
+                 : VK_NULL_HANDLE;
+    }
+    void SetResolveDestStorageView(
+        VkImageView view, std::vector<VkImageView> slice_views = {}) {
       resolve_dest_storage_view_ = view;
+      resolve_dest_slice_views_ = std::move(slice_views);
     }
     VkImageView load_storage_view() const { return load_storage_view_; }
     void SetLoadStorageView(VkImageView view, VkFormat format) {
@@ -647,11 +667,66 @@ class VulkanTextureCache final : public TextureCache {
     void SetStoreTrackedValid(bool valid) {
       store_tracked_valid_ = valid;
       if (!valid) {
-        store_covered_rows_ = 0;
+        store_coverage_.Clear();
+        for (auto& slice_cov : store_slice_coverage_) {
+          slice_cov.Clear();
+        }
+      } else {
+        store_slice_coverage_.clear();
       }
     }
-    uint32_t store_covered_rows() const { return store_covered_rows_; }
-    void SetStoreCoveredRows(uint32_t rows) { store_covered_rows_ = rows; }
+    uint32_t store_covered_rows() const {
+      return store_coverage_.rows.CoveredPrefix();
+    }
+    uint32_t store_covered_cols() const {
+      return store_coverage_.cols.CoveredPrefix();
+    }
+    bool HasAnyStoreCoverage() const {
+      if (store_coverage_.Any()) {
+        return true;
+      }
+      for (const auto& slice_cov : store_slice_coverage_) {
+        if (slice_cov.Any()) {
+          return true;
+        }
+      }
+      return false;
+    }
+    bool RecordResolveStoreRect(uint32_t layer, int32_t x0, int32_t y0,
+                                uint32_t rect_width, uint32_t rect_height) {
+      const TextureKey& texture_key = key();
+      const uint32_t tex_width = texture_key.GetWidth();
+      const uint32_t tex_height = texture_key.GetHeight();
+      const uint32_t array_layers =
+          texture_key.dimension == xenos::DataDimension::k2DOrStacked
+              ? texture_key.GetDepthOrArraySize()
+              : 1u;
+      if (array_layers <= 1u) {
+        if (layer != 0u) {
+          return false;
+        }
+        return store_coverage_.RecordRect(x0, y0, rect_width, rect_height,
+                                          tex_width, tex_height);
+      }
+      if (layer >= array_layers) {
+        return false;
+      }
+      if (store_slice_coverage_.size() != array_layers) {
+        store_slice_coverage_.assign(array_layers,
+                                     resolve_opts::StoreRectCoverage{});
+      }
+      store_slice_coverage_[layer].RecordRect(x0, y0, rect_width, rect_height,
+                                              tex_width, tex_height);
+      if (layer == 0u) {
+        store_coverage_ = store_slice_coverage_[0];
+      }
+      for (const auto& slice_cov : store_slice_coverage_) {
+        if (!slice_cov.IsFullyCovered(tex_width, tex_height)) {
+          return false;
+        }
+      }
+      return true;
+    }
     uint32_t store_invalidation() const { return store_invalidation_; }
     uint32_t store_invalidation_other_base() const {
       return store_invalidation_other_base_;

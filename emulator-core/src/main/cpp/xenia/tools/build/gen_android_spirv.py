@@ -180,6 +180,16 @@ def direct_host_resolve_variants():
                              "resolve_host_color_full_entry.xesli",
                              ["XE_RESOLVE_HOST_COLOR_FULL_DEST_BPP=32"] +
                              color_defines))
+            variants.append((f"resolve_host_color{uint}_64bpp_{msaa}xmsaa_tex_cs",
+                             "resolve_host_color_entry.xesli",
+                             ["XE_RESOLVE_HOST_COLOR_BPP=64",
+                              "XE_RESOLVE_HOST_TEXTURE_64BPP=1"] +
+                             color_defines))
+            variants.append((f"resolve_host_color_full{uint}_64bpp_{msaa}xmsaa_tex_cs",
+                             "resolve_host_color_full_entry.xesli",
+                             ["XE_RESOLVE_HOST_COLOR_FULL_DEST_BPP=64",
+                              "XE_RESOLVE_HOST_TEXTURE_64BPP=1"] +
+                             color_defines))
             if msaa == 4:
                 variants.append(
                     (f"resolve_host_color{uint}_32bpp_4xmsaa_2x2_4px_tex_cs",
@@ -191,6 +201,18 @@ def direct_host_resolve_variants():
                     (f"resolve_host_color_full{uint}_32bpp_4xmsaa_2x2_tex_cs",
                      "resolve_host_color_full_entry.xesli",
                      ["XE_RESOLVE_HOST_COLOR_FULL_DEST_BPP=32",
+                      "XE_RESOLVE_HOST_COLOR_SOURCE_2X2=1"] + color_defines))
+                variants.append(
+                    (f"resolve_host_color{uint}_64bpp_4xmsaa_2x2_tex_cs",
+                     "resolve_host_color_entry.xesli",
+                     ["XE_RESOLVE_HOST_COLOR_BPP=64",
+                      "XE_RESOLVE_HOST_TEXTURE_64BPP=1",
+                      "XE_RESOLVE_HOST_COLOR_SOURCE_2X2=1"] + color_defines))
+                variants.append(
+                    (f"resolve_host_color_full{uint}_64bpp_4xmsaa_2x2_tex_cs",
+                     "resolve_host_color_full_entry.xesli",
+                     ["XE_RESOLVE_HOST_COLOR_FULL_DEST_BPP=64",
+                      "XE_RESOLVE_HOST_TEXTURE_64BPP=1",
                       "XE_RESOLVE_HOST_COLOR_SOURCE_2X2=1"] + color_defines))
         variants.append((f"resolve_host_depth_32bpp_{msaa}xmsaa_4px_tex_cs",
                          "resolve_host_depth_entry.xesli",
