@@ -11032,13 +11032,16 @@ bool VulkanCommandProcessor::IssueCopy() {
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
-      // Arm read-watching down to min(uma_unread_min_bytes, 64 KB) so CPU-read
-      // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps) are
-      // detected and synced, while unread skipping and force_reseed gating stay
-      // strictly at written_length >= uma_unread_min_bytes (256 KB default) so
-      // < 256 KB targets (e.g. Forza Horizon 16 KB decal tiles and NFS:MW
-      // auto-exposure) never unread-skip or trigger wasted synchronous
-      // force_reseed pipeline drains.
+      // Arm read-watching, periodic probe demotion, force_reseed tracking, and
+      // proven-unread skipping down to min(uma_unread_min_bytes, 64 KB) so
+      // CPU-read scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5
+      // lightmaps, Fable II R22 216 KB) are detected, protected across
+      // aspect/format transitions via force_reseed, and synced, while proven
+      // unread [64, 256) KB targets (e.g. Fable II's 11 unread mip/aux targets
+      // totaling ~1,336 KB/fr) skip redundant async copies. Targets < 64 KB
+      // (e.g. Forza Horizon 16 KB decal tiles and NFS:MW auto-exposure) remain
+      // below uma_arm_min_bytes and never unread-skip or trigger wasted
+      // synchronous force_reseed pipeline drains.
       // Unseen aspect/format transitions (depth <-> color or color A -> color B
       // on a reused scratch buffer, #163) and stale cross-scene reuse
       // (>= kUmaReadbackStaleFrameGap frames) set force_reseed so unread
@@ -11052,7 +11055,8 @@ bool VulkanCommandProcessor::IssueCopy() {
       const uint32_t uma_arm_min_bytes =
           std::min(uma_unread_min_bytes, uint32_t(64u * 1024u));
       const bool force_reseed =
-          (mapped_sync_readback || written_length >= uma_unread_min_bytes)
+          draw_cuts::ShouldTrackUmaForceReseed(
+              mapped_sync_readback, written_length, uma_arm_min_bytes)
               ? uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(
                     resolve_sig, frame_current_)
               : false;
@@ -11082,8 +11086,9 @@ bool VulkanCommandProcessor::IssueCopy() {
                                                        written_length, false,
                                                        true);
         }
-        if (written_length >= uma_unread_min_bytes && !first_watched &&
-            !rearmed && !force_reseed && prev_write && !cpu_read_observed) {
+        if (draw_cuts::ShouldSkipUnreadUmaResolve(
+                written_length, uma_arm_min_bytes, first_watched, rearmed,
+                force_reseed, prev_write != 0, cpu_read_observed)) {
           ++vk_frame_sync_stats_.rb_uma_unread;
           if (cvars::readback_resolve_uma_unread_traffic) {
             uma_unread_traffic_buffer_.resize(written_length);

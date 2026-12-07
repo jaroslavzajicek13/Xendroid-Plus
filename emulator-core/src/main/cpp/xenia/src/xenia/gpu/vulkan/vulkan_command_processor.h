@@ -812,13 +812,31 @@ inline UmaReadWatchDecision EvaluateUmaReadWatch(
 
 // Every UMA resolve range with an armed physical read-watch (>= uma_arm_min_bytes,
 // 64 KB default) is eligible for periodic CPU-read probe demotion (BUG-09),
-// while unread-skipping remains strictly gated on >= uma_unread_min_bytes
-// (256 KB default). Actively read targets such as Fable II's R22 @ 0x1A385000
-// (216 KB) stay continuously synced via fresh faults during the 32-frame grace
-// window, whereas stale [64, 256) KB targets demote cleanly back to async.
+// aspect/format scratch-reuse force_reseed tracking, and proven-unread skipping
+// once seeded and unwatched/unhit. Targets strictly below uma_arm_min_bytes
+// (< 64 KB, e.g. Forza Horizon 16 KB decal tiles and NFS:MW auto-exposure)
+// never unread-skip and never trigger wasted force_reseed drains. Actively read
+// [64, 256) KB targets such as Fable II's R22 @ 0x1A385000 (216 KB) stay
+// continuously synced via fresh faults during the 32-frame grace window, while
+// unread [64, 256) KB targets skip redundant async guest RAM copies.
 inline bool IsUmaReadWatchProbeEligible(uint32_t written_length,
                                         uint32_t uma_arm_min_bytes) {
   return written_length >= uma_arm_min_bytes;
+}
+
+inline bool ShouldTrackUmaForceReseed(bool mapped_sync_readback,
+                                      uint32_t written_length,
+                                      uint32_t uma_arm_min_bytes) {
+  return mapped_sync_readback || written_length >= uma_arm_min_bytes;
+}
+
+inline bool ShouldSkipUnreadUmaResolve(uint32_t written_length,
+                                       uint32_t uma_arm_min_bytes,
+                                       bool first_watched, bool rearmed,
+                                       bool force_reseed, bool prev_write,
+                                       bool cpu_read_observed) {
+  return written_length >= uma_arm_min_bytes && !first_watched && !rearmed &&
+         !force_reseed && prev_write && !cpu_read_observed;
 }
 
 // Post-drain submission kickstart window and per-frame cooldown (BUG-10):

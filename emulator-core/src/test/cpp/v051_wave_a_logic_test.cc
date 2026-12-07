@@ -115,9 +115,10 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
 
   // Case A: 11 Fable II [64, 256) KB targets (R0 = 128 KB + 10x 216 KB) read
   // once during loading at frame 10, then never read again in gameplay.
-  // All 11 MUST demote at frame 10 + 120 + 32 = 162, while staying non-unread-
-  // skipped under default 256 KB (async readback, 0 sync drain, 0 signal hold),
-  // and skipping 1,336 KB/fr if min_kb is lowered to 64 KB.
+  // All 11 MUST demote at frame 10 + 120 + 32 = 162, and once demoted and
+  // proven unread they MUST unread-skip via ShouldSkipUnreadUmaResolve under
+  // the default 256 KB CVar (uma_arm_min_bytes = 64 KB), cutting ~1,336 KB/fr
+  // of redundant async UMA readback copies while preserving < 64 KB targets.
   const std::array<uint32_t, 11> stale_sizes = {
       128u * 1024u, 216u * 1024u, 216u * 1024u, 216u * 1024u,
       216u * 1024u, 216u * 1024u, 216u * 1024u, 216u * 1024u,
@@ -129,9 +130,13 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
     bool raw_page_read = true;
     const bool eligible = dc::IsUmaReadWatchProbeEligible(len, kArmMin64);
     WAVEA_CHECK(eligible);
+    WAVEA_CHECK(dc::ShouldTrackUmaForceReseed(false, len, kArmMin64));
 
     auto dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 10u, eligible);
     WAVEA_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, /*first_watched=*/false, /*rearmed=*/false,
+        /*force_reseed=*/false, /*prev_write=*/true, dec.cpu_read_observed));
 
     for (uint64_t f = 11u; f <= 129u; ++f) {
       dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, f, eligible);
@@ -146,23 +151,29 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
       dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, f, eligible);
       WAVEA_CHECK(dec.cpu_read_observed && !dec.clear_and_rearm);
     }
-    // Frame 162 (130 + 32): demotes cleanly!
+    // Frame 162 (130 + 32): demotes cleanly and becomes unread-skip eligible!
     dec = dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, 162u, eligible);
     WAVEA_CHECK(!dec.cpu_read_observed && !dec.clear_and_rearm);
     WAVEA_CHECK(!dc::ShouldSyncUmaResolve(false, false, true, false, true,
                                           dec.cpu_read_observed));
-    // Under default 256 KB threshold, [64, 256) KB is NOT unread-skipped.
-    const bool unread_skip_256 =
-        len >= kUnreadMin256 && !dec.cpu_read_observed;
-    WAVEA_CHECK(!unread_skip_256);
-    // Under 64 KB threshold, demoted [64, 256) KB targets are unread-skipped.
-    const bool unread_skip_64 = len >= kArmMin64 && !dec.cpu_read_observed;
-    WAVEA_CHECK(unread_skip_64);
+    WAVEA_CHECK(dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, /*first_watched=*/false, /*rearmed=*/false,
+        /*force_reseed=*/false, /*prev_write=*/true, dec.cpu_read_observed));
+    // Guard rails: first_watched, rearmed, force_reseed, or !prev_write MUST
+    // block unread-skip even for demoted [64, 256) KB targets.
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, /*first_watched=*/true, false, false, true, false));
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, false, /*rearmed=*/true, false, true, false));
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, false, false, /*force_reseed=*/true, true, false));
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        len, kArmMin64, false, false, false, /*prev_write=*/false, false));
   }
 
   // Case B: Fable II R22 @ 0x1A385000 (216 KB) genuinely read by the CPU
   // every frame AND every 20 frames (< 32-frame grace) -> MUST stay 100%
-  // coherent (cpu_read_observed == true on every single frame!).
+  // coherent (cpu_read_observed == true, never unread-skipped, always synced!).
   for (uint64_t period : {uint64_t(1u), uint64_t(20u)}) {
     dc::UmaReadWatchState rw{};
     rw.last_copied_aspect = 0u;
@@ -182,6 +193,9 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
       const auto dec =
           dc::EvaluateUmaReadWatch(rw, 0u, raw_page_read, f, eligible);
       WAVEA_CHECK(dec.cpu_read_observed);
+      WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+          kR22Len, kArmMin64, false, false, false, true,
+          dec.cpu_read_observed));
       WAVEA_CHECK(dc::ShouldSyncUmaResolve(false, false, true, false, true,
                                            dec.cpu_read_observed));
       if (dec.clear_and_rearm) {
@@ -193,17 +207,72 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
     WAVEA_CHECK(probe_count >= 3u);
   }
 
+  // Case C: < 64 KB targets (Forza Horizon 16 KB decal tiles, NFS:MW 4 KB
+  // auto-exposure, and boundary 64 KB - 1) MUST NEVER track force_reseed in
+  // UMA mode and MUST NEVER unread-skip.
+  for (uint32_t small_len :
+       {uint32_t(4u * 1024u), uint32_t(16u * 1024u), uint32_t(32u * 1024u),
+        uint32_t(64u * 1024u - 1u)}) {
+    WAVEA_CHECK(!dc::ShouldTrackUmaForceReseed(/*mapped_sync_readback=*/false,
+                                               small_len, kArmMin64));
+    WAVEA_CHECK(dc::ShouldTrackUmaForceReseed(/*mapped_sync_readback=*/true,
+                                              small_len, kArmMin64));
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        small_len, kArmMin64, /*first_watched=*/false, /*rearmed=*/false,
+        /*force_reseed=*/false, /*prev_write=*/true,
+        /*cpu_read_observed=*/false));
+  }
+
+  // Case D: [64, 256) KB scratch reuse across aspects/formats (e.g. FIFA 19
+  // #163 128x128 DXT4_5 64 KB lightmap or 128 KB scratch buffer):
+  // ShouldTrackUmaForceReseed == true -> format/aspect transition triggers
+  // force_reseed, blocking unread-skip and forcing a coherent synchronous
+  // reseed; steady-state same-sig frames skip cleanly once proven unread.
+  {
+    constexpr uint32_t kFifa64Len = 64u * 1024u;
+    const uint32_t sig_color_a = dc::MakeResolveSignature(0u, 0x00000302u);
+    const uint32_t sig_color_b = dc::MakeResolveSignature(0u, 0x00000402u);
+    const uint32_t sig_depth = dc::MakeResolveSignature(4u, 0x00000302u);
+    dc::RecentResolveSigSet recent{};
+
+    WAVEA_CHECK(dc::ShouldTrackUmaForceReseed(false, kFifa64Len, kArmMin64));
+    // Initial seed: first sig does not force_reseed (prev_write=false handles
+    // initial seed).
+    WAVEA_CHECK(!recent.RecordAndShouldReseed(sig_color_a, 10u));
+    // Next frame with same sig, proven unread -> unread-skip allowed!
+    WAVEA_CHECK(!recent.RecordAndShouldReseed(sig_color_a, 11u));
+    WAVEA_CHECK(dc::ShouldSkipUnreadUmaResolve(
+        kFifa64Len, kArmMin64, false, false, /*force_reseed=*/false,
+        /*prev_write=*/true, /*cpu_read_observed=*/false));
+    // Format switch (color A -> color B): MUST force_reseed and block skip!
+    const bool reseed_fmt = recent.RecordAndShouldReseed(sig_color_b, 12u);
+    WAVEA_CHECK(reseed_fmt);
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        kFifa64Len, kArmMin64, false, false, reseed_fmt, true, false));
+    WAVEA_CHECK(
+        dc::ShouldSyncUmaResolve(false, false, true, reseed_fmt, true, false));
+    // Aspect switch (color -> depth): MUST force_reseed and block skip!
+    const bool reseed_aspect = recent.RecordAndShouldReseed(sig_depth, 13u);
+    WAVEA_CHECK(reseed_aspect);
+    WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+        kFifa64Len, kArmMin64, false, false, reseed_aspect, true, false));
+    WAVEA_CHECK(dc::ShouldSyncUmaResolve(false, false, true, reseed_aspect,
+                                         true, false));
+  }
+
   // Source contract check.
   const fs::path vk_cp_cc_path =
       repo_root /
       "emulator-core/src/main/cpp/xenia/src/xenia/gpu/vulkan/"
       "vulkan_command_processor.cc";
   const std::string vk_cp_cc = ReadSourceText(vk_cp_cc_path);
+  WAVEA_CHECK(vk_cp_cc.find("draw_cuts::ShouldTrackUmaForceReseed(") !=
+              std::string::npos);
   WAVEA_CHECK(vk_cp_cc.find("draw_cuts::IsUmaReadWatchProbeEligible("
                             "written_length,\n"
                             "                                                  "
                             "     uma_arm_min_bytes)") != std::string::npos);
-  WAVEA_CHECK(vk_cp_cc.find("if (written_length >= uma_unread_min_bytes &&") !=
+  WAVEA_CHECK(vk_cp_cc.find("draw_cuts::ShouldSkipUnreadUmaResolve(") !=
               std::string::npos);
 }
 

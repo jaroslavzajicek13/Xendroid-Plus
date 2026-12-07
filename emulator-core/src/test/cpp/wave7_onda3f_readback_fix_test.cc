@@ -576,12 +576,13 @@ void TestSourceContracts(const fs::path& repo_root) {
   W7_3F_CHECK(vk_cp_cc.find("draw_cuts::MakeResolveSignature(") !=
               std::string::npos);
   {
-    // IssueCopy MUST arm read-watch at min(uma_unread_min_bytes, 64 KB) while
-    // keeping unread skipping and UMA force_reseed gating strictly at
-    // uma_unread_min_bytes (min_kb * 1024), evaluate aspect-scoped
-    // UmaReadWatchState via EvaluateUmaReadWatch, and sync CPU-read UMA
-    // resolves via draw_cuts::ShouldSyncUmaResolve without inflating
-    // rb_uma_first_use.
+    // IssueCopy MUST arm read-watch, force_reseed tracking, probe demotion,
+    // and proven-unread skipping at uma_arm_min_bytes =
+    // min(uma_unread_min_bytes, 64 KB), while keeping < 64 KB targets never
+    // unread-skipped and never triggering UMA force_reseed. It evaluates
+    // aspect-scoped UmaReadWatchState via EvaluateUmaReadWatch and syncs
+    // CPU-read UMA resolves via draw_cuts::ShouldSyncUmaResolve without
+    // inflating rb_uma_first_use.
     const auto unread_decl =
         vk_cp_cc.find("const uint32_t uma_unread_min_bytes =");
     W7_3F_CHECK(unread_decl != std::string::npos);
@@ -593,9 +594,8 @@ void TestSourceContracts(const fs::path& repo_root) {
     W7_3F_CHECK(
         slice.find("std::min(uma_unread_min_bytes, uint32_t(64u * 1024u))") !=
         std::string::npos);
-    W7_3F_CHECK(
-        slice.find("(mapped_sync_readback || written_length >= "
-                   "uma_unread_min_bytes)") != std::string::npos);
+    W7_3F_CHECK(slice.find("draw_cuts::ShouldTrackUmaForceReseed(") !=
+                std::string::npos);
     W7_3F_CHECK(slice.find("written_length >= uma_arm_min_bytes") !=
                 std::string::npos);
     W7_3F_CHECK(slice.find("draw_cuts::EvaluateUmaReadWatch(") !=
@@ -604,7 +604,7 @@ void TestSourceContracts(const fs::path& repo_root) {
                 std::string::npos);
     W7_3F_CHECK(slice.find("ClearResolvePagesRead(written_address, written_length);") !=
                 std::string::npos);
-    W7_3F_CHECK(slice.find("if (written_length >= uma_unread_min_bytes &&") !=
+    W7_3F_CHECK(slice.find("draw_cuts::ShouldSkipUnreadUmaResolve(") !=
                 std::string::npos);
     W7_3F_CHECK(slice.find("draw_cuts::ShouldSyncUmaResolve(") !=
                 std::string::npos);
@@ -1767,12 +1767,14 @@ void TestAspectScopedCpuReadAndProbeDemotion(const fs::path& repo_root) {
 }
 
 // ============================================================================
-// 13. RC5 Part 4: Forza Horizon < 256 KB force_reseed Gating & Stale Gap = 64u
-//     - 36 round-robin 16 KB tiles updated every 23 frames -> 0 force_reseed
+// 13. RC5 Part 4 + Post-HW BUG-09: Forza Horizon < 64 KB force_reseed Gating &
+//     Stale Gap = 64u, plus [64, 256) KB force_reseed & proven unread-skip:
+//     - 36 round-robin 16 KB tiles updated every 23 frames -> 0 force_reseed,
+//       0 unread_skip
 //     - Periodic 32-33 frame >= 256 KB target -> 0 stale_gap reseeds under 64u
-//     - Genuine >= 64 frame cross-scene reuse on >= 256 KB -> force_reseed=true
-//     - 64 KB target still arms read-watch (uma_arm_min_bytes) and syncs on CPU
-//       read without unread-skipping or force_reseed
+//     - Genuine >= 64 frame cross-scene reuse on >= 64 KB -> force_reseed=true
+//     - 64 KB lightmap target tracks force_reseed on aspect/format transition,
+//       syncs on CPU read, and unread-skips when proven unread on steady sig
 // ============================================================================
 void TestForzaSmallTargetReseedGatingAndStaleGap64() {
   namespace dc = xe::gpu::draw_cuts;
@@ -1797,13 +1799,17 @@ void TestForzaSmallTargetReseedGatingAndStaleGap64() {
     const uint64_t key = (uint64_t(addr) << 32) | len;
     const bool prev_write = last_write.count(key) != 0u;
     const bool force_reseed =
-        (mapped_sync_readback || len >= kUmaUnreadMinBytes)
+        dc::ShouldTrackUmaForceReseed(mapped_sync_readback, len,
+                                      kUmaArmMinBytes)
             ? recent_sigs[key].RecordAndShouldReseed(sig, frame)
             : false;
     last_write[key] = frame;
-    const bool unread_skip = !mapped_sync_readback &&
-                             len >= kUmaUnreadMinBytes && !force_reseed &&
-                             prev_write && !cpu_read_observed;
+    const bool unread_skip =
+        !mapped_sync_readback &&
+        dc::ShouldSkipUnreadUmaResolve(len, kUmaArmMinBytes,
+                                       /*first_watched=*/!prev_write,
+                                       /*rearmed=*/false, force_reseed,
+                                       prev_write, cpu_read_observed);
     return std::pair<bool, bool>{force_reseed, unread_skip};
   };
 
@@ -1820,7 +1826,7 @@ void TestForzaSmallTargetReseedGatingAndStaleGap64() {
 
   // Steady gameplay (frames 2..500):
   // - Each of the 36 16 KB tiles updates every 23 frames (alternating sigs too)
-  //   -> STRICTLY 0 force_reseed!
+  //   -> STRICTLY 0 force_reseed and NEVER unread-skipped!
   // - 3,680 KB target updates every 32-33 frames -> STRICTLY 0 force_reseed and
   //   100% UNREAD_SKIP!
   uint64_t next_large_frame = 33u;
@@ -1834,7 +1840,7 @@ void TestForzaSmallTargetReseedGatingAndStaleGap64() {
         if (r.first) {
           ++steady_small_reseeds;
         }
-        W7_3F_CHECK(!r.second);  // < 256 KB NEVER unread-skipped
+        W7_3F_CHECK(!r.second);  // < 64 KB NEVER unread-skipped
       }
     }
     if (f == next_large_frame) {
@@ -1861,7 +1867,7 @@ void TestForzaSmallTargetReseedGatingAndStaleGap64() {
   }
 
   // mapped_sync_readback = true (kFast / kAll fallback) MUST still evaluate
-  // RecordAndShouldReseed even for < 256 KB targets!
+  // RecordAndShouldReseed even for < 64 KB targets!
   {
     const auto r1 =
         eval_uma(0x16000000u, 16u * 1024u, sig_color, 10u, true, false);
@@ -1872,15 +1878,21 @@ void TestForzaSmallTargetReseedGatingAndStaleGap64() {
   }
 
   // 64 KB lightmap target (>= uma_arm_min_bytes, < uma_unread_min_bytes):
-  // never force_reseed and never unread_skip, yet qualifies for arming & sync
-  // on CPU read!
+  // - First resolve seeds without unread-skip
+  // - Steady unread same-sig resolve unread-skips cleanly
+  // - Aspect/format transition triggers force_reseed and blocks unread-skip
+  // - CPU read hit blocks unread-skip and stays synced!
   {
     constexpr uint32_t kLm64Len = 64u * 1024u;
     W7_3F_CHECK(kLm64Len >= kUmaArmMinBytes && kLm64Len < kUmaUnreadMinBytes);
     const auto r1 = eval_uma(0x16700000u, kLm64Len, sig_color, 10u, false, false);
-    const auto r2 = eval_uma(0x16700000u, kLm64Len, sig_alt, 100u, false, true);
     W7_3F_CHECK(!r1.first && !r1.second);
-    W7_3F_CHECK(!r2.first && !r2.second);
+    const auto r2 = eval_uma(0x16700000u, kLm64Len, sig_color, 11u, false, false);
+    W7_3F_CHECK(!r2.first && r2.second);
+    const auto r3 = eval_uma(0x16700000u, kLm64Len, sig_alt, 12u, false, false);
+    W7_3F_CHECK(r3.first && !r3.second);
+    const auto r4 = eval_uma(0x16700000u, kLm64Len, sig_alt, 13u, false, true);
+    W7_3F_CHECK(!r4.first && !r4.second);
     W7_3F_CHECK(dc::ShouldSyncUmaResolve(false, false, true, false, true, true));
   }
 }
