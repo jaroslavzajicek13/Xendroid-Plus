@@ -4,12 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -23,6 +26,7 @@ import xendroid.compose.settings.SettingLevel
 import xendroid.compose.settings.SettingLevelStore
 import xendroid.compose.ui.design.InputModePref
 import xendroid.compose.ui.design.InputModeStore
+import xendroid.compose.ui.design.XdLayout
 import xendroid.compose.ui.design.XdSegmented
 import xendroid.compose.ui.design.XdSelect
 import xendroid.compose.ui.design.XdSheetOption
@@ -44,15 +48,17 @@ private fun percent(value: Float): String = NumberFormat.getPercentInstance().fo
 fun InputModeOption() {
     val context = LocalContext.current
     var pref by remember { mutableStateOf(InputModeStore.read(context)) }
-    XdSheetOption(stringResource(R.string.xd_app_input_mode), subtitle = stringResource(when (pref) {
-        InputModePref.AUTO -> R.string.xd_app_input_auto_sub
-        InputModePref.TOUCH -> R.string.xd_app_input_touch_sub
-        InputModePref.CONTROLLER -> R.string.xd_app_input_controller_sub
-    })) {
-        XdSegmented(listOf(InputModePref.AUTO to stringResource(R.string.xd_app_input_auto),
-            InputModePref.TOUCH to stringResource(R.string.xd_app_input_touch),
-            InputModePref.CONTROLLER to stringResource(R.string.xd_app_input_controller)), pref,
-            { pref = it; InputModeStore.write(context, it) })
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        XdSheetOption(stringResource(R.string.xd_app_input_mode), subtitle = stringResource(when (pref) {
+            InputModePref.AUTO -> R.string.xd_app_input_auto_sub
+            InputModePref.TOUCH -> R.string.xd_app_input_touch_sub
+            InputModePref.CONTROLLER -> R.string.xd_app_input_controller_sub
+        }), stack = XdLayout.shouldStackOptionRow(maxWidth.value)) {
+            XdSegmented(listOf(InputModePref.AUTO to stringResource(R.string.xd_app_input_auto),
+                InputModePref.TOUCH to stringResource(R.string.xd_app_input_touch),
+                InputModePref.CONTROLLER to stringResource(R.string.xd_app_input_controller)), pref,
+                { pref = it; InputModeStore.write(context, it) })
+        }
     }
 }
 
@@ -66,13 +72,15 @@ fun SettingLevelOption(level: SettingLevel, onLevel: (SettingLevel) -> Unit) {
 
 @Composable
 private fun XdSettingLevelRow(level: SettingLevel, count: Int, onLevel: (SettingLevel) -> Unit) {
-    XdSheetOption(stringResource(R.string.xd_app_level), subtitle = stringResource(when (level) {
-        SettingLevel.ESSENTIAL -> R.string.xd_app_level_essential_sub
-        SettingLevel.ADVANCED -> R.string.xd_app_level_advanced_sub
-        SettingLevel.ALL -> R.string.xd_app_level_all_sub
-    }, count)) {
-        XdSegmented(SettingLevel.entries.map { it to levelTitle(it) }, level, onLevel,
-            counts = SettingLevel.entries.map { SettingCatalog.settings(it).size })
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        XdSheetOption(stringResource(R.string.xd_app_level), subtitle = stringResource(when (level) {
+            SettingLevel.ESSENTIAL -> R.string.xd_app_level_essential_sub
+            SettingLevel.ADVANCED -> R.string.xd_app_level_advanced_sub
+            SettingLevel.ALL -> R.string.xd_app_level_all_sub
+        }, count), stack = XdLayout.shouldStackOptionRow(maxWidth.value)) {
+            XdSegmented(SettingLevel.entries.map { it to levelTitle(it) }, level, onLevel,
+                counts = SettingLevel.entries.map { SettingCatalog.settings(it).size })
+        }
     }
 }
 
@@ -81,12 +89,15 @@ private fun XdSettingLevelRow(level: SettingLevel, count: Int, onLevel: (Setting
 fun SessionAdviceOption() {
     val context = LocalContext.current
     var mode by remember { mutableStateOf(xendroid.compose.ui.advice.SessionAdvicePrefs.mode(context)) }
-    XdSheetOption(stringResource(R.string.adv_option), subtitle = stringResource(R.string.adv_option_sub)) {
-        XdSegmented(listOf(
-            xendroid.compose.sessions.SessionAdvice.Mode.ALWAYS to stringResource(R.string.adv_mode_always),
-            xendroid.compose.sessions.SessionAdvice.Mode.ERRORS to stringResource(R.string.adv_mode_errors),
-            xendroid.compose.sessions.SessionAdvice.Mode.NEVER to stringResource(R.string.adv_mode_never),
-        ), mode, { mode = it; xendroid.compose.ui.advice.SessionAdvicePrefs.setMode(context, it) })
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        XdSheetOption(stringResource(R.string.adv_option), subtitle = stringResource(R.string.adv_option_sub),
+            stack = XdLayout.shouldStackOptionRow(maxWidth.value)) {
+            XdSegmented(listOf(
+                xendroid.compose.sessions.SessionAdvice.Mode.ALWAYS to stringResource(R.string.adv_mode_always),
+                xendroid.compose.sessions.SessionAdvice.Mode.ERRORS to stringResource(R.string.adv_mode_errors),
+                xendroid.compose.sessions.SessionAdvice.Mode.NEVER to stringResource(R.string.adv_mode_never),
+            ), mode, { mode = it; xendroid.compose.ui.advice.SessionAdvicePrefs.setMode(context, it) })
+        }
     }
 }
 
@@ -95,9 +106,12 @@ fun SessionAdviceOption() {
 fun MenuButtonsOption() {
     val context = LocalContext.current
     var swap by remember { mutableStateOf(xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(context)) }
-    XdSheetOption(stringResource(R.string.xd_app_menus), subtitle = stringResource(R.string.set_menus_note)) {
-        XdSegmented(listOf(false to stringResource(R.string.xd_app_menus_a), true to stringResource(R.string.xd_app_menus_b)), swap,
-            { swap = it; xendroid.compose.gamepad.MenuButtonPrefs.setSwapConfirm(context, it) })
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        XdSheetOption(stringResource(R.string.xd_app_menus), subtitle = stringResource(R.string.set_menus_note),
+            stack = XdLayout.shouldStackOptionRow(maxWidth.value)) {
+            XdSegmented(listOf(false to stringResource(R.string.xd_app_menus_a), true to stringResource(R.string.xd_app_menus_b)), swap,
+                { swap = it; xendroid.compose.gamepad.MenuButtonPrefs.setSwapConfirm(context, it) })
+        }
     }
 }
 
@@ -134,12 +148,15 @@ fun AppLanguageOption() {
     val context = LocalContext.current
     var current by remember { mutableStateOf(AppLanguageStore.current(context)) }
     val system = stringResource(R.string.app_language_system)
-    XdSheetOption(stringResource(R.string.app_language_title), subtitle = stringResource(R.string.app_language_note)) {
-        XdSelect(AppLanguage.entries.map { it to (it.autonym ?: system) }, current, { language ->
-            if (language != current) {
-                current = language
-                context.activity()?.let { AppLanguageStore.set(it, language) }
-            }
-        })
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        XdSheetOption(stringResource(R.string.app_language_title), subtitle = stringResource(R.string.app_language_note),
+            stack = XdLayout.shouldStackOptionRow(maxWidth.value)) {
+            XdSelect(AppLanguage.entries.map { it to (it.autonym ?: system) }, current, { language ->
+                if (language != current) {
+                    current = language
+                    context.activity()?.let { AppLanguageStore.set(it, language) }
+                }
+            })
+        }
     }
 }

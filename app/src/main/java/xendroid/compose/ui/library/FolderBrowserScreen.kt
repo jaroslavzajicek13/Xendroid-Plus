@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -24,6 +25,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +54,7 @@ import xendroid.compose.ui.design.XdSingleScreen
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.XdTextInput
 import xendroid.compose.ui.design.focusRing
+import xendroid.compose.ui.design.horizontalScrollFade
 
 /**
  * Lote 6: the app's own folder browser (java.io.File; the SAF picker is refused by some ROMs),
@@ -116,7 +119,12 @@ fun FolderBrowserScreen(
             if (roots.size > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 roots.forEach { r -> XdChip(r.label, r == root, { current = r.dir }, icon = if (r.removable) XdIcons.sd else XdIcons.phone) }
             }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            val crumbScroll = rememberScrollState()
+            LaunchedEffect(current.absolutePath) { crumbScroll.animateScrollTo(crumbScroll.maxValue) }
+            Row(
+                Modifier.fillMaxWidth().horizontalScrollFade(crumbScroll).horizontalScroll(crumbScroll),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 crumbs.forEachIndexed { i, (name, dir) ->
                     if (i > 0) Icon(XdIcons.chevR, null, Modifier.size(14.dp), tint = c.fg3)
                     val shape = RoundedCornerShape(8.dp)
@@ -143,24 +151,42 @@ fun FolderBrowserScreen(
                         style = XdText.note, color = c.fg3, modifier = Modifier.padding(16.dp))
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                // How many games this folder holds matters when choosing a games folder, not a package file.
-                if (picksFile) Box(Modifier.weight(1f)) else {
-                    val here = folderGameCount(current)
-                    Text(when {
-                        here == null -> stringResource(R.string.xd_fd_counting)
-                        here.games == 0 -> stringResource(R.string.xd_br_none_here)
-                        else -> stringResource(R.string.xd_br_here, if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
-                            else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games))
-                    }, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
-                }
+            val here = if (picksFile) null else folderGameCount(current)
+            val statusText: String? = if (picksFile) null else when {
+                here == null -> stringResource(R.string.xd_fd_counting)
+                here.games == 0 -> stringResource(R.string.xd_br_none_here)
+                else -> stringResource(R.string.xd_br_here, if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
+                    else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games))
+            }
+            val footerButtons: @Composable () -> Unit = {
                 // Round 2: a folder that does not exist yet, made here and opened.
                 if (onFolderChosen != null) XdButton(stringResource(R.string.xd_br_new_folder), { naming = true }, kind = XdButtonKind.GHOST,
                     icon = XdIcons.plus, enabled = current.canWrite())
                 XdButton(stringResource(R.string.common_cancel), onCancel, kind = XdButtonKind.GHOST)
                 if (onFolderChosen != null) XdButton(stringResource(R.string.browse_use_folder), { onFolderChosen(current.absolutePath) },
                     kind = XdButtonKind.PRIMARY, icon = XdIcons.check)
+            }
+            BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                if (maxWidth < 520.dp) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3)
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) { footerButtons() }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
+                        else Box(Modifier.weight(1f))
+                        footerButtons()
+                    }
+                }
             }
         }
     }

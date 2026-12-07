@@ -5,8 +5,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -28,6 +30,7 @@ import xendroid.compose.ui.design.Xd
 import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdNote
 import xendroid.compose.ui.design.XdSheet
+import xendroid.compose.ui.design.XdSize
 import xendroid.compose.ui.design.XdSwitch
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.focusRing
@@ -75,8 +78,19 @@ fun PlayAsDialog(
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            XdSwitch(dontAsk, { dontAsk = it })
+        val toggleShape = RoundedCornerShape(10.dp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = XdSize.touchMin)
+                .focusRing(toggleShape)
+                .clip(toggleShape)
+                .toggleable(value = dontAsk, role = Role.Switch, onValueChange = { dontAsk = it })
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            XdSwitch(dontAsk, null)
             Text(stringResource(R.string.playas_dont_ask), style = XdText.body, color = c.fg)
         }
         XdNote(stringResource(R.string.playas_note))

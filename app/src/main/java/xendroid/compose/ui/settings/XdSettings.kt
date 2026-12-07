@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +45,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -398,12 +401,13 @@ fun XdSettingRow(
     val changed = editing.changed(s)
     val dependency = dependencyText(s, editing)
     val shape = RoundedCornerShape(14.dp)
+    val accent = if (editing.forGame) c.acc else c.changed
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val narrow = maxWidth < 470.dp
         Column(
             Modifier.fillMaxWidth().clip(shape)
-                .background(if (changed) c.acc.copy(alpha = 0.08f).compositeOver(c.solid(c.s1)) else c.s1)
-                .then(if (changed) Modifier.border(1.dp, c.acc.copy(alpha = 0.22f), shape) else Modifier)
+                .background(if (changed) accent.copy(alpha = 0.08f).compositeOver(c.solid(c.s1)) else c.s1)
+                .border(1.dp, if (changed) accent.copy(alpha = 0.28f) else c.line, shape)
                 .padding(start = 14.dp, end = 12.dp, top = 11.dp, bottom = 11.dp)
                 .alpha(if (dependency != null) 0.62f else 1f),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -464,7 +468,7 @@ private fun RowMeta(s: Setting, editing: SettingsEditing, changed: Boolean, onSh
                 else if (meta.live) R.string.xd_set_live else R.string.xd_set_next_launch), style = tag, color = if (meta.live) c.acc else c.fg3)
         }
         if (s !is Setting.Action || s.name == "vulkan_lib_path") {
-            Text(s.key.replace('|', '.'), style = XdText.monoSm, color = c.fg3.copy(alpha = 0.85f), modifier = Modifier.align(Alignment.CenterVertically))
+            Text(s.key.replace('|', '.'), style = XdText.monoSm, color = c.fg3, modifier = Modifier.align(Alignment.CenterVertically))
         }
         if (changed && s.name != "dump_session_logs") {
             val label = if (editing.forGame) stringResource(R.string.xd_set_reset_global, valueLabel(s, editing.globalRaw(s)))
@@ -491,11 +495,18 @@ private fun MetaButton(text: String, icon: Boolean = false, onClick: () -> Unit)
 @Composable
 private fun PinButton(pinned: Boolean, onClick: () -> Unit) {
     val c = Xd.colors
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(9.dp)
+    val desc = stringResource(if (pinned) R.string.xd_set_pinned_cd else R.string.xd_set_pin)
     Box(
-        Modifier.focusRing(shape).size(30.dp).clip(shape).clickable(role = Role.Checkbox, onClick = onClick),
+        Modifier
+            .focusRing(shape)
+            .size(38.dp)
+            .clip(shape)
+            .background(if (pinned) c.acc.copy(alpha = 0.14f) else Color.Transparent)
+            .toggleable(value = pinned, role = Role.Checkbox, onValueChange = { onClick() })
+            .semantics { contentDescription = desc },
         contentAlignment = Alignment.Center,
-    ) { Icon(XdIcons.pin, stringResource(R.string.xd_set_pin), Modifier.size(16.dp), tint = if (pinned) c.acc else c.fg3) }
+    ) { Icon(XdIcons.pin, null, Modifier.size(17.dp), tint = if (pinned) c.acc else c.fg3) }
 }
 
 /** The control a setting edits with, by its kind (switch, segments or list, stepper or slider…). */
@@ -703,17 +714,23 @@ fun XdResolutionRow(editing: SettingsEditing, compact: Boolean, modifier: Modifi
     val set: (String) -> Unit = { editing.set(x, it); editing.set(y, it) }
     if (Xd.controller) {
         val shape = RoundedCornerShape(13.dp)
+        val changed = editing.changed(x) || editing.changed(y)
+        val accent = if (editing.forGame) c.acc else c.changed
         var focused by remember { mutableStateOf(false) }
         Row(
             modifier.fillMaxWidth().heightIn(min = 54.dp).onFocusChanged { focused = it.isFocused }.clip(shape)
-                .background(if (focused) c.acc.copy(alpha = 0.22f) else c.s1)
+                .background(when {
+                    focused -> c.acc.copy(alpha = 0.22f).compositeOver(Color.Black.copy(alpha = 0.2f))
+                    changed -> accent.copy(alpha = 0.13f).compositeOver(Color.White.copy(alpha = 0.05f))
+                    else -> c.s1
+                })
                 .then(if (focused) Modifier.border(2.dp, c.acc, shape) else Modifier)
                 .onPreviewKeyEvent { e ->
                     if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     val d = when (e.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
                     if (d == 0) false else { stepped(x, vx, d, false)?.let(set); true }
                 }
-                .clickable { stepped(x, vx, 1, true)?.let(set) }
+                .clickable(role = Role.Button) { stepped(x, vx, 1, true)?.let(set) }
                 .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -773,7 +790,10 @@ fun XdSettingsPanel(
 ) {
     val c = Xd.colors
     val context = LocalContext.current
-    val found = panelResults(group, state, editing, pinned) { settingSearchText2(context, it) }
+    val searchTexts = remember(context) {
+        SettingCatalog.settings(SettingLevel.ALL).associateWith { settingSearchText2(context, it) }
+    }
+    val found = panelResults(group, state, editing, pinned) { searchTexts[it] ?: settingSearchText2(context, it) }
     val rows = found.rows
     val hidden = found.hidden
     val elsewhere = found.elsewhere
@@ -819,17 +839,27 @@ private fun PanelHeader(
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val here = remember(group) { if (group == null) SettingCatalog.settings(SettingLevel.ALL) else SettingCatalog.settings(group) }
-        val counted = { f: SettingFilter ->
-            visibleSettings(here, SettingsPanelState(state.level).also { it.filter = f }, editing, pinned) { "" }.size
+        var changedN = 0
+        var newN = 0
+        var liveN = 0
+        var pinnedN = 0
+        for (s in here) {
+            val meta = SettingCatalog.meta(s)
+            if (meta.level <= state.level) {
+                if (editing.changed(s)) changedN++
+                if (meta.isNew || meta.newOptions.isNotEmpty()) newN++
+                if (meta.live) liveN++
+                if (s.key in pinned) pinnedN++
+            }
         }
         listOf(
-            SettingFilter.ALL to stringResource(R.string.xd_set_filter_all),
-            SettingFilter.CHANGED to stringResource(if (editing.forGame) R.string.xd_set_filter_changed_game else R.string.xd_set_filter_changed),
-            SettingFilter.NEW to stringResource(R.string.xd_set_filter_new),
-            SettingFilter.LIVE to stringResource(R.string.xd_set_filter_live),
-            SettingFilter.PINNED to stringResource(R.string.xd_set_filter_pinned),
-        ).forEach { (f, label) ->
-            XdChip(label, state.filter == f, { state.filter = f }, count = if (f == SettingFilter.ALL) null else counted(f))
+            Triple(SettingFilter.ALL, stringResource(R.string.xd_set_filter_all), null),
+            Triple(SettingFilter.CHANGED, stringResource(if (editing.forGame) R.string.xd_set_filter_changed_game else R.string.xd_set_filter_changed), changedN),
+            Triple(SettingFilter.NEW, stringResource(R.string.xd_set_filter_new), newN),
+            Triple(SettingFilter.LIVE, stringResource(R.string.xd_set_filter_live), liveN),
+            Triple(SettingFilter.PINNED, stringResource(R.string.xd_set_filter_pinned), pinnedN),
+        ).forEach { (f, label, count) ->
+            XdChip(label, state.filter == f, { state.filter = f }, count = count)
         }
         if (onPresets != null) XdButton(stringResource(R.string.xd_set_presets), onPresets, size = XdButtonSize.SM, icon = XdIcons.wand)
         if (onToml != null) XdButton(stringResource(if (editing.forGame) R.string.xd_set_toml else R.string.xd_set_toml_global), onToml,
