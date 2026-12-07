@@ -185,6 +185,9 @@ done
 # v0.5.1 Xenolith Lote 1 (A2: SPIR-V translator fixes + kLineLoop IB).
 "${cxx[@]}" "${flags[@]}" -Werror "$test/xenolith_spirv_lineloop_test.cc" -o "$build/xenolith_spirv_lineloop_test"
 "$build/xenolith_spirv_lineloop_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A6: AAudio DrainWhileDisconnected deadlock fix + stall watchdog).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_aaudio_watchdog_test.cc" -o "$build/xenolith_aaudio_watchdog_test"
+"$build/xenolith_aaudio_watchdog_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

@@ -294,6 +294,17 @@ if (Test-Path $XenolithA2Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 1 (A6: AAudio DrainWhileDisconnected deadlock fix + stall watchdog).
+$XenolithA6Src = Join-Path $TestDir "xenolith_aaudio_watchdog_test.cc"
+if (Test-Path $XenolithA6Src) {
+  $XenolithA6Exe = Join-Path $BuildDir "xenolith_aaudio_watchdog_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA6Src -o $XenolithA6Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_aaudio_watchdog_test" }
+  & $XenolithA6Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_aaudio_watchdog_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"
