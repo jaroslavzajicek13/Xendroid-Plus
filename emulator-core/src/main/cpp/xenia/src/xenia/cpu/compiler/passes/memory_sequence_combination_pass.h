@@ -28,6 +28,8 @@ class MemorySequenceCombinationPass : public CompilerPass {
   void CombineMemorySequences(hir::HIRBuilder* builder);
   void CombineLoadSequence(hir::Instr* i);
   void CombineStoreSequence(hir::Instr* i);
+  void RetypeSwappedFloatLoad(hir::Instr* i);
+  void RetypeSwappedFloatStore(hir::Instr* i);
 };
 
 }  // namespace passes

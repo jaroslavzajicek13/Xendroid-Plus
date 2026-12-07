@@ -1183,13 +1183,16 @@ bool SimplificationPass::CheckDoubleToSingleBits(Instr* i,
   if (!def) {
     return false;
   }
-  if (def->opcode == &OPCODE_SINGLE_BITS_TO_DOUBLE_info) {
+  // MemorySequenceCombinationPass may have retyped the single bits of an
+  // lfs/stfs as f32 (A64); the assign and the cast below need them to match.
+  if (def->opcode == &OPCODE_SINGLE_BITS_TO_DOUBLE_info &&
+      def->src1.value->type == i->dest->type) {
     i->Replace(&OPCODE_ASSIGN_info, 0);
     i->set_src1(def->src1.value);
     return true;
   }
   if (def->opcode == &OPCODE_TO_SINGLE_info &&
-      !def->src1.value->IsConstant()) {
+      !def->src1.value->IsConstant() && i->dest->type == INT32_TYPE) {
     Value* single = builder->Convert(def->src1.value, FLOAT32_TYPE);
     single->def->MoveBefore(i);
     i->Replace(&OPCODE_CAST_info, 0);

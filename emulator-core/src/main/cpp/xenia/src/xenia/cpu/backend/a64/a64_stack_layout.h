@@ -121,15 +121,18 @@ enum A64JitCodegenFingerprintBits : uint32_t {
   kA64CodegenBitDirectCalls = 1u << 1,
   kA64CodegenBitIndirectCallPic = 1u << 2,
   kA64CodegenBitTailBranchNoStackpoint = 1u << 3,
+  kA64CodegenBitGuestMemUxtwFpSwap = 1u << 4,
   kA64CodegenKnownBitsMask = kA64CodegenBitDynamicReturnSiteHelper |
                              kA64CodegenBitDirectCalls |
                              kA64CodegenBitIndirectCallPic |
-                             kA64CodegenBitTailBranchNoStackpoint,
+                             kA64CodegenBitTailBranchNoStackpoint |
+                             kA64CodegenBitGuestMemUxtwFpSwap,
 };
 
 inline constexpr A64CodegenFingerprint MakeA64CodegenFingerprint(
     bool dynamic_return_site_helper, bool direct_calls, bool indirect_call_pic,
-    bool tail_branch_no_stackpoint = true) {
+    bool tail_branch_no_stackpoint = true,
+    bool guest_mem_uxtw_fp_swap = false) {
   A64CodegenFingerprint fp = kA64CodegenBitNone;
   if (dynamic_return_site_helper) {
     fp |= kA64CodegenBitDynamicReturnSiteHelper;
@@ -142,6 +145,9 @@ inline constexpr A64CodegenFingerprint MakeA64CodegenFingerprint(
   }
   if (tail_branch_no_stackpoint) {
     fp |= kA64CodegenBitTailBranchNoStackpoint;
+  }
+  if (guest_mem_uxtw_fp_swap) {
+    fp |= kA64CodegenBitGuestMemUxtwFpSwap;
   }
   return fp;
 }
@@ -161,6 +167,7 @@ inline std::string FormatA64CodegenFingerprintDiff(uint32_t saved_fp,
       {kA64CodegenBitDirectCalls, "a64_direct_calls"},
       {kA64CodegenBitIndirectCallPic, "a64_indirect_call_pic"},
       {kA64CodegenBitTailBranchNoStackpoint, "a64_tail_branch_no_stackpoint"},
+      {kA64CodegenBitGuestMemUxtwFpSwap, "a64_guest_mem_uxtw_fp_swap"},
   };
   std::string out;
   for (const FlagEntry& f : kFlags) {

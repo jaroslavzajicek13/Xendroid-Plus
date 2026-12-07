@@ -33,7 +33,7 @@ DEFINE_int64(a64_extension_mask, -1LL,
              "    0 = armv8.0\n"
              "    1 = Large System Extensions(LSE) atomic operations\n"
              "    2 = FPCR.FZ flushes denormal inputs (skip software flush)\n"
-             "    4 = FEAT_LRCPC (ldapr/ldaprh/ldaprb) for TSO scalar loads\n"
+             "    4 = FEAT_LRCPC (ldapr/ldaprh/ldaprb) for lwarx granule and TSO scalar loads\n"
              "   -1 = Detect and utilize all possible processor features\n",
              "a64");
 namespace xe {

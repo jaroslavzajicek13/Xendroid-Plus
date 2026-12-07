@@ -1585,7 +1585,14 @@ void* A64HelperEmitter::EmitTryAcquireReservationHelper() {
   ldr(x8, bctx(offsetof(A64BackendContext, reserve_helper_)));
   ubfx(w9, w1, A64_RESERVE_GRANULE_SHIFT, A64_RESERVE_ENTRY_BITS);
   add(x8, x8, x9, LSL, 2);
-  ldar(w10, ptr(x8));
+  // LDAPR on FEAT_LRCPC, matching EmitTryAcquireReservation: reserve_helper_
+  // entries are always 4-byte aligned, so no SIGBUS risk and no stall behind
+  // an earlier STLR of another granule.
+  if (IsFeatureEnabled(kA64EmitLRCPC)) {
+    ldapr(w10, ptr(x8));
+  } else {
+    ldar(w10, ptr(x8));
+  }
   str(w1, bctx(offsetof(A64BackendContext, reserve_address)));
   ldr(w11, bctx(offsetof(A64BackendContext, flags)));
   orr(w11, w11, kReserveFlagBit);
@@ -3261,7 +3268,8 @@ namespace {
 A64CodegenFingerprint CurrentA64CodegenFingerprint() {
   return MakeA64CodegenFingerprint(
       cvars::a64_dynamic_return_site_helper, cvars::a64_direct_calls,
-      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint);
+      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint,
+      /*guest_mem_uxtw_fp_swap=*/true);
 }
 }  // namespace
 

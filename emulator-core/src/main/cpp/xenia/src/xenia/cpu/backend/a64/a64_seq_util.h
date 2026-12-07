@@ -315,6 +315,27 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
   }
 }
 
+// The host operand of a plain guest load or store. On hosts that need no
+// 0xE0000000 remap (4 KB allocation granularity, or 16 KB when
+// LOAD_STORE_NO_PHYSICAL_SKEW proves the address avoids 0xE0000000), a guest
+// address held in a register is addressed as [membase, wN, uxtw]: the access
+// zero-extends it, eliminating the `mov w0, wN` of ComputeMemoryAddress
+// (wmarti 59d83a39f). Otherwise, or for a constant, it is [membase, w0, uxtw]
+// after ComputeMemoryAddress (equivalent to [x21, x0]). mmio_handler.cc
+// decodes both forms for the fault path. Leaves x0 untouched in the folded
+// form, so a caller wanting the address afterwards (tracing) must call
+// ComputeMemoryAddress itself.
+inline Xbyak_aarch64::AdrExt GuestMemOperand(A64Emitter& e, const I64Op& guest,
+                                             bool skip_physical_skew = false) {
+  using namespace Xbyak_aarch64;
+  if (!guest.is_constant &&
+      (xe::memory::allocation_granularity() <= 0x1000 || skip_physical_skew)) {
+    return ptr(e.GetMembaseReg(), WReg(guest.reg().getIdx()), UXTW);
+  }
+  const XReg addr = ComputeMemoryAddress(e, guest, skip_physical_skew);
+  return ptr(e.GetMembaseReg(), WReg(addr.getIdx()), UXTW);
+}
+
 // Emit w0 = zext32(uint32(base) + offset) for a constant guest offset.
 // Guest address arithmetic wraps at 32 bits before the host membase is
 // applied; the W-register add/sub forms both provide that wrap and clear bits
