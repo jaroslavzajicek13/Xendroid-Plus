@@ -2140,18 +2140,26 @@ void CommandProcessor::WorkerThreadMain() {
 }
 
 void CommandProcessor::Pause() {
-  if (paused_.exchange(true)) {
-    return;
+  uint32_t resume_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+    if (paused_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    paused_.store(true, std::memory_order_release);
+    resume_count = resume_count_.load(std::memory_order_relaxed);
+    if (worker_parked_ && parked_resume_count_ != resume_count) {
+      worker_parked_ = false;
+    }
   }
 
   // Bounded wait with shared_ptr<Fence> (dfdx047/Xenolith d823399f0 /
   // aenu1/ax360e 55fb40b): a worker stuck mid-packet (WAIT_REG_MEM or a guest
   // callback) must not hang the UI thread or UAF a stack-allocated fence. The
   // worker parks until the Resume() pairing with this Pause() (counted via
-  // resume_count_), and XSAV checkpoints additionally require
-  // WaitForWorkerParkedForCheckpoint().
+  // resume_count_ under pause_checkpoint_mutex_), and XSAV checkpoints
+  // additionally require WaitForWorkerParkedForCheckpoint().
   auto fence = std::make_shared<threading::Fence>();
-  const uint32_t resume_count = resume_count_.load(std::memory_order_acquire);
   CallInThread([this, fence, resume_count]() {
     AwaitHeldSignalsAndMemexport();
     // Allow backends (e.g. Vulkan async Submit Worker) to drain all queued
@@ -2160,22 +2168,29 @@ void CommandProcessor::Pause() {
     // during onPause, surface recreation, or savestate Save/Load.
     OnPause();
     ClearMarkPauseYield();
+    bool should_park = false;
     {
       std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
-      if (resume_count_.load(std::memory_order_acquire) == resume_count) {
+      if (paused_.load(std::memory_order_relaxed) &&
+          resume_count_.load(std::memory_order_relaxed) == resume_count) {
         worker_parked_ = true;
+        parked_resume_count_ = resume_count;
+        should_park = true;
       }
     }
     pause_checkpoint_cv_.notify_all();
     fence->Signal();
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.
-    while (resume_count_.load(std::memory_order_acquire) == resume_count) {
+    while (should_park) {
       threading::Wait(pause_resume_event_.get(), false);
-    }
-    {
       std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
-      worker_parked_ = false;
+      if (resume_count_.load(std::memory_order_relaxed) != resume_count) {
+        if (worker_parked_ && parked_resume_count_ == resume_count) {
+          worker_parked_ = false;
+        }
+        should_park = false;
+      }
     }
     OnResume();
   });
@@ -2188,29 +2203,37 @@ void CommandProcessor::Pause() {
 }
 
 void CommandProcessor::Resume() {
-  if (!paused_.exchange(false)) {
-    return;
-  }
-
   {
     std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+    if (!paused_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    paused_.store(false, std::memory_order_release);
     worker_parked_ = false;
+    resume_count_.fetch_add(1, std::memory_order_release);
+    pause_resume_event_->Set();
   }
-  resume_count_.fetch_add(1, std::memory_order_release);
-  pause_resume_event_->Set();
   pause_checkpoint_cv_.notify_all();
 }
 
 bool CommandProcessor::WaitForWorkerParkedForCheckpoint(
     std::chrono::milliseconds timeout) {
   std::unique_lock<std::mutex> lock(pause_checkpoint_mutex_);
-  if (!paused_.load(std::memory_order_acquire)) {
+  if (!paused_.load(std::memory_order_relaxed)) {
     return false;
   }
-  pause_checkpoint_cv_.wait_for(lock, timeout, [this]() {
-    return worker_parked_ || !paused_.load(std::memory_order_acquire);
+  const uint32_t expected_resume_count =
+      resume_count_.load(std::memory_order_relaxed);
+  pause_checkpoint_cv_.wait_for(lock, timeout, [this, expected_resume_count]() {
+    return !paused_.load(std::memory_order_relaxed) ||
+           resume_count_.load(std::memory_order_relaxed) !=
+               expected_resume_count ||
+           (worker_parked_ && parked_resume_count_ == expected_resume_count);
   });
-  return worker_parked_ && paused_.load(std::memory_order_acquire);
+  return paused_.load(std::memory_order_relaxed) &&
+         resume_count_.load(std::memory_order_relaxed) ==
+             expected_resume_count &&
+         worker_parked_ && parked_resume_count_ == expected_resume_count;
 }
 
 void CommandProcessor::RebindHostThreadHandle() {

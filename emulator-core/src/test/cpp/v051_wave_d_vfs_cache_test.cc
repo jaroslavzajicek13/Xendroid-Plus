@@ -22,6 +22,7 @@ using xendroid::vfs_cache::IsValidTitleIdDirName;
 using xendroid::vfs_cache::kDefaultCachePartitionMaxMb;
 using xendroid::vfs_cache::kMinAutoMountCacheFreeBytes;
 using xendroid::vfs_cache::QueryAvailableSpaceBytes;
+using xendroid::vfs_cache::ResolveCacheTitleId;
 
 struct ScopedTempDir {
   std::filesystem::path path;
@@ -69,6 +70,14 @@ void TestTitleIdFormattingAndValidation() {
   assert(FormatTitleIdHex(0x545407F2u) == "545407F2");
   assert(FormatTitleIdHex(0x00000000u) == "00000000");
   assert(FormatTitleIdHex(0x00ABCDEFu) == "00ABCDEF");
+
+  // P1-9: ResolveCacheTitleId preserves target title ID or falls back to
+  // pre-Shutdown prev_title_id so RelaunchTitle/ResetTitle never drop to 0.
+  static_assert(ResolveCacheTitleId(0x555307D4u, 0x545407F2u) == 0x555307D4u);
+  static_assert(ResolveCacheTitleId(0u, 0x545407F2u) == 0x545407F2u);
+  static_assert(ResolveCacheTitleId(0u, 0u) == 0u);
+  assert(ResolveCacheTitleId(0x584114C6u, 0x4D5307F1u) == 0x584114C6u);
+  assert(ResolveCacheTitleId(0u, 0x4D5307F1u) == 0x4D5307F1u);
 
   assert(IsValidTitleIdDirName("545407F2"));
   assert(IsValidTitleIdDirName("4d5307f1"));
@@ -294,9 +303,67 @@ void TestSourceContracts(const std::string& cpp_root) {
   assert(emu_cpp.find("emu->storage_root() / \"cache1\"") == std::string::npos);
 
   assert(cvar_h.find("has_explicit_value()") != std::string::npos);
+  const std::string emu_h =
+      ReadTextFile(cpp_root + "/xenia/src/xenia/emulator.h");
+  assert(emu_h.find("void MountStandardDrives(uint32_t cache_title_id = 0);") !=
+         std::string::npos);
   assert(emu_cc.find("EnsureCachePartitionDirs(") != std::string::npos);
   assert(default_toml.find("cache_partition_max_mb = 4096") !=
          std::string::npos);
+
+  // P1-8: default_config.toml MUST NOT set an uncommented `mount_cache = ...`
+  // key, otherwise ConfigStore.openLiveSnapshot() sets has_explicit_value() =
+  // true on every Android boot and kills the >= 6 GiB auto-mount policy.
+  {
+    std::istringstream toml_lines(default_toml);
+    std::string line;
+    while (std::getline(toml_lines, line)) {
+      const size_t first = line.find_first_not_of(" \t\r\n");
+      if (first == std::string::npos || line[first] == '#') {
+        continue;
+      }
+      const std::string trimmed = line.substr(first);
+      assert(trimmed.rfind("mount_cache", 0) != 0);
+    }
+  }
+
+  // P1-9: RelaunchTitle and ResetTitle capture prev_title_id BEFORE Shutdown()
+  // clears title_id_, pass it to MountStandardDrives(uint32_t), and
+  // MountStandardDrives applies LRU quota eviction and mtime touch.
+  {
+    const size_t relaunch_pos = emu_cc.find("void Emulator::RelaunchTitle(");
+    const size_t reset_pos = emu_cc.find("void Emulator::ResetTitle()");
+    const size_t mount_pos =
+        emu_cc.find("void Emulator::MountStandardDrives(uint32_t");
+    assert(relaunch_pos != std::string::npos);
+    assert(reset_pos != std::string::npos && reset_pos > relaunch_pos);
+    assert(mount_pos != std::string::npos && mount_pos > reset_pos);
+
+    const std::string relaunch_body =
+        emu_cc.substr(relaunch_pos, reset_pos - relaunch_pos);
+    const size_t r_prev = relaunch_body.find("prev_title_id = title_id_.value_or(0);");
+    const size_t r_shut = relaunch_body.find("Shutdown();");
+    assert(r_prev != std::string::npos && r_shut != std::string::npos &&
+           r_prev < r_shut);
+    assert(relaunch_body.find("MountStandardDrives(relaunch_cache_title_id);") !=
+           std::string::npos);
+
+    const std::string reset_body =
+        emu_cc.substr(reset_pos, mount_pos - reset_pos);
+    const size_t s_prev = reset_body.find("prev_title_id = title_id_.value_or(0);");
+    const size_t s_shut = reset_body.find("Shutdown();");
+    assert(s_prev != std::string::npos && s_shut != std::string::npos &&
+           s_prev < s_shut);
+    assert(reset_body.find("MountStandardDrives(reset_cache_title_id);") !=
+           std::string::npos);
+
+    const std::string mount_body = emu_cc.substr(mount_pos, 4500);
+    assert(mount_body.find("ResolveCacheTitleId(cache_title_id") !=
+           std::string::npos);
+    assert(mount_body.find("EnforceVfsCacheQuota(") != std::string::npos);
+    assert(mount_body.find("std::filesystem::last_write_time(") !=
+           std::string::npos);
+  }
 }
 
 }  // namespace

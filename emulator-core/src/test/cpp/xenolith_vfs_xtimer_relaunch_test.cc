@@ -208,35 +208,74 @@ void TestAtomicHeaderDurability() {
   std::filesystem::remove_all(dir, ec);
 }
 
-// B6 lock-order & TSan stress test: models XTimer::SetTimer / Cancel /
-// Initialize / CancelAll where the final release of an XThread acquires the
-// global lock (which CancelAll holds BEFORE timer_lock_). Dropping
-// old_apc_thread outside timer_lock_ prevents ABBA deadlock under heavy
-// concurrency.
+// B6 / P1-12 lock-order & TSan stress test: models XTimer::SetTimer / Cancel /
+// Initialize / CancelAll where:
+// 1. SystemHeapAlloc/Free acquires global_lock (must happen OUTSIDE timer_lock_
+//    in SetTimer so it cannot ABBA against CancelAll's global -> timer_lock_).
+// 2. The final release of an XThread (~MockThread) acquires BOTH global_lock
+//    AND live_timers_lock (e.g., destroying an owned timer), so CancelAll must
+//    collect detached APC thread refs and drop them AFTER releasing
+//    live_timers_lock!
 void TestXTimerAbbaDeadlockPrevention() {
   // Mirrors Xenia's global_critical_region, which is a recursive_mutex.
   std::recursive_mutex global_lock;
   std::mutex live_timers_lock;
   std::atomic<int> threads_destroyed{0};
+  std::atomic<uint32_t> next_apc_addr{0x80001000u};
+  std::atomic<int> live_apc_allocs{0};
+
+  struct MockSystemHeap {
+    std::recursive_mutex* global_lock_ptr;
+    std::atomic<uint32_t>* next_addr;
+    std::atomic<int>* live_allocs;
+    uint32_t Alloc() {
+      std::lock_guard<std::recursive_mutex> g(*global_lock_ptr);
+      live_allocs->fetch_add(1, std::memory_order_relaxed);
+      return next_addr->fetch_add(0x40u, std::memory_order_relaxed);
+    }
+    void Free(uint32_t ptr) {
+      if (!ptr) {
+        return;
+      }
+      std::lock_guard<std::recursive_mutex> g(*global_lock_ptr);
+      live_allocs->fetch_sub(1, std::memory_order_relaxed);
+    }
+  };
+  MockSystemHeap heap{&global_lock, &next_apc_addr, &live_apc_allocs};
 
   struct MockThread {
     std::recursive_mutex* global_lock_ptr;
+    std::mutex* live_timers_lock_ptr;
     std::atomic<int>* destroyed_counter;
     std::atomic<int> apc_removed{0};
-    MockThread(std::recursive_mutex* gl, std::atomic<int>* dc)
-        : global_lock_ptr(gl), destroyed_counter(dc) {}
+    MockThread(std::recursive_mutex* gl, std::mutex* ltl,
+               std::atomic<int>* dc)
+        : global_lock_ptr(gl),
+          live_timers_lock_ptr(ltl),
+          destroyed_counter(dc) {}
     void RemoveOwnedApc() { apc_removed.fetch_add(1, std::memory_order_relaxed); }
     ~MockThread() {
-      // Mirrors ~XThread releasing object table entry under global lock.
+      // Mirrors ~XThread releasing object table entry under global lock and
+      // potentially destroying a child XTimer (which takes live_timers_lock!).
       std::lock_guard<std::recursive_mutex> g(*global_lock_ptr);
+      std::lock_guard<std::mutex> ltl(*live_timers_lock_ptr);
       destroyed_counter->fetch_add(1, std::memory_order_relaxed);
     }
   };
 
   struct MockTimer {
+    MockSystemHeap* heap_ptr;
     std::mutex timer_lock;
     bool initialized = false;
+    uint32_t apc_ptr = 0;
     std::shared_ptr<MockThread> apc_thread;
+
+    explicit MockTimer(MockSystemHeap* h) : heap_ptr(h) {}
+    ~MockTimer() {
+      if (apc_ptr) {
+        heap_ptr->Free(apc_ptr);
+      }
+    }
 
     void Initialize() {
       std::lock_guard<std::mutex> lock(timer_lock);
@@ -251,27 +290,54 @@ void TestXTimerAbbaDeadlockPrevention() {
     }
 
     void SetTimer(std::shared_ptr<MockThread> next_thread) {
+      // P1-12: pre-allocate apc_ptr OUTSIDE timer_lock!
+      uint32_t prealloc_apc = 0;
+      {
+        bool need_alloc = false;
+        {
+          std::lock_guard<std::mutex> lock(timer_lock);
+          need_alloc = (apc_ptr == 0);
+        }
+        if (need_alloc) {
+          prealloc_apc = heap_ptr->Alloc();
+        }
+      }
+      uint32_t unused_apc = 0;
       std::shared_ptr<MockThread> old_apc_thread;
       {
         std::lock_guard<std::mutex> lock(timer_lock);
+        if (prealloc_apc) {
+          if (!apc_ptr) {
+            apc_ptr = prealloc_apc;
+          } else {
+            unused_apc = prealloc_apc;
+          }
+        }
         if (!initialized) {
           return;
         }
         old_apc_thread = RemoveApcLocked();
         apc_thread = std::move(next_thread);
       }
+      if (unused_apc) {
+        heap_ptr->Free(unused_apc);
+      }
       // old_apc_thread drops here, OUTSIDE timer_lock.
+    }
+
+    void CancelInternal(std::shared_ptr<MockThread>* out_old_apc_thread) {
+      std::lock_guard<std::mutex> lock(timer_lock);
+      if (!initialized) {
+        return;
+      }
+      if (out_old_apc_thread) {
+        *out_old_apc_thread = RemoveApcLocked();
+      }
     }
 
     void Cancel() {
       std::shared_ptr<MockThread> old_apc_thread;
-      {
-        std::lock_guard<std::mutex> lock(timer_lock);
-        if (!initialized) {
-          return;
-        }
-        old_apc_thread = RemoveApcLocked();
-      }
+      CancelInternal(&old_apc_thread);
       // old_apc_thread drops here, OUTSIDE timer_lock.
     }
   };
@@ -279,18 +345,19 @@ void TestXTimerAbbaDeadlockPrevention() {
   std::vector<std::unique_ptr<MockTimer>> live_timers;
   std::atomic<bool> stop{false};
 
-  // Pre-seed timers.
+  // Pre-seed timers (with apc_ptr == 0 so SetTimer exercises prealloc races).
   for (int i = 0; i < 8; ++i) {
-    auto t = std::make_unique<MockTimer>();
+    auto t = std::make_unique<MockTimer>(&heap);
     t->Initialize();
     live_timers.push_back(std::move(t));
   }
 
-  // Thread 1 & 2: SetTimer + Cancel (dropping last ref to MockThread -> takes
-  // global_lock AFTER releasing timer_lock).
+  // Thread 1 & 2: SetTimer + Cancel (allocating apc_ptr and dropping last ref
+  // to MockThread OUTSIDE timer_lock).
   auto worker = [&](int seed) {
     for (int iter = 0; iter < 500; ++iter) {
-      auto th = std::make_shared<MockThread>(&global_lock, &threads_destroyed);
+      auto th = std::make_shared<MockThread>(&global_lock, &live_timers_lock,
+                                             &threads_destroyed);
       MockTimer* t = nullptr;
       {
         std::lock_guard<std::mutex> lk(live_timers_lock);
@@ -305,22 +372,31 @@ void TestXTimerAbbaDeadlockPrevention() {
   };
 
   // Thread 3: CancelAll (acquires global_lock -> live_timers_lock ->
-  // timer_lock, exact inverse order if old_apc_thread were dropped inside
-  // timer_lock!).
+  // timer_lock, collecting detached APC thread refs to drop AFTER releasing
+  // live_timers_lock so ~MockThread can safely acquire live_timers_lock!).
   std::thread cancel_all_thread([&]() {
     while (!stop.load(std::memory_order_acquire)) {
       std::lock_guard<std::recursive_mutex> g(global_lock);
-      std::lock_guard<std::mutex> lk(live_timers_lock);
-      for (auto& t : live_timers) {
-        t->Cancel();
+      std::vector<std::shared_ptr<MockThread>> dropped_apc_threads;
+      {
+        std::lock_guard<std::mutex> lk(live_timers_lock);
+        dropped_apc_threads.reserve(live_timers.size());
+        for (auto& t : live_timers) {
+          std::shared_ptr<MockThread> old_th;
+          t->CancelInternal(&old_th);
+          if (old_th) {
+            dropped_apc_threads.push_back(std::move(old_th));
+          }
+        }
       }
+      // dropped_apc_threads destroyed here, OUTSIDE live_timers_lock!
     }
   });
 
   // Thread 4: Initialize race check (mirrors Initialize locking timer_lock_).
   std::thread init_thread([&]() {
     for (int i = 0; i < 16; ++i) {
-      auto t = std::make_unique<MockTimer>();
+      auto t = std::make_unique<MockTimer>(&heap);
       MockTimer* raw = t.get();
       {
         std::lock_guard<std::mutex> lk(live_timers_lock);
@@ -338,12 +414,15 @@ void TestXTimerAbbaDeadlockPrevention() {
   stop.store(true, std::memory_order_release);
   cancel_all_thread.join();
 
-  // Final cleanup of remaining timer references.
+  // Final cleanup of remaining timer references & heap allocations.
   for (auto& t : live_timers) {
     t->Cancel();
   }
+  live_timers.clear();
   Check(threads_destroyed.load(std::memory_order_relaxed) == 1000,
         "all 1000 MockThread refs destroyed cleanly with 0 ABBA deadlock");
+  Check(live_apc_allocs.load(std::memory_order_relaxed) == 0,
+        "all preallocated & duplicate APC heap blocks freed with 0 leaks");
 }
 
 void TestSourceContracts(const std::string& cpp_root) {
@@ -395,19 +474,41 @@ void TestSourceContracts(const std::string& cpp_root) {
             null_cc.find("::fsync(dir_fd)") != std::string::npos,
         "A5.5 / Guard D7: NullDevice::SaveCacheHeader uses .tmp+fflush+fsync+rename+parent fsync");
 
-  // B6: XTimer RemoveApc drops old_apc_thread outside timer_lock_ + Initialize locks timer_lock_.
+  // B6 / P1-12: XTimer RemoveApc drops old_apc_thread outside timer_lock_,
+  // CancelAll collects detached refs and drops them outside LiveTimersLock(),
+  // and SetTimer/PostRestore pre-allocate apc_ptr_ outside timer_lock_ (zero
+  // SystemHeapAlloc inside ArmLocked).
   std::string xtimer_h =
       ReadAll(cpp_root + "/xenia/src/xenia/kernel/xtimer.h");
   std::string xtimer_cc =
       ReadAll(cpp_root + "/xenia/src/xenia/kernel/xtimer.cc");
   Check(xtimer_h.find("object_ref<XThread> RemoveApc();") != std::string::npos,
         "B6: XTimer::RemoveApc returns object_ref<XThread>");
+  Check(xtimer_h.find("CancelInternal(object_ref<XThread>*") !=
+            std::string::npos,
+        "P1-12: XTimer declares CancelInternal");
   Check(xtimer_cc.find("object_ref<XThread> old_apc_thread;") !=
             std::string::npos &&
             xtimer_cc.find("old_apc_thread = RemoveApc();") !=
                 std::string::npos &&
             xtimer_cc.find("if (!timer_) {") != std::string::npos,
         "B6: XTimer drops old_apc_thread outside timer_lock_ and guards timer_");
+  Check(xtimer_cc.find("dropped_apc_threads") != std::string::npos &&
+            xtimer_cc.find("timer->CancelInternal(&old_apc_thread);") !=
+                std::string::npos,
+        "P1-12: XTimer::CancelAll drops APC threads outside LiveTimersLock()");
+  Check(xtimer_cc.find("prealloc_apc = memory()->SystemHeapAlloc(XAPC::kSize);") !=
+            std::string::npos &&
+            xtimer_cc.find("memory()->SystemHeapFree(unused_apc);") !=
+                std::string::npos,
+        "P1-12: XTimer pre-allocates apc_ptr_ outside timer_lock_");
+  const size_t arm_pos = xtimer_cc.find("bool XTimer::ArmLocked(");
+  const size_t set_pos = xtimer_cc.find("X_STATUS XTimer::SetTimer(");
+  Check(arm_pos != std::string::npos && set_pos != std::string::npos &&
+            arm_pos < set_pos &&
+            xtimer_cc.substr(arm_pos, set_pos - arm_pos)
+                    .find("SystemHeapAlloc(") == std::string::npos,
+        "P1-12: XTimer::ArmLocked never calls SystemHeapAlloc under timer_lock_");
 
   // B7: RegisterVideoExports zeros vd_system_command_buffer_id* + RelaunchTitle WaitForWorkerReady(30s).
   std::string video_cc =

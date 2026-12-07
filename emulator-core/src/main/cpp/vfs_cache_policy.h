@@ -37,6 +37,14 @@ inline std::string FormatTitleIdHex(uint32_t title_id) {
   return std::string(buf);
 }
 
+// Picks the first non-zero title ID for per-title VFS cache isolation during
+// RelaunchTitle / ResetTitle (where Shutdown() clears Emulator::title_id_
+// before MountStandardDrives() runs).
+constexpr uint32_t ResolveCacheTitleId(uint32_t preferred_title_id,
+                                       uint32_t fallback_title_id) noexcept {
+  return preferred_title_id != 0 ? preferred_title_id : fallback_title_id;
+}
+
 // Strict 8-hex-digit title directory validator so quota eviction never touches
 // arbitrary files, parent traversal names, or non-title directories.
 inline bool IsValidTitleIdDirName(std::string_view name) {

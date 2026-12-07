@@ -94,12 +94,24 @@ void XTimer::InitializeNative(void* native_ptr,
 }
 
 void XTimer::CancelAll() {
-  // Global lock first, as ~XTimer is entered holding it.
+  // Global lock first, as ~XTimer is entered holding it. Collect detached APC
+  // thread references and drop them AFTER releasing LiveTimersLock() so
+  // ~XThread cannot re-enter non-recursive LiveTimersLock() (P1-12).
   auto global_lock = xe::global_critical_region::AcquireDirect();
-  std::lock_guard<std::mutex> lock(LiveTimersLock());
-  for (XTimer* timer : LiveTimers()) {
-    // Cancel() checks timer_ under timer_lock_.
-    timer->Cancel();
+  std::vector<object_ref<XThread>> dropped_apc_threads;
+  {
+    std::lock_guard<std::mutex> lock(LiveTimersLock());
+    const auto& timers = LiveTimers();
+    dropped_apc_threads.reserve(timers.size());
+    for (XTimer* timer : timers) {
+      // CancelInternal() checks timer_ under timer_lock_ and hands back the
+      // detached APC thread ref to drop outside LiveTimersLock().
+      object_ref<XThread> old_apc_thread;
+      timer->CancelInternal(&old_apc_thread);
+      if (old_apc_thread) {
+        dropped_apc_threads.push_back(std::move(old_apc_thread));
+      }
+    }
   }
 }
 
@@ -112,11 +124,10 @@ bool XTimer::ArmLocked(xe::chrono::WinSystemClock::time_point due_tp,
   XThread* cb_thread = nullptr;
   uint32_t cb_apc = 0;
   if (routine) {
+    // Callers pre-allocate apc_ptr_ outside timer_lock_ so SystemHeapAlloc
+    // never acquires global_critical_region_ while holding timer_lock_ (ABBA).
     if (!apc_ptr_) {
-      apc_ptr_ = memory()->SystemHeapAlloc(XAPC::kSize);
-      if (!apc_ptr_) {
-        return false;
-      }
+      return false;
     }
     apc_thread_ = apc_thread ? std::move(apc_thread)
                              : retain_object(XThread::GetCurrentThread());
@@ -201,69 +212,104 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   using xe::chrono::WinSystemClock;
   using xe::chrono::XSystemClock;
 
+  // Pre-allocate apc_ptr_ outside timer_lock_ so SystemHeapAlloc (which takes
+  // global_critical_region_) cannot invert CancelAll's global -> timer_lock_
+  // order (P1-12). Any duplicate from a racing SetTimer is freed after unlock.
+  uint32_t prealloc_apc = 0;
+  if (routine) {
+    bool need_apc_alloc = false;
+    {
+      std::lock_guard<std::mutex> lock(timer_lock_);
+      need_apc_alloc = (apc_ptr_ == 0);
+    }
+    if (need_apc_alloc) {
+      prealloc_apc = memory()->SystemHeapAlloc(XAPC::kSize);
+      if (!prealloc_apc) {
+        return X_STATUS_NO_MEMORY;
+      }
+    }
+  }
+
   // Declared before the lock so the previous APC thread's reference is
   // dropped after timer_lock_ is released (see RemoveApc).
   object_ref<XThread> old_apc_thread;
-  std::lock_guard<std::mutex> lock(timer_lock_);
+  uint32_t unused_apc = 0;
+  X_STATUS status = X_STATUS_SUCCESS;
+  {
+    std::lock_guard<std::mutex> lock(timer_lock_);
 
-  period_ms = Clock::ScaleGuestDurationMillis(period_ms);
-  WinSystemClock::time_point due_tp;
-  if (due_time < 0) {
-    // Any timer implementation uses absolute times eventually, convert as early
-    // as possible for increased accuracy
-    auto after = xe::chrono::hundrednanoseconds(-due_time);
-    due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
-  } else {
-    due_tp = date::clock_cast<WinSystemClock>(
-        XSystemClock::from_file_time(due_time));
-  }
+    if (prealloc_apc) {
+      if (!apc_ptr_) {
+        apc_ptr_ = prealloc_apc;
+      } else {
+        unused_apc = prealloc_apc;
+      }
+    }
 
-  // Guests pass an absolute due time of 0 (the 1601 NT epoch) to mean "fire
-  // immediately". Casting that to the host's steady_clock overflows int64 and
-  // yields a far-future deadline the timer never reaches, so clamp a past-due
-  // time here, where the comparison cannot overflow.
-  auto now_wsc = WinSystemClock::now();
-  if (due_tp < now_wsc) {
-    due_tp = now_wsc;
-  }
+    period_ms = Clock::ScaleGuestDurationMillis(period_ms);
+    WinSystemClock::time_point due_tp;
+    if (due_time < 0) {
+      // Any timer implementation uses absolute times eventually, convert as
+      // early as possible for increased accuracy
+      auto after = xe::chrono::hundrednanoseconds(-due_time);
+      due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
+    } else {
+      due_tp = date::clock_cast<WinSystemClock>(
+          XSystemClock::from_file_time(due_time));
+    }
 
-  // The previous expiry must not be able to queue the APC while it is reused.
-  timer_->Cancel();
-  armed_gen_.store(0, std::memory_order_release);
-  old_apc_thread = RemoveApc();
-  if (signal_) {
-    // KeSetTimer clears the signal state.
-    signal_->Reset();
-  }
+    // Guests pass an absolute due time of 0 (the 1601 NT epoch) to mean "fire
+    // immediately". Casting that to the host's steady_clock overflows int64 and
+    // yields a far-future deadline the timer never reaches, so clamp a past-due
+    // time here, where the comparison cannot overflow.
+    auto now_wsc = WinSystemClock::now();
+    if (due_tp < now_wsc) {
+      due_tp = now_wsc;
+    }
 
-  if (routine && !apc_ptr_) {
-    apc_ptr_ = memory()->SystemHeapAlloc(XAPC::kSize);
-    if (!apc_ptr_) {
-      return X_STATUS_NO_MEMORY;
+    // The previous expiry must not be able to queue the APC while it is reused.
+    timer_->Cancel();
+    armed_gen_.store(0, std::memory_order_release);
+    old_apc_thread = RemoveApc();
+    if (signal_) {
+      // KeSetTimer clears the signal state.
+      signal_->Reset();
+    }
+
+    const bool result =
+        ArmLocked(due_tp, period_ms, routine, routine_arg, dpc, nullptr);
+
+    if (resume) {
+      XThread::SetLastError(X_ERROR_NOT_SUPPORTED);
+      status = X_STATUS_TIMER_RESUME_IGNORED;
+    } else {
+      status = result ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
     }
   }
-  const bool result =
-      ArmLocked(due_tp, period_ms, routine, routine_arg, dpc, nullptr);
 
-  if (resume) {
-    XThread::SetLastError(X_ERROR_NOT_SUPPORTED);
-    return X_STATUS_TIMER_RESUME_IGNORED;
+  if (unused_apc) {
+    memory()->SystemHeapFree(unused_apc);
   }
-
-  return result ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  return status;
 }
 
-X_STATUS XTimer::Cancel() {
-  // Released after timer_lock_ (see RemoveApc).
-  object_ref<XThread> old_apc_thread;
+X_STATUS XTimer::CancelInternal(object_ref<XThread>* out_old_apc_thread) {
   std::lock_guard<std::mutex> lock(timer_lock_);
   if (!timer_) {
     return X_STATUS_UNSUCCESSFUL;
   }
   bool result = timer_->Cancel();
   armed_gen_.store(0, std::memory_order_release);
-  old_apc_thread = RemoveApc();
+  if (out_old_apc_thread) {
+    *out_old_apc_thread = RemoveApc();
+  }
   return result ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
+X_STATUS XTimer::Cancel() {
+  // Released after timer_lock_ (see RemoveApc).
+  object_ref<XThread> old_apc_thread;
+  return CancelInternal(&old_apc_thread);
 }
 
 bool XTimer::IsSignaled() {
@@ -376,13 +422,40 @@ bool XTimer::PostRestore() {
       XELOGW("XTimer::PostRestore {:08X}: missing APC thread", handle());
       return true;
     }
+    uint32_t prealloc_apc = 0;
+    if (routine_) {
+      bool need_apc_alloc = false;
+      {
+        std::lock_guard<std::mutex> lock(timer_lock_);
+        need_apc_alloc = (apc_ptr_ == 0);
+      }
+      if (need_apc_alloc) {
+        prealloc_apc = memory()->SystemHeapAlloc(XAPC::kSize);
+        if (!prealloc_apc) {
+          return false;
+        }
+      }
+    }
     const auto due_tp =
         xe::chrono::WinSystemClock::now() +
         std::chrono::duration_cast<xe::chrono::WinSystemClock::duration>(
             std::chrono::nanoseconds(std::max<int64_t>(0, remaining_ns)));
-    std::lock_guard<std::mutex> lock(timer_lock_);
-    ArmLocked(due_tp, period_ms_, routine_, routine_arg_, dpc_,
-              std::move(apc_thread));
+    uint32_t unused_apc = 0;
+    {
+      std::lock_guard<std::mutex> lock(timer_lock_);
+      if (prealloc_apc) {
+        if (!apc_ptr_) {
+          apc_ptr_ = prealloc_apc;
+        } else {
+          unused_apc = prealloc_apc;
+        }
+      }
+      ArmLocked(due_tp, period_ms_, routine_, routine_arg_, dpc_,
+                std::move(apc_thread));
+    }
+    if (unused_apc) {
+      memory()->SystemHeapFree(unused_apc);
+    }
   } else if (signaled && !signal_) {
     // Non-cooperative path fallback: fire immediately once so manual-reset host
     // timer becomes signaled.

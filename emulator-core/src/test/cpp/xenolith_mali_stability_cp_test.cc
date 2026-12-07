@@ -134,58 +134,91 @@ class MockCommandProcessorPause {
   }
 
   bool Pause(std::chrono::milliseconds wait_timeout) {
-    if (paused_.exchange(true)) {
-      return true;
+    uint32_t rc = 0;
+    {
+      std::lock_guard<std::mutex> lk(cp_mu_);
+      if (paused_.load(std::memory_order_relaxed)) {
+        return true;
+      }
+      paused_.store(true, std::memory_order_release);
+      rc = resume_count_.load(std::memory_order_relaxed);
+      if (worker_parked_ && parked_resume_count_ != rc) {
+        worker_parked_ = false;
+      }
     }
     auto fence = std::make_shared<MockPauseableFence>();
-    const uint32_t rc = resume_count_.load(std::memory_order_acquire);
     Enqueue([this, fence, rc]() {
       const int delay_ms = worker_delay_ms_.load(std::memory_order_acquire);
       if (delay_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
       }
+      bool should_park = false;
       {
         std::lock_guard<std::mutex> lk(cp_mu_);
-        if (resume_count_.load(std::memory_order_acquire) == rc) {
+        if (paused_.load(std::memory_order_relaxed) &&
+            resume_count_.load(std::memory_order_relaxed) == rc) {
           worker_parked_ = true;
+          parked_resume_count_ = rc;
+          should_park = true;
         }
       }
       cp_cv_.notify_all();
       fence->Signal();
-      std::unique_lock<std::mutex> rk(resume_mu_);
-      resume_cv_.wait(rk, [this, rc]() {
-        return resume_count_.load(std::memory_order_acquire) != rc;
-      });
-      {
+      while (should_park) {
+        {
+          std::unique_lock<std::mutex> rk(resume_mu_);
+          resume_cv_.wait(rk, [this]() { return resume_event_signaled_; });
+          resume_event_signaled_ = false;
+        }
         std::lock_guard<std::mutex> lk(cp_mu_);
-        worker_parked_ = false;
+        if (resume_count_.load(std::memory_order_relaxed) != rc) {
+          if (worker_parked_ && parked_resume_count_ == rc) {
+            worker_parked_ = false;
+          }
+          should_park = false;
+        }
       }
+      on_resume_count_.fetch_add(1, std::memory_order_acq_rel);
     });
     return fence->WaitFor(wait_timeout);
   }
 
   void Resume() {
-    if (!paused_.exchange(false)) {
-      return;
-    }
     {
       std::lock_guard<std::mutex> lk(cp_mu_);
+      if (!paused_.load(std::memory_order_relaxed)) {
+        return;
+      }
+      paused_.store(false, std::memory_order_release);
       worker_parked_ = false;
+      resume_count_.fetch_add(1, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> rk(resume_mu_);
+        resume_event_signaled_ = true;
+      }
+      resume_cv_.notify_one();
     }
-    resume_count_.fetch_add(1, std::memory_order_release);
-    resume_cv_.notify_all();
     cp_cv_.notify_all();
   }
 
   bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lk(cp_mu_);
-    if (!paused_.load(std::memory_order_acquire)) {
+    if (!paused_.load(std::memory_order_relaxed)) {
       return false;
     }
-    cp_cv_.wait_for(lk, timeout, [this]() {
-      return worker_parked_ || !paused_.load(std::memory_order_acquire);
+    const uint32_t expected_rc = resume_count_.load(std::memory_order_relaxed);
+    cp_cv_.wait_for(lk, timeout, [this, expected_rc]() {
+      return !paused_.load(std::memory_order_relaxed) ||
+             resume_count_.load(std::memory_order_relaxed) != expected_rc ||
+             (worker_parked_ && parked_resume_count_ == expected_rc);
     });
-    return worker_parked_ && paused_.load(std::memory_order_acquire);
+    return paused_.load(std::memory_order_relaxed) &&
+           resume_count_.load(std::memory_order_relaxed) == expected_rc &&
+           worker_parked_ && parked_resume_count_ == expected_rc;
+  }
+
+  uint32_t on_resume_count() const {
+    return on_resume_count_.load(std::memory_order_acquire);
   }
 
  private:
@@ -224,10 +257,13 @@ class MockCommandProcessorPause {
 
   std::mutex resume_mu_;
   std::condition_variable resume_cv_;
+  bool resume_event_signaled_ = false;
 
   std::mutex cp_mu_;
   std::condition_variable cp_cv_;
   bool worker_parked_ = false;
+  uint32_t parked_resume_count_ = 0;
+  std::atomic<uint32_t> on_resume_count_{0};
 
   std::thread worker_;
 };
@@ -310,6 +346,54 @@ void TestBoundedPauseAndStrictCheckpointB15() {
   EXPECT_TRUE(
       cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(200)));
   cp.Resume();
+
+  // 4) P1-10 TSan stress: rapid Pause -> WaitForWorkerParkedForCheckpoint ->
+  //    verify worker stays parked (OnResume never runs while paused!) -> Resume
+  //    plus rapid Pause/Resume storm (eliminates Race A and Race B).
+  for (int iter = 0; iter < 250; ++iter) {
+    cp.SetWorkerDelay(std::chrono::milliseconds(0));
+    EXPECT_TRUE(cp.Pause(std::chrono::milliseconds(500)));
+    EXPECT_TRUE(
+        cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(500)));
+    const uint32_t resumes_before = cp.on_resume_count();
+    std::this_thread::yield();
+    // Worker must NOT have exited park / called OnResume() while checkpoint
+    // holds the pause!
+    EXPECT_EQ(cp.on_resume_count(), resumes_before);
+    cp.Resume();
+  }
+
+  // Concurrent Pause / Resume / WaitForWorkerParkedForCheckpoint storm.
+  {
+    std::atomic<bool> stop_storm{false};
+    std::thread p_thr([&]() {
+      for (int i = 0; i < 200; ++i) {
+        cp.Pause(std::chrono::milliseconds(50));
+        if ((i & 3) == 0) {
+          cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(20));
+        }
+        cp.Resume();
+      }
+      stop_storm.store(true, std::memory_order_release);
+    });
+    std::thread r_thr([&]() {
+      while (!stop_storm.load(std::memory_order_acquire)) {
+        cp.Pause(std::chrono::milliseconds(5));
+        cp.Resume();
+      }
+    });
+    p_thr.join();
+    r_thr.join();
+    cp.Resume();
+    // After the storm settles, a clean Pause + strict checkpoint must succeed.
+    EXPECT_TRUE(cp.Pause(std::chrono::milliseconds(500)));
+    EXPECT_TRUE(
+        cp.WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds(500)));
+    const uint32_t resumes_before = cp.on_resume_count();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(cp.on_resume_count(), resumes_before);
+    cp.Resume();
+  }
 }
 
 void TestSourceContracts(const std::filesystem::path& cpp_root) {
@@ -391,12 +475,20 @@ void TestSourceContracts(const std::filesystem::path& cpp_root) {
   EXPECT_TRUE(cmake.find("${_xe_shader_root}/gpu/shaders/*.glsli") !=
               std::string::npos);
 
-  // B15: CommandProcessor::Pause shared_ptr<Fence> + WaitFor + strict XSAV wait
+  // B15 / P1-10: CommandProcessor::Pause shared_ptr<Fence> + WaitFor + strict
+  // XSAV wait with parked_resume_count_ linearized under pause_checkpoint_mutex_.
+  const std::string cp_h = ReadFile(xenia / "gpu/command_processor.h");
+  EXPECT_TRUE(cp_h.find("uint32_t parked_resume_count_ = 0;") !=
+              std::string::npos);
   EXPECT_TRUE(cp_cc.find("std::make_shared<threading::Fence>()") !=
               std::string::npos);
   EXPECT_TRUE(cp_cc.find("fence->WaitFor(std::chrono::milliseconds(1000))") !=
               std::string::npos);
   EXPECT_TRUE(cp_cc.find("CommandProcessor::WaitForWorkerParkedForCheckpoint(") !=
+              std::string::npos);
+  EXPECT_TRUE(cp_cc.find("parked_resume_count_ = resume_count;") !=
+              std::string::npos);
+  EXPECT_TRUE(cp_cc.find("parked_resume_count_ == expected_resume_count") !=
               std::string::npos);
   const std::string emu_cc = ReadFile(xenia / "emulator.cc");
   EXPECT_TRUE(

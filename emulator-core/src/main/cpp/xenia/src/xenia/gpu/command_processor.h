@@ -1139,6 +1139,7 @@ class CommandProcessor {
   std::mutex pause_checkpoint_mutex_;
   std::condition_variable pause_checkpoint_cv_;
   bool worker_parked_ = false;
+  uint32_t parked_resume_count_ = 0;
   bool ShouldYieldForMarkPauseSlow();
   xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 
