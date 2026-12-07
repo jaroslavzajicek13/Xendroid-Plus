@@ -775,12 +775,32 @@ struct TilingBandSequenceState {
   bool is_resolve_active() const { return logical_band >= 0 && merge_ok; }
 };
 
+// P0-2 / NR-forza: Determines whether an unmerged (non-participating)
+// rasterizing draw actually covers the full merged band height
+// [0, merged_height) and therefore wrote valid content to later bands' rows
+// (e.g. Fable II R9 1120x720 Z-prepass). Effective scissor Y alone is
+// insufficient because single-band clear quads (e.g. Forza Horizon D1092 with
+// vport y in [0, 256)) leave PA_SC_WINDOW_SCISSOR / PA_SC_SCREEN_SCISSOR
+// unbounded (>= 720 / 8192x8192) while DrawExtentEstimator::EstimateMaxY()
+// bounds actual draw coverage to 256 rows (< 720). Marking such partial-height
+// draws in TilingBandFullscreenRtTracker falsely suppresses
+// ReplicateTilingBandRenderTargetRows on Band 0, leaving rows [band_rows, 720)
+// uncleared across frames.
+constexpr bool ShouldMarkUnmergedFullscreenWrite(
+    uint32_t eff_scissor_tl_y, uint32_t eff_scissor_height,
+    uint32_t estimated_draw_max_y,
+    uint32_t merged_height = kMergedTilingBandsHeight) {
+  return eff_scissor_tl_y == 0u && eff_scissor_height >= merged_height &&
+         estimated_draw_max_y >= merged_height;
+}
+
 // P0-2: Fixed tracker of MSAA render target keys written by unmerged full-height
-// draws (eff.tl_y == 0 && eff.height >= kMergedTilingBandsHeight, e.g. Fable II
-// R9 1120x720 Z-prepass on depth@1008). Suppresses row replication in
-// NoteTilingBandDraw() so [0, 144) does not overwrite real [576, 720) depth,
-// while partial-height resolve clears (< 720) erase the key to preserve band
-// replication (Forza Horizon 1/2).
+// draws (eff.tl_y == 0 && eff.height >= kMergedTilingBandsHeight &&
+// estimated_draw_max_y >= kMergedTilingBandsHeight, e.g. Fable II R9 1120x720
+// Z-prepass on depth@1008). Suppresses row replication in NoteTilingBandDraw()
+// so [0, 144) does not overwrite real [576, 720) depth, while partial-height
+// draws (< 720 estimated Y) never mark the RT and partial-height resolve clears
+// (< 720) erase the key to preserve band replication (Forza Horizon 1/2).
 struct TilingBandFullscreenRtTracker {
   std::array<uint32_t, kMaxFullscreenWrittenRts> keys{};
   uint32_t count = 0;

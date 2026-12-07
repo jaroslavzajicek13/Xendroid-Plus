@@ -616,6 +616,7 @@ void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
   ++ownership_ranges_version_;
   ownership_ranges_.clear();
   resolve_cleared_render_targets_.clear();
+  last_update_height_used_ = 0;
   if (!shutting_down) {
     ownership_ranges_.emplace(
         std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
@@ -1252,6 +1253,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   const RegisterFile& regs = register_file();
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
   last_update_draw_target_ = RenderTargetKey();
+  last_update_height_used_ = 0;
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
@@ -1509,6 +1511,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                                                          : 1);
   height_used = std::min(
       GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples), height_used);
+  last_update_height_used_ = height_used;
 
   struct ScopedCreateHeightHint {
     uint32_t& slot;

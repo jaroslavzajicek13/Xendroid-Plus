@@ -1628,6 +1628,147 @@ void TestPostHwDeferredDrawSamplesAsPixelsAndFramedumps() {
   }
 }
 
+void TestForzaHorizonUnmergedPartialClearPreservesReplication() {
+  // Pure decision helper truth table: requires BOTH full-height effective
+  // scissor starting at y==0 AND estimated actual draw Y extent >= 720.
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(0u, 8192u, 256u, 720u));
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(0u, 720u, 256u, 720u));
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(0u, 8192u, 0u, 720u));
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(0u, 8192u, 719u, 720u));
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(256u, 720u, 720u, 720u));
+  TBM2_CHECK(!ShouldMarkUnmergedFullscreenWrite(0u, 256u, 720u, 720u));
+  TBM2_CHECK(ShouldMarkUnmergedFullscreenWrite(0u, 720u, 720u, 720u));
+  TBM2_CHECK(ShouldMarkUnmergedFullscreenWrite(0u, 8192u, 720u, 720u));
+  TBM2_CHECK(ShouldMarkUnmergedFullscreenWrite(0u, 8192u, 1080u, 720u));
+
+  // Reproduces NR-forza (4D5309C9, f:261 -> f:262+):
+  // - f:261: D1092 clear quad (color0@0 + depth@1024, vport=[0,256),
+  //   ws=[0,8192)) runs rewritten to 1xMSAA 2560x512 before Band 0, then
+  //   Band 0..2 (256+256+208) replicate both color0 & depth and register
+  //   depth@1024 in msaa_4x_scene_depth_surfaces_.
+  // - f:262+: D1092 stays 4xMSAA (ws=[0,8192), estimated_height_used=256).
+  //   Both when D1092 runs unpredicated before Band 0 (f:262) and when it runs
+  //   deferred inside Band 0 pre-latch (f:263), ShouldMarkUnmergedFullscreenWrite
+  //   MUST return false so neither color0@0 nor depth@1024 is marked in
+  //   TilingBandFullscreenRtTracker and Band 0 replicates BOTH targets every
+  //   frame (preventing stale hall-of-mirrors in Band 1 + Band 2 rows [256,720)).
+  constexpr uint32_t kForzaColor0Key = 0xC4000000u;
+  constexpr uint32_t kForzaDepth1024Key = 0xD4000400u;
+  const std::array<uint32_t, kMaxColorRenderTargets> forza_colors = {0u, 0u, 0u,
+                                                                     0u};
+
+  SimHarness fh;
+  TilingBandFullscreenRtTracker fullscreen_rts;
+  TilingBandTargetTracker band_targets;
+  bool depth1024_in_scene_set = false;
+
+  for (uint32_t frame = 261u; frame <= 263u; ++frame) {
+    fullscreen_rts.Reset();
+    band_targets.Reset();
+    const bool d1092_is_4x = depth1024_in_scene_set;
+    const bool d1092_inside_band0 = (frame == 263u);
+    const uint32_t d1092_est_height = d1092_is_4x ? 256u : 512u;
+
+    if (d1092_inside_band0) {
+      fh.WriteBinSelectLo(0x3u);
+    } else {
+      fh.WriteBinSelectLo(0xFFFFFFFFu);
+    }
+
+    // D1092: clear quad with unbounded scissor [0, 8192) and vport [0, 256).
+    const DrawEvalInput d1092_in =
+        MakeDraw(0u, 8192u, 0, /*is_msaa=*/d1092_is_4x);
+    const auto d1092_out =
+        fh.IssueDraw(0x1092u, d1092_in, /*touches_depth=*/true,
+                     /*modifies_depth=*/true, 1024u, 0x1u, forza_colors);
+    TBM2_CHECK(d1092_out.execute && !d1092_out.participates);
+    const EffectiveScissorY d1092_eff = ComputeEffectiveScissorY(
+        d1092_in.window_scissor_tl_y, d1092_in.window_scissor_br_y,
+        d1092_in.window_offset_disable, d1092_in.window_y_offset,
+        d1092_in.screen_scissor_tl_y, d1092_in.screen_scissor_br_y);
+    if (d1092_is_4x &&
+        ShouldMarkUnmergedFullscreenWrite(d1092_eff.tl_y, d1092_eff.height,
+                                          d1092_est_height,
+                                          kMergedTilingBandsHeight)) {
+      fullscreen_rts.MarkWritten(kForzaDepth1024Key);
+      fullscreen_rts.MarkWritten(kForzaColor0Key);
+    }
+    TBM2_CHECK(!fullscreen_rts.Contains(kForzaColor0Key));
+    TBM2_CHECK(!fullscreen_rts.Contains(kForzaDepth1024Key));
+
+    if (!d1092_inside_band0) {
+      fh.WriteBinSelectLo(0x3u);
+    }
+
+    // Band 0 scene draws (4xMSAA, 0..256): latch 256 rows and replicate BOTH
+    // color0@0 and depth@1024 on every single frame (f:261, f:262, f:263).
+    uint32_t replicate_mask = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      const auto b0 = fh.IssueDraw(0x2000u + i * 16u, MakeDraw(0u, 256u, 0),
+                                   true, true, 1024u, 0x1u, forza_colors);
+      TBM2_CHECK(b0.execute && b0.participates && b0.physical_band == 0u);
+      depth1024_in_scene_set = true;
+      if (band_targets.TryRecordColorKey(0u, kForzaColor0Key) &&
+          !fullscreen_rts.Contains(kForzaColor0Key)) {
+        replicate_mask |= TilingBandReplicateColorBit(0u);
+      }
+      if (!band_targets.depth_key) {
+        band_targets.depth_key = kForzaDepth1024Key;
+        if (!fullscreen_rts.Contains(kForzaDepth1024Key)) {
+          replicate_mask |= kTilingBandReplicateDepthBit;
+        }
+      }
+    }
+    TBM2_CHECK(fh.state.band_rows == 256u);
+    TBM2_CHECK(replicate_mask ==
+               (kTilingBandReplicateDepthBit | TilingBandReplicateColorBit(0u)));
+    // R64 (depth) + R65 (color0 + clear [0,256)).
+    TBM2_CHECK(fh.QueryResolveRows() == 0u);
+    fh.MarkBand0ResolveIfActive(/*is_depth=*/true, 1024u);
+    fh.MarkBand0ResolveIfActive(/*is_depth=*/false, 0u);
+
+    // Band 1 (sel=0xC, wo=-256): Band-0 draws skip; Band-1-only draws run.
+    fh.WriteBinSelectLo(0xCu);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      const auto dup = fh.IssueDraw(0x2000u + i * 16u,
+                                    MakeDraw(256u, 512u, -256), true, true,
+                                    1024u, 0x1u, forza_colors);
+      TBM2_CHECK(!dup.execute && dup.physical_band == 1u);
+    }
+    const auto b1_new = fh.IssueDraw(0x3000u, MakeDraw(256u, 512u, -256), true,
+                                     true, 1024u, 0x1u, forza_colors);
+    TBM2_CHECK(b1_new.execute && b1_new.participates && !b1_new.per_band_only &&
+               b1_new.from_later_band && b1_new.y_offset == 256u);
+    TBM2_CHECK(fh.QueryResolveRows() == 256u);
+
+    // Band 2 (sel=0x30, wo=-512): Band-0/1 draws skip; R72/R75 resolve at 512.
+    fh.WriteBinSelectLo(0x30u);
+    const auto b2_dup = fh.IssueDraw(0x3000u, MakeDraw(512u, 720u, -512), true,
+                                     true, 1024u, 0x1u, forza_colors);
+    TBM2_CHECK(!b2_dup.execute && b2_dup.physical_band == 2u);
+    TBM2_CHECK(fh.QueryResolveRows() == 512u);
+
+    fh.EndFrame();
+  }
+
+  // Paired Fable II R9 -> R11 check: a genuine full-height unmerged Z-prepass
+  // (eff=[0,720), estimated_height_used=720) STILL marks depth@1008 so
+  // replication is suppressed on depth while color0 still replicates.
+  {
+    TilingBandFullscreenRtTracker fable_fs;
+    constexpr uint32_t kFableDepth1008Key = 0xD20003F0u;
+    constexpr uint32_t kFableColor0Key = 0xC2000000u;
+    const EffectiveScissorY r9_eff =
+        ComputeEffectiveScissorY(0u, 720u, false, 0, 0u, 8192u);
+    TBM2_CHECK(ShouldMarkUnmergedFullscreenWrite(r9_eff.tl_y, r9_eff.height,
+                                                 720u,
+                                                 kMergedTilingBandsHeight));
+    fable_fs.MarkWritten(kFableDepth1008Key);
+    TBM2_CHECK(fable_fs.Contains(kFableDepth1008Key));
+    TBM2_CHECK(!fable_fs.Contains(kFableColor0Key));
+  }
+}
+
 void TestSourceContracts(const fs::path& cpp_dir) {
   const fs::path xenia_dir = cpp_dir / "xenia/src/xenia";
   const fs::path gpu_dir = xenia_dir / "gpu";
@@ -1799,6 +1940,23 @@ void TestSourceContracts(const fs::path& cpp_dir) {
              std::string::npos);
   TBM2_CHECK(restore_body.find("SetTilingBandResolveRows(0);") !=
              std::string::npos);
+
+  // NR-forza fix: RenderTargetCache exposes last_update_height_used(), resets
+  // it on every Update() and DestroyAllRenderTargets(), and VCP gates
+  // NoteUnmergedFullscreenDraw() via ShouldMarkUnmergedFullscreenWrite().
+  TBM2_CHECK(rtc_h.find("uint32_t last_update_height_used() const") !=
+             std::string::npos);
+  TBM2_CHECK(rtc_cc.find("last_update_height_used_ = 0;") != std::string::npos);
+  TBM2_CHECK(rtc_cc.find("last_update_height_used_ = height_used;") !=
+             std::string::npos);
+  const size_t fs_gate_pos =
+      vcp_cc.find("ShouldMarkUnmergedFullscreenWrite(");
+  const size_t fs_call_pos =
+      vcp_cc.find("NoteUnmergedFullscreenDraw(", fs_gate_pos);
+  TBM2_CHECK(fs_gate_pos != std::string::npos &&
+             fs_call_pos != std::string::npos && fs_gate_pos < fs_call_pos);
+  TBM2_CHECK(vcp_cc.substr(fs_gate_pos, fs_call_pos - fs_gate_pos)
+                 .find("last_update_height_used()") != std::string::npos);
 }
 
 }  // namespace
@@ -1817,6 +1975,7 @@ int main(int argc, char** argv) {
   TestP11LearnedHintMatchesMsaaAndPitch();
   TestP12Bit31PausedAndBand0SelectMask();
   TestPostHwDeferredDrawSamplesAsPixelsAndFramedumps();
+  TestForzaHorizonUnmergedPartialClearPreservesReplication();
   TestSourceContracts(ResolveCppDir(argc, argv));
   std::puts("tiling_band_merge_logic_test: PASS");
   return 0;

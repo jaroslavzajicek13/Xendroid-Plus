@@ -327,6 +327,9 @@ class RenderTargetCache {
                kDrawTargetSmallPitchTiles;
   }
   std::string GetLastUpdateDrawTargetName() const;
+  // Estimated maximum guest Y row covered by the last RenderTargetCache::Update
+  // call (clamped by scissor, viewport, or CPU-interpreted unclipped vertices).
+  uint32_t last_update_height_used() const { return last_update_height_used_; }
   // Writes the EDRAM contents into the trace, so a replay starts from the same
   // state the capture did. Split because the readback goes through the
   // implementation's submission - Submit records it, Complete maps the result
@@ -1096,6 +1099,7 @@ class RenderTargetCache {
   };
   std::unordered_map<uint32_t, ResolveClearState> resolve_cleared_render_targets_;
   uint32_t create_render_target_height_hint_ = 0;
+  uint32_t last_update_height_used_ = 0;
 };
 
 }  // namespace gpu

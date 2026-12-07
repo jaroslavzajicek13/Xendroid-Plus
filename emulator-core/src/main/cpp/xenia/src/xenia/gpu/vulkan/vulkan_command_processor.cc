@@ -8827,7 +8827,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       !tiling_band_draw_participates()) {
     // P0-2: Track MSAA RTs written by unmerged full-height draws (>= 720 rows,
     // e.g. Fable II R9 1120x720 Z-prepass) so NoteTilingBandDraw() does not
-    // overwrite [band_rows, 720) by replicating [0, band_rows).
+    // overwrite [band_rows, 720) by replicating [0, band_rows). Also require
+    // the draw's estimated Y coverage (viewport / unclipped vertices from
+    // RenderTargetCache::Update) to reach merged_height so partial-height
+    // clear quads with unbounded scissors (e.g. Forza Horizon D1092 covering
+    // only [0, 256)) do not falsely suppress Band 0 row replication.
     const auto ws_tl = regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
     const auto ws_br = regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
     const auto ss_tl = regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>();
@@ -8837,8 +8841,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         tiling_bands::ComputeEffectiveScissorY(
             ws_tl.tl_y, ws_br.br_y, ws_tl.window_offset_disable != 0,
             win_off.window_y_offset, ss_tl.tl_y, ss_br.br_y);
-    if (eff.tl_y == 0u &&
-        eff.height >= RenderTargetCache::kMergedTilingBandsHeight) {
+    if (tiling_bands::ShouldMarkUnmergedFullscreenWrite(
+            eff.tl_y, eff.height,
+            render_target_cache_->last_update_height_used(),
+            RenderTargetCache::kMergedTilingBandsHeight)) {
       render_target_cache_->NoteUnmergedFullscreenDraw(normalized_depth_control,
                                                        normalized_color_mask);
     }
