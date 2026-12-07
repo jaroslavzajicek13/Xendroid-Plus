@@ -24,6 +24,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
 #include "xenia/gpu/draw_extent_estimator.h"
+#include "xenia/gpu/draw_replaces_area_logic.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
@@ -541,6 +542,16 @@ class RenderTargetCache {
     }
     Rectangle draw_cutout = {};
     bool has_draw_cutout = false;
+    // Bitmask of draw_replace::kDepthReplace{Depth,Stencil}Bit overwritten
+    // across the full transfer by the draw that triggered it (BUG-22). Always 0
+    // for backends where SupportsPartialDepthStencilTransferSkip() is false.
+    uint8_t overwritten_aspects = 0;
+    bool IsDepthSkipped() const {
+      return (overwritten_aspects & draw_replace::kDepthReplaceDepthBit) != 0;
+    }
+    bool IsStencilSkipped() const {
+      return (overwritten_aspects & draw_replace::kDepthReplaceStencilBit) != 0;
+    }
 
    private:
     static uint32_t AddRectangle(const Rectangle& rectangle,
@@ -823,6 +834,20 @@ class RenderTargetCache {
   bool IsTransferValueConverted7e3And8888(RenderTargetKey source,
                                           RenderTargetKey dest) const;
 
+  // Whether this backend can execute partial depth/stencil ownership transfers
+  // (e.g. skipping depth while preserving stencil, or skipping stencil-bit
+  // passes when stencil is overwritten). Backends leaving this false never
+  // receive non-zero Transfer::overwritten_aspects.
+  virtual bool SupportsPartialDepthStencilTransferSkip() const { return false; }
+
+  // merge_tiling_bands: returns the bitmask of depth/stencil aspects
+  // (draw_replace::kDepthReplaceDepthBit / kDepthReplaceStencilBit) that the
+  // draw just updated unconditionally replaces everywhere in
+  // [0, width) x [0, height) before the scissor.
+  uint8_t DrawReplacesDepthAspects(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                   const Shader& vertex_shader, uint32_t width,
+                                   uint32_t height);
+
   // merge_tiling_bands: whether the draw just updated replaces the depth and
   // stencil (depth) or the color of render target |color_rt_index| everywhere
   // in [0, width) x [0, height) before the scissor - a clear by a quad.
@@ -831,6 +856,11 @@ class RenderTargetCache {
                         uint32_t normalized_color_mask,
                         const Shader& vertex_shader, uint32_t width,
                         uint32_t height, uint32_t color_rt_index = 0);
+
+  void RecordOverwrittenTransferSkipped(uint32_t tile_count) {
+    ++overwritten_transfers_skipped_;
+    overwritten_tiles_skipped_ += tile_count;
+  }
 
  private:
   const RegisterFile& register_file_;

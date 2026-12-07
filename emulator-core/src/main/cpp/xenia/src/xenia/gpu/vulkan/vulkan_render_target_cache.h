@@ -864,6 +864,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
            !cvars::snorm16_render_target_full_range;
   }
 
+  bool SupportsPartialDepthStencilTransferSkip() const override { return true; }
+
   bool depth_unorm24_vulkan_format_supported() const {
     // BUG-13: Once the first kD24S8 VulkanRenderTarget image is created, keep
     // its host format locked for the session so render passes, pipelines, and
@@ -1560,12 +1562,19 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     kColorAndHostDepthCopyToDepth,
     kDepthAndHostDepthCopyToDepth,
 
+    // Single-pass stencil-only modes (VK_EXT_shader_stencil_export) used when
+    // the triggering draw unconditionally overwrites depth but preserves
+    // stencil (BUG-22).
+    kColorToStencil,
+    kDepthToStencil,
+
     kCount,
   };
 
   enum class TransferOutput {
     kColor,
     kDepth,
+    kStencil,
     kStencilBit,
   };
 
@@ -1893,7 +1902,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   static TransferMode GetTransferMode(bool is_stencil_bit_pass,
                                       bool dest_is_depth, bool source_is_depth,
                                       bool has_host_depth_source,
-                                      bool host_depth_source_is_copy);
+                                      bool host_depth_source_is_copy,
+                                      bool stencil_only = false);
 
   // Do ownership transfers for render targets - each render target / vector may
   // be null / empty in case there's nothing to do for them.

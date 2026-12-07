@@ -10881,9 +10881,96 @@ bool VulkanCommandProcessor::RewriteMsaa4xSurfaceInfoForDraw(
   }
   // Over EDRAM 2x MSAA surfaces of the same pitch own, the 2x surface twice
   // as wide (vulkan_samples_as_pixels_2x) - 2 vertical samples per pixel at
-  // both 4x and 2x.
+  // both 4x and 2x. Also enable automatically for provable D3D9 4x-quad clear
+  // draws (single kRectangleList unconditionally overwriting bound targets with
+  // no textures/position/kill/depth-write/poly-offset, e.g. RoF 560x720 and
+  // 480x720 clears, GTA IV 1280x256/208 depth clears) to avoid 2x->1x->2x
+  // ownership transfers (BUG-22).
+  bool is_single_rect_clear = false;
+  if (!pixel_shader_coarse && !pa_su_sc_mode_cntl.poly_offset_front_enable &&
+      !pa_su_sc_mode_cntl.poly_offset_back_enable &&
+      (!pixel_shader || (pixel_shader_simple && !pixel_shader->kills_pixels() &&
+                         !pixel_shader->writes_depth()))) {
+    const auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+    if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kRectangleList &&
+        vgt_draw_initiator.num_indices == 3) {
+      const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+      draw_replace::DrawReplaceCommonState common;
+      common.pixel_shader_kills = pixel_shader && pixel_shader->kills_pixels();
+      common.has_pixel_shader = pixel_shader != nullptr;
+      common.alpha_test_enable = rb_colorcontrol.alpha_test_enable != 0;
+      common.alpha_func_is_always =
+          rb_colorcontrol.alpha_func == xenos::CompareFunction::kAlways;
+      common.alpha_to_mask_enable = rb_colorcontrol.alpha_to_mask_enable != 0;
+      if (draw_replace::CanDrawUnconditionallyReplacePixels(common)) {
+        const auto depth_control = regs.Get<reg::RB_DEPTHCONTROL>();
+        const auto rb_stencilrefmask = regs.Get<reg::RB_STENCILREFMASK>();
+        const auto rb_stencilrefmask_bf =
+            regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+        draw_replace::DepthStencilReplaceState ds;
+        ds.z_enable = depth_control.z_enable != 0;
+        ds.z_write_enable = depth_control.z_write_enable != 0;
+        ds.zfunc_is_always =
+            depth_control.zfunc == xenos::CompareFunction::kAlways;
+        ds.stencil_enable = depth_control.stencil_enable != 0;
+        ds.stencilfunc_is_always =
+            depth_control.stencilfunc == xenos::CompareFunction::kAlways;
+        ds.stencilzpass_is_replace =
+            depth_control.stencilzpass == xenos::StencilOp::kReplace;
+        ds.stencilzfail_is_replace =
+            depth_control.stencilzfail == xenos::StencilOp::kReplace;
+        ds.stencil_write_mask = uint8_t(rb_stencilrefmask.stencilwritemask);
+        ds.backface_enable = depth_control.backface_enable != 0;
+        ds.stencilfunc_bf_is_always =
+            depth_control.stencilfunc_bf == xenos::CompareFunction::kAlways;
+        ds.stencilzpass_bf_is_replace =
+            depth_control.stencilzpass_bf == xenos::StencilOp::kReplace;
+        ds.stencilzfail_bf_is_replace =
+            depth_control.stencilzfail_bf == xenos::StencilOp::kReplace;
+        ds.stencil_write_mask_bf =
+            uint8_t(rb_stencilrefmask_bf.stencilwritemask);
+        const uint8_t depth_aspects =
+            draw_replace::EvaluateDepthStencilReplaceAspects(common, ds);
+        const bool depth_ok =
+            (!depth_control.z_enable ||
+             (depth_aspects & draw_replace::kDepthReplaceDepthBit) != 0) &&
+            (!depth_control.stencil_enable ||
+             (depth_aspects & draw_replace::kDepthReplaceStencilBit) != 0);
+        bool color_ok = true;
+        for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+          if (((color_mask >> (4 * i)) & 0xFu) == 0) {
+            continue;
+          }
+          const auto blend = regs.Get<reg::RB_BLENDCONTROL>(
+              reg::RB_BLENDCONTROL::rt_register_indices[i]);
+          draw_replace::ColorReplaceState color_state;
+          color_state.normalized_color_mask = color_mask;
+          color_state.color_rt_index = i;
+          color_state.color_srcblend_is_one =
+              blend.color_srcblend == xenos::BlendFactor::kOne;
+          color_state.color_destblend_is_zero =
+              blend.color_destblend == xenos::BlendFactor::kZero;
+          color_state.color_comb_is_add =
+              blend.color_comb_fcn == xenos::BlendOp::kAdd;
+          color_state.alpha_srcblend_is_one =
+              blend.alpha_srcblend == xenos::BlendFactor::kOne;
+          color_state.alpha_destblend_is_zero =
+              blend.alpha_destblend == xenos::BlendFactor::kZero;
+          color_state.alpha_comb_is_add =
+              blend.alpha_comb_fcn == xenos::BlendOp::kAdd;
+          if (!draw_replace::DoesDrawReplaceColorTarget(common, color_state)) {
+            color_ok = false;
+            break;
+          }
+        }
+        is_single_rect_clear =
+            depth_ok && color_ok && (depth_aspects != 0 || color_mask != 0);
+      }
+    }
+  }
   bool keep_vertical_samples = false;
-  if (cvars::vulkan_samples_as_pixels_2x) {
+  if (!pixel_shader_coarse &&
+      (cvars::vulkan_samples_as_pixels_2x || is_single_rect_clear)) {
     const uint32_t pitch_tiles_at_32bpp =
         ((uint32_t(surface_info.surface_pitch) << 1) +
          (xenos::kEdramTileWidthSamples - 1)) /
@@ -10912,7 +10999,9 @@ bool VulkanCommandProcessor::RewriteMsaa4xSurfaceInfoForDraw(
                        .color_base);
       }
     }
-    keep_vertical_samples = bases_checked && all_owned_by_2x;
+    keep_vertical_samples = draw_replace::ShouldKeepVerticalSamplesFor4xDraw(
+        cvars::vulkan_samples_as_pixels_2x, pixel_shader_coarse,
+        is_single_rect_clear, bases_checked != 0 && all_owned_by_2x);
   }
   // The same EDRAM tiles as the 1x surface twice as wide (and tall): 2
   // horizontal samples per pixel at 4x, 1 at 1x.
