@@ -272,6 +272,17 @@ if (Test-Path $WaveDDrawSrc) {
   $Passed++
 }
 
+# v0.5.1 Wave D (BUG-23 VFS cache partition isolation, LRU quota & 6 GiB guard).
+$WaveDVfsSrc = Join-Path $TestDir "v051_wave_d_vfs_cache_test.cc"
+if (Test-Path $WaveDVfsSrc) {
+  $WaveDVfsExe = Join-Path $BuildDir "v051_wave_d_vfs_cache_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDVfsSrc -o $WaveDVfsExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_vfs_cache_test" }
+  & $WaveDVfsExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_vfs_cache_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

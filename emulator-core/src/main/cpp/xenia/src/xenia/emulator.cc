@@ -12,6 +12,9 @@
 #include "xenia/emulator.h"
 
 #include "../../../xe_live_bench_logic.h"
+#if XE_PLATFORM_xendroid
+#include "../../../vfs_cache_policy.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -3033,6 +3036,43 @@ void Emulator::MountStandardDrives() {
   }
 
   if (cvars::mount_cache) {
+#if XE_PLATFORM_xendroid
+    const auto relaunch_cache_root =
+        cache_root_.empty() ? (storage_root_ / "cache") : cache_root_;
+    const auto cache_paths = xendroid::vfs_cache::BuildTitleCachePaths(
+        relaunch_cache_root, title_id_.value_or(0));
+    std::error_code dir_ec;
+    if (!xendroid::vfs_cache::EnsureCachePartitionDirs(cache_paths, dir_ec)) {
+      XELOGE("Unable to create VFS cache directories under {}: {}",
+             cache_paths.title_dir.string(), dir_ec.message());
+    } else {
+      auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
+          "\\CACHE0", cache_paths.cache0_dir, false);
+      if (!cache0_device->Initialize()) {
+        XELOGE("Unable to scan cache0 path: {}",
+               cache_paths.cache0_dir.string());
+      } else {
+        if (!fs->RegisterDevice(std::move(cache0_device))) {
+          XELOGE("Unable to register cache0 path");
+        } else {
+          fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
+        }
+      }
+
+      auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
+          "\\CACHE1", cache_paths.cache1_dir, false);
+      if (!cache1_device->Initialize()) {
+        XELOGE("Unable to scan cache1 path: {}",
+               cache_paths.cache1_dir.string());
+      } else {
+        if (!fs->RegisterDevice(std::move(cache1_device))) {
+          XELOGE("Unable to register cache1 path");
+        } else {
+          fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
+        }
+      }
+    }
+#else
     auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
         "\\CACHE0", storage_root_ / "cache0", false);
     if (!cache0_device->Initialize()) {
@@ -3056,6 +3096,7 @@ void Emulator::MountStandardDrives() {
         fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
       }
     }
+#endif
   }
 
   if (cvars::mount_memory_unit) {
