@@ -13,6 +13,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/game_quirks.h"
 #include "xenia/gpu/vulkan/vulkan_driver_quirks.h"
 #include "xenia/ui/vulkan/vulkan_present_timing.h"
 #include "xenia/ui/vulkan/zerofg_config.h"
@@ -1803,6 +1804,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   device->properties_.maliDriverMinorP =
       int32_t(driver_classification.mali_driver_minor);
   const bool is_arm_proprietary = driver_classification.is_arm_proprietary;
+  if (with_gpu_emulation) {
+    xe::game_quirks::RecordVulkanDriverIdentity(
+        properties.vendorID, uint32_t(device->properties_.driverID),
+        properties.deviceID, properties.deviceName, is_arm_proprietary,
+        device->properties_.isPanvk,
+        driver_classification.is_qualcomm_proprietary);
+    xe::game_quirks::ApplyDeferredHostQuirks();
+  }
   const bool mali_job_manager = device->properties_.maxDrawIndirectCount <= 1;
   const xe::gpu::vulkan::MaliDriverQuirks mali_quirks =
       xe::gpu::vulkan::ComputeMaliQuirks(

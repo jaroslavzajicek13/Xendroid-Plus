@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -674,6 +675,11 @@ class GuestScheduler {
   static constexpr uint32_t kNoProgressReportTicks = 2000;  // ~2 s
   WatchdogProgressState watchdog_progress_{};
   void ReportNoProgress();
+  // debug.xendroid.sched_dump (Android, dfdx047/Xenolith 0085d3b71): value
+  // last acted on.
+  uint64_t sched_dump_polled_ms_ = 0;
+  std::string sched_dump_value_;
+  bool sched_dump_seen_ = false;
   WatchdogTickInput SampleWatchdogInput() const;
   bool IsPausedOrInitialPrecompiling() const;
 

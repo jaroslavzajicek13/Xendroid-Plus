@@ -316,6 +316,17 @@ if (Test-Path $XenolithA7Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 1 (A1/A9/B14/B16/B17: Qualcomm zero-copy guard, submission budget, resolution scale, host_condition quirks, probe).
+$XenolithA1Src = Join-Path $TestDir "xenolith_gpu_quirks_budget_test.cc"
+if (Test-Path $XenolithA1Src) {
+  $XenolithA1Exe = Join-Path $BuildDir "xenolith_gpu_quirks_budget_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA1Src -o $XenolithA1Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_gpu_quirks_budget_test" }
+  & $XenolithA1Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_gpu_quirks_budget_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

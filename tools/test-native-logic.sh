@@ -191,6 +191,9 @@ done
 # v0.5.1 Xenolith Lote 1 (A7/B8/B9/B10/B15: Mali stability, acquire semaphore, held signals, CMake glob, CP Pause).
 "${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_mali_stability_cp_test.cc" -o "$build/xenolith_mali_stability_cp_test"
 "$build/xenolith_mali_stability_cp_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A1/A9/B14/B16/B17: Qualcomm zero-copy guard, submission budget, resolution scale, host_condition quirks, probe).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_gpu_quirks_budget_test.cc" -o "$build/xenolith_gpu_quirks_budget_test"
+"$build/xenolith_gpu_quirks_budget_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

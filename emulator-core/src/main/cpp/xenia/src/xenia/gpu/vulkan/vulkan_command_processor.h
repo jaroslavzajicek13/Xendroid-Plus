@@ -2257,6 +2257,21 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint64_t upload_bytes = 0;
   };
   SubmissionWork submission_work_;
+  // A9 (dfdx047/Xenolith 823363049): vulkan_submission_gpu_budget_ms and
+  // vulkan_submission_max_commands avoid kgsl ~2 s timeouts and -12 ringbuffer
+  // OOM freezes on Qualcomm proprietary drivers (0 when disabled).
+  uint64_t submission_gpu_budget_ns_ = 0;
+  double submission_gpu_ns_per_unit_ = 0.0;
+  uint64_t submission_gpu_budget_cuts_ = 0;
+  uint32_t submission_max_commands_ = 0;
+  uint64_t submission_command_cap_cuts_ = 0;
+  static double SubmissionWorkUnits(const SubmissionWork& work,
+                                    uint32_t draws);
+  void UpdateSubmissionGpuCost(const SubmissionWork& work, uint64_t exec_ns);
+  // Reads completed submission timestamps when log_gpu_frame_time_breakdown is
+  // off (the GPU budget alone needs them).
+  void ConsumeSubmissionGpuTimes();
+  void EndSubmissionIfTooLarge();
   struct SubmitTimeRecord {
     uint64_t submission;
     uint64_t submit_ns;
@@ -2275,7 +2290,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // the readback buffer so completion never requires host query calls (see
   // the Turnip/kgsl note in the completion timeline about blocking fence
   // status polls - vkGetQueryPoolResults would have the same hazard).
-  static constexpr uint32_t kFrameTimestampSlots = 32;
+  // 128 slots accommodate small mid-frame submissions (e.g. 50-command cap:
+  // 20+ submissions/frame x 3 frames in flight) without slot reuse hazards
+  // (dfdx047/Xenolith 823363049). Decoupled from the 32-slot resolve/pass
+  // diagnostic rings via detail_timestamp_slot_guard_.
+  static constexpr uint32_t kFrameTimestampSlots = 128;
   draw_cuts::TimestampSlotRingGuard<kFrameTimestampSlots> timestamp_slot_guard_;
   uint32_t current_submission_timestamp_slot_ = UINT32_MAX;
   VkQueryPool frame_timestamp_pool_ = VK_NULL_HANDLE;
@@ -2304,6 +2323,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   static constexpr uint32_t kResolveTimestampPairsPerSubmission = 128;
   static constexpr uint32_t kResolveTimestampRingSubmissions = 32;
   static constexpr uint32_t kResolveTimestampsPerResolve = 3;
+  draw_cuts::TimestampSlotRingGuard<kResolveTimestampRingSubmissions>
+      detail_timestamp_slot_guard_;
+  uint32_t current_submission_detail_timestamp_slot_ = UINT32_MAX;
   VkQueryPool resolve_timestamp_pool_ = VK_NULL_HANDLE;
   VkBuffer resolve_timestamp_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory resolve_timestamp_buffer_memory_ = VK_NULL_HANDLE;
@@ -3273,6 +3295,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Debug marker support for RenderDoc/debug tools.
   bool debug_markers_enabled_ = false;
   void UpdateDebugMarkersEnabled();
+  // Successful guest output refreshes, for vulkan_guest_output_probe (B17,
+  // dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 46ea903).
+  uint32_t guest_output_probe_frames_ = 0;
 };
 
 }  // namespace vulkan

@@ -44,6 +44,28 @@ DEFINE_bool(vulkan_sparse_shared_memory, true,
             "work.",
             "Vulkan");
 
+DEFINE_bool(
+    shared_memory_zero_copy_qualcomm, false,
+    "Allow guest RAM import (VK_EXT_external_memory_host) on the Qualcomm "
+    "proprietary Vulkan driver: the zero-copy shared memory buffer "
+    "(shared_memory_zero_copy) and the second, imported buffer for memory "
+    "export and readback. Off (when system RAM > 6 GiB or sparse shared memory "
+    "is effective, Guard D11), that driver takes the host-mapped path of "
+    "drivers without the extension (Turnip), fixing asynchronous guest-RAM "
+    "coherency corruption (Saints Row: The Third, Rise of the Tomb Raider, "
+    "Halo 3/Reach). Read at startup.",
+    "GPU");
+
+DEFINE_bool(
+    vulkan_guest_ram_import, true,
+    "Import guest RAM into Vulkan with VK_EXT_external_memory_host where the "
+    "driver exposes it and allows it (shared_memory_zero_copy_qualcomm): the "
+    "zero-copy shared memory buffer (shared_memory_zero_copy) and the second "
+    "buffer memory export and readback write guest RAM through. Off, shared "
+    "memory takes the host-mapped device buffer path with uploads and "
+    "readbacks. Read at startup.",
+    "Vulkan");
+
 DEFINE_bool(vulkan_hoist_shmem_uploads, true,
             "Record shared-memory uploads whose pages were not invalidated "
             "since the current submission opened at the start of the "
@@ -103,6 +125,52 @@ bool VulkanSharedMemory::Initialize() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  // A1 (dfdx047/Xenolith b1cbd0c49) + Guards D9 & D11:
+  // On Qualcomm proprietary (VK_DRIVER_ID_QUALCOMM_PROPRIETARY, zero impact on
+  // Turnip), disable VK_EXT_external_memory_host import by default when system
+  // RAM > 6 GiB or sparse shared memory is effective; keep import enabled on
+  // 4-6 GiB dense-fallback devices to avoid +512 MiB OOM/LMK kills.
+  uint64_t total_ram_mib = 0;
+#if XE_PLATFORM_LINUX || XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+      total_ram_mib = (uint64_t(pages) * uint64_t(page_size)) >> 20;
+    }
+  }
+#endif
+  const ReadbackResolveMode pre_readback_mode = GetReadbackResolveMode();
+  const bool sparse_shared_memory_effective =
+      cvars::vulkan_sparse_shared_memory &&
+      vulkan_device->properties().sparseResidencyBuffer &&
+      pre_readback_mode == ReadbackResolveMode::kDisabled &&
+      !cvars::vulkan_shared_memory_zero_copy_upload &&
+      !cvars::memexport_enable;
+  const QualcommGuestRamImportDecision qualcomm_import_policy =
+      EvaluateQualcommGuestRamImportPolicy(
+          uint32_t(vulkan_device->properties().driverID),
+          cvars::vulkan_guest_ram_import,
+          cvars::shared_memory_zero_copy_qualcomm, total_ram_mib,
+          sparse_shared_memory_effective);
+  guest_ram_import_ = qualcomm_import_policy.allow_import;
+  if (qualcomm_import_policy.disabled_for_qualcomm &&
+      vulkan_device->extensions().ext_EXT_external_memory_host) {
+    XELOGI(
+        "Shared memory: Qualcomm proprietary driver (RAM={} MiB, sparse={}), "
+        "zero-copy off (host-mapped path, guest RAM not imported; "
+        "shared_memory_zero_copy_qualcomm = true to import)",
+        total_ram_mib, sparse_shared_memory_effective ? "true" : "false");
+  } else if (qualcomm_import_policy.kept_for_low_ram_guard &&
+             vulkan_device->extensions().ext_EXT_external_memory_host) {
+    XELOGI(
+        "Shared memory: Qualcomm proprietary driver with {} MiB RAM (<= 6 GiB) "
+        "and dense fallback - keeping guest RAM import enabled to avoid +512 "
+        "MiB OOM/LMK risk (set vulkan_guest_ram_import = false to force "
+        "host-mapped)",
+        total_ram_mib);
+  }
 
   // Zero-copy: alias guest RAM as the buffer. On success the buffer is a single
   // fully-resident non-sparse allocation backed by guest RAM, so the normal
@@ -488,6 +556,11 @@ bool VulkanSharedMemory::CreateImportedGuestRamBuffer(
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  if (!guest_ram_import_) {
+    XELOGI("Shared memory host import: off");
+    return false;
+  }
 
   PFN_vkGetMemoryHostPointerPropertiesEXT get_host_pointer_properties =
       vulkan_device->vkGetMemoryHostPointerPropertiesEXT();

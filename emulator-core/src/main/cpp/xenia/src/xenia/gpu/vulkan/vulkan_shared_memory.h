@@ -418,6 +418,10 @@ class VulkanSharedMemory : public SharedMemory {
   std::vector<VkDeviceMemory> buffer_memory_;
   // Buffer memory is imported guest RAM - no uploads or readback copies needed.
   bool zero_copy_ = false;
+  // Guest RAM may be imported via VK_EXT_external_memory_host
+  // (vulkan_guest_ram_import, and not on Qualcomm proprietary unless
+  // shared_memory_zero_copy_qualcomm or Guard D11 low-RAM fallback).
+  bool guest_ram_import_ = true;
 
   // Second buffer aliasing guest RAM, bound for memexport-touching draws.
   VkBuffer host_buffer_ = VK_NULL_HANDLE;

@@ -23,6 +23,25 @@ namespace game_quirks {
 // global config, below the title's own config file). Returns count applied.
 size_t Apply(uint32_t title_id);
 
+// Records that the active title's own per-game config file explicitly set
+// `cvar_name`, so deferred host-dependent quirks applied once Vulkan initializes
+// will never override the user's per-game file.
+void RecordUserGameConfigOverride(const char* cvar_name);
+
+// Re-evaluates host-condition quirks for the active title once Vulkan driver
+// identity has been recorded, skipping any key set by the user's per-game
+// config file. Returns count applied.
+size_t ApplyDeferredHostQuirks();
+
+enum class RecordedVulkanDriverKind : uint32_t {
+  kUnknown = 0,
+  kOther = 1,
+  kQualcommProprietary = 2,
+  kMesaTurnip = 3,
+  kArmProprietary = 4,
+  kMesaPanvk = 5,
+};
+
 inline constexpr uint32_t kQualcommVulkanVendorId = 0x5143u;
 
 // Parses an Adreno GPU model number (e.g. 618, 650, 730, 735, 740, 750, 825,
@@ -259,6 +278,53 @@ inline int GetRecordedVulkanAdrenoModel() {
 
 inline void ResetRecordedVulkanAdrenoModelForTest() {
   RecordedVulkanAdrenoModelStorage().store(0, std::memory_order_release);
+}
+
+inline std::atomic<uint32_t>& RecordedVulkanDriverKindStorage() {
+  static std::atomic<uint32_t> kind{
+      static_cast<uint32_t>(RecordedVulkanDriverKind::kUnknown)};
+  return kind;
+}
+
+// Records clean Vulkan physical-device driver classification (Guard D9: based
+// on VkPhysicalDeviceDriverProperties::driverID / ClassifyVulkanDriver, never
+// probing device nodes or SELinux-blocked sysfs). Also records the Adreno model
+// number from VkPhysicalDeviceProperties so host_condition quirks work on
+// Android 15+.
+inline void RecordVulkanDriverIdentity(uint32_t vendor_id, uint32_t driver_id,
+                                       uint32_t device_id,
+                                       const char* device_name,
+                                       bool is_arm_proprietary, bool is_panvk,
+                                       bool is_qualcomm_proprietary) {
+  RecordAdrenoVulkanDeviceProperties(vendor_id, device_id, device_name);
+  RecordedVulkanDriverKind kind = RecordedVulkanDriverKind::kOther;
+  if (is_panvk) {
+    kind = RecordedVulkanDriverKind::kMesaPanvk;
+  } else if (is_arm_proprietary) {
+    kind = RecordedVulkanDriverKind::kArmProprietary;
+  } else if (driver_id == 18u /* VK_DRIVER_ID_MESA_TURNIP */) {
+    kind = RecordedVulkanDriverKind::kMesaTurnip;
+  } else if (is_qualcomm_proprietary) {
+    kind = RecordedVulkanDriverKind::kQualcommProprietary;
+  }
+  RecordedVulkanDriverKindStorage().store(static_cast<uint32_t>(kind),
+                                          std::memory_order_release);
+}
+
+inline RecordedVulkanDriverKind GetRecordedVulkanDriverKind() {
+  return static_cast<RecordedVulkanDriverKind>(
+      RecordedVulkanDriverKindStorage().load(std::memory_order_acquire));
+}
+
+inline void ResetRecordedVulkanDriverIdentityForTest() {
+  RecordedVulkanDriverKindStorage().store(
+      static_cast<uint32_t>(RecordedVulkanDriverKind::kUnknown),
+      std::memory_order_release);
+  ResetRecordedVulkanAdrenoModelForTest();
+}
+
+inline constexpr bool IsAdrenoBelow700Model(int model) {
+  return model > 0 && model < 700;
 }
 
 #if defined(__ANDROID__)

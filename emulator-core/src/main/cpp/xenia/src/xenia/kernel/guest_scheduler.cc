@@ -2812,6 +2812,28 @@ void GuestScheduler::WatchdogLoop() {
       pause_cv_.notify_all();
       continue;
     }
+#if defined(__ANDROID__)
+    // debug.xendroid.sched_dump (dfdx047/Xenolith 0085d3b71): every new value
+    // dumps the fibers once, for soft-locks that keep presenting the same
+    // frame and therefore never trip no-progress detection. Polled once a
+    // second.
+    {
+      const uint64_t now_ms = Clock::QueryHostUptimeMillis();
+      if (now_ms - sched_dump_polled_ms_ >= 1000) {
+        sched_dump_polled_ms_ = now_ms;
+        char value[PROP_VALUE_MAX] = {};
+        __system_property_get("debug.xendroid.sched_dump", value);
+        if (!sched_dump_seen_) {
+          sched_dump_seen_ = true;
+          sched_dump_value_ = value;
+        } else if (sched_dump_value_ != value) {
+          sched_dump_value_ = value;
+          XELOGW("debug.xendroid.sched_dump = {}", sched_dump_value_);
+          ReportNoProgress();
+        }
+      }
+    }
+#endif
     // No-progress detection, outside lock_ (ReportNoProgress takes it).
     // Suspended while paused, while guest time is held (e.g. synchronous
     // pipeline compile), or during active frame-0 JIT precompilation so pauses

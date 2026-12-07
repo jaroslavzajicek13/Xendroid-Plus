@@ -347,6 +347,8 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
       const auto config_key_node = config.at_path(config_key);
       if (config_key_node) {
         config_var->LoadGameConfigValue(config_key_node.node());
+        xe::game_quirks::RecordUserGameConfigOverride(
+            config_var->name().c_str());
         override_count++;
 
         std::stringstream ss;
