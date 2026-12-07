@@ -3829,18 +3829,21 @@ void CommandProcessor::ArmStrictZpdPendingRetire(ReportHandle report_handle,
       callback_ok);
   if (plan.disarm_previous.valid && memory_) {
     memory_->DisarmPhysicalReadWatches(plan.disarm_previous.page_base,
-                                       plan.disarm_previous.page_length);
+                                       plan.disarm_previous.page_length,
+                                       PhysicalReadWatchConsumer::kZpdStrict);
   }
   if (plan.should_enable_watch && memory_) {
     const bool needs_enable =
         !plan.same_page_as_previous || plan.previous_read_observed ||
-        !memory_->ArePhysicalPagesReadWatched(plan.arm.page_base,
-                                              plan.arm.page_length);
+        !memory_->ArePhysicalPagesReadWatched(
+            plan.arm.page_base, plan.arm.page_length,
+            PhysicalReadWatchConsumer::kZpdStrict);
     if (needs_enable) {
       memory_->EnablePhysicalMemoryAccessCallbacks(
           plan.arm.page_base, plan.arm.page_length,
           /*enable_invalidation_notifications=*/false,
-          /*enable_data_providers=*/true);
+          /*enable_data_providers=*/true,
+          PhysicalReadWatchConsumer::kZpdStrict);
     }
   }
 }
@@ -3851,8 +3854,8 @@ void CommandProcessor::ClearStrictZpdPendingRetire() {
   zpd_pending_retire_start_ms_ = 0;
   const StrictZpdWatchRange previous = zpd_strict_watch_.Disarm();
   if (previous.valid && memory_) {
-    memory_->DisarmPhysicalReadWatches(previous.page_base,
-                                       previous.page_length);
+    memory_->DisarmPhysicalReadWatches(previous.page_base, previous.page_length,
+                                       PhysicalReadWatchConsumer::kZpdStrict);
   }
 }
 
@@ -3921,12 +3924,14 @@ void CommandProcessor::PollStrictZpdPendingRetireOnWait(
   if (allow_rearm && memory_) {
     const StrictZpdWatchRange range = zpd_strict_watch_.armed_range();
     if (range.valid &&
-        !memory_->ArePhysicalPagesReadWatched(range.page_base,
-                                              range.page_length)) {
+        !memory_->ArePhysicalPagesReadWatched(
+            range.page_base, range.page_length,
+            PhysicalReadWatchConsumer::kZpdStrict)) {
       memory_->EnablePhysicalMemoryAccessCallbacks(
           range.page_base, range.page_length,
           /*enable_invalidation_notifications=*/false,
-          /*enable_data_providers=*/true);
+          /*enable_data_providers=*/true,
+          PhysicalReadWatchConsumer::kZpdStrict);
     }
   }
 }

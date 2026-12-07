@@ -103,6 +103,7 @@ class ZpdStrictReadWatchState {
   static constexpr uint32_t kGenMask32 = (uint32_t{1} << kGenBits) - 1u;
   static constexpr uint64_t kGenMask64 = (uint64_t{1} << kGenBits) - 1u;
   static constexpr uint64_t kPageMask64 = (uint64_t{1} << kPageBits) - 1u;
+  static constexpr uint32_t kMaxGenerationLag = uint32_t{1} << (kGenBits - 2u);
 
   static_assert(kArmedShift == 63u, "Packed watch range must fit in 64 bits");
   static_assert(
@@ -126,6 +127,17 @@ class ZpdStrictReadWatchState {
     }
     const uint32_t diff = (candidate - current) & kGenMask32;
     return diff != 0u && diff < (uint32_t{1} << (kGenBits - 1u));
+  }
+
+  static constexpr bool ShouldAdvanceStaleObservedGeneration(
+      uint32_t active_gen, uint32_t observed_gen) noexcept {
+    active_gen &= kGenMask32;
+    observed_gen &= kGenMask32;
+    if (active_gen == 0u || observed_gen == 0u) {
+      return false;
+    }
+    const uint32_t diff = (active_gen - observed_gen) & kGenMask32;
+    return diff >= kMaxGenerationLag;
   }
 
   // Signal-safe fault-handler entrypoint. Returns true if [physical_address_start,
@@ -195,9 +207,25 @@ class ZpdStrictReadWatchState {
       plan.disarm_previous = armed_range_;
     }
 
-    const uint32_t observed =
-        read_observed_generation_.load(std::memory_order_acquire);
+    const uint32_t prev_generation = active_generation_;
     active_generation_ = NextGeneration(active_generation_);
+    uint32_t observed =
+        read_observed_generation_.load(std::memory_order_acquire);
+    if (prev_generation != 0u &&
+        ShouldAdvanceStaleObservedGeneration(active_generation_, observed)) {
+      // Keep read_observed_generation_ within the forward half-window of
+      // IsGenerationNewer so 2^28 consecutive unread arms can never wrap past
+      // a stale observation and suppress future fault recording (P2-1).
+      while (ShouldAdvanceStaleObservedGeneration(active_generation_,
+                                                  observed)) {
+        if (read_observed_generation_.compare_exchange_weak(
+                observed, prev_generation, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+          observed = prev_generation;
+          break;
+        }
+      }
+    }
     if (active_generation_ == observed) {
       active_generation_ = NextGeneration(active_generation_);
     }

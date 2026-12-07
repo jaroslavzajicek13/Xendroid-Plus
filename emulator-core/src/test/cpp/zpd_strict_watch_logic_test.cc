@@ -11,10 +11,15 @@
 #include <thread>
 #include <vector>
 
+#define XENIA_MEMORY_READWATCH_PURE_LOGIC_ONLY
 #include "xenia/gpu/zpd_strict_watch_logic.h"
+#include "xenia/memory.h"
 
 namespace {
 
+using xe::ComputeSystemPagePhysicalRange;
+using xe::PhysicalReadWatchConsumer;
+using xe::PhysicalReadWatchConsumerTracker;
 using xe::gpu::ComputeStrictZpdWatchRange;
 using xe::gpu::kDefaultStrictZpdIdleTimeoutNs;
 using xe::gpu::kStrictZpdPageSize;
@@ -125,6 +130,182 @@ void TestGenerationWraparound() {
   CHECK(!S::IsGenerationNewer(S::kGenMask32, 1u));
   CHECK(S::IsGenerationNewer(5u, S::kGenMask32 - 3u));
   CHECK(!S::IsGenerationNewer(S::kGenMask32 - 3u, 5u));
+
+  // P2-1: stale read_observed_generation_ advancement threshold (quarter-space
+  // 2^27, strictly inside half-space 2^28 so IsGenerationNewer never flips).
+  CHECK(!S::ShouldAdvanceStaleObservedGeneration(0u, 1u));
+  CHECK(!S::ShouldAdvanceStaleObservedGeneration(1u, 0u));
+  CHECK(!S::ShouldAdvanceStaleObservedGeneration(S::kMaxGenerationLag, 1u));
+  CHECK(S::ShouldAdvanceStaleObservedGeneration(S::kMaxGenerationLag + 1u, 1u));
+  CHECK(S::ShouldAdvanceStaleObservedGeneration((uint32_t{1} << 28) + 1u, 1u));
+  // Fresh wraparound (diff == 2) must NOT be treated as stale.
+  CHECK(!S::ShouldAdvanceStaleObservedGeneration(1u, S::kGenMask32));
+  // Wrapped stale observation past half-space must trigger advancement.
+  CHECK(S::ShouldAdvanceStaleObservedGeneration(1u, S::kMaxGenerationLag + 2u));
+}
+
+void TestReadWatchConsumerArbitration4KAnd16K() {
+  constexpr uint32_t kPhysSize = 0x20000000u;
+  constexpr uint32_t kVeSize = 0x1FFFF000u;
+  constexpr uint32_t kVeOff = 0x1000u;
+
+  // Verify ComputeSystemPagePhysicalRange on 4 KiB and 16 KiB host pages for
+  // both vA/vC (offset 0) and vE (offset 0x1000).
+  uint32_t ps = 0;
+  uint32_t pl = 0;
+  CHECK(ComputeSystemPagePhysicalRange(0u, 12u, 4096u, 0u, 0u, kPhysSize, ps,
+                                       pl));
+  CHECK(ps == 0u && pl == 4096u);
+  CHECK(ComputeSystemPagePhysicalRange(0u, 14u, 16384u, 0u, 0u, kPhysSize, ps,
+                                       pl));
+  CHECK(ps == 0u && pl == 16384u);
+  // vE on 4 KiB host page: system page 0 is padding before host_address_offset.
+  CHECK(!ComputeSystemPagePhysicalRange(0u, 12u, 4096u, kVeOff, kVeOff, kVeSize,
+                                        ps, pl));
+  CHECK(ComputeSystemPagePhysicalRange(1u, 12u, 4096u, kVeOff, kVeOff, kVeSize,
+                                       ps, pl));
+  CHECK(ps == 0x1000u && pl == 0x1000u);
+  // vE on 16 KiB host page: system page 0 covers physical [0x1000, 0x4000).
+  CHECK(ComputeSystemPagePhysicalRange(0u, 14u, 16384u, kVeOff, kVeOff, kVeSize,
+                                       ps, pl));
+  CHECK(ps == 0x1000u && pl == 0x3000u);
+  // vE last 16 KiB host page (32767) covers [0x1FFFC000, 0x20000000).
+  CHECK(ComputeSystemPagePhysicalRange(32767u, 14u, 16384u, kVeOff, kVeOff,
+                                       kVeSize, ps, pl));
+  CHECK(ps == 0x1FFFC000u && pl == 0x4000u);
+
+  PhysicalReadWatchConsumerTracker tracker;
+
+  // Case 1: Same 4 KiB page shared by UMA (kGeneral) and strict ZPD.
+  // UMA arms first, ZPD arms second, ZPD disarms -> UMA stays protected!
+  tracker.MarkArmed(0x10001000u, 0x1000u, PhysicalReadWatchConsumer::kGeneral);
+  tracker.MarkArmed(0x10001000u, 0x1000u,
+                    PhysicalReadWatchConsumer::kZpdStrict);
+  CHECK(tracker.AreAllPagesArmed(0x10001000u, 0x1000u,
+                                 PhysicalReadWatchConsumer::kGeneral));
+  CHECK(tracker.AreAllPagesArmed(0x10001000u, 0x1000u,
+                                 PhysicalReadWatchConsumer::kZpdStrict));
+  tracker.ClearArmed(0x10001000u, 0x1000u,
+                     PhysicalReadWatchConsumer::kZpdStrict);
+  CHECK(tracker.AreAllPagesArmed(0x10001000u, 0x1000u,
+                                 PhysicalReadWatchConsumer::kGeneral));
+  CHECK(!tracker.AreAllPagesArmed(0x10001000u, 0x1000u,
+                                  PhysicalReadWatchConsumer::kZpdStrict));
+  CHECK(!tracker.ShouldDisarmSystemPage(0x10001u, 12u, 4096u, 0u, 0u, kPhysSize,
+                                        /*skip_if_still_watched=*/true));
+  CHECK(!tracker.ShouldDisarmSystemPage(0x10001u >> 2, 14u, 16384u, 0u, 0u,
+                                        kPhysSize,
+                                        /*skip_if_still_watched=*/true));
+
+  // Case 2: ZPD arms FIRST on 0x10002000; UMA queries kGeneral -> MUST see
+  // false so UMA claims kGeneral ownership before ZPD disarms.
+  tracker.MarkArmed(0x10002000u, 0x1000u,
+                    PhysicalReadWatchConsumer::kZpdStrict);
+  CHECK(!tracker.AreAllPagesArmed(0x10002000u, 0x1000u,
+                                  PhysicalReadWatchConsumer::kGeneral));
+  CHECK(tracker.AreAllPagesArmed(0x10002000u, 0x1000u,
+                                 PhysicalReadWatchConsumer::kAll));
+  tracker.MarkArmed(0x10002000u, 0x1000u, PhysicalReadWatchConsumer::kGeneral);
+  tracker.ClearArmed(0x10002000u, 0x1000u,
+                     PhysicalReadWatchConsumer::kZpdStrict);
+  CHECK(tracker.AreAllPagesArmed(0x10002000u, 0x1000u,
+                                 PhysicalReadWatchConsumer::kGeneral));
+  CHECK(!tracker.ShouldDisarmSystemPage(0x10002u, 12u, 4096u, 0u, 0u, kPhysSize,
+                                        true));
+
+  // Case 3: Adjacent 4 KiB pages sharing a 16 KiB host system page!
+  // UMA on 0x00001000, ZPD on 0x00002000 (both in 16 KiB host page 0).
+  tracker.ClearAll();
+  tracker.MarkArmed(0x00001000u, 0x1000u, PhysicalReadWatchConsumer::kGeneral);
+  tracker.MarkArmed(0x00002000u, 0x1000u,
+                    PhysicalReadWatchConsumer::kZpdStrict);
+  tracker.ClearArmed(0x00002000u, 0x1000u,
+                     PhysicalReadWatchConsumer::kZpdStrict);
+  // On 4 KiB host pages, page 2 can be disarmed without affecting page 1.
+  CHECK(tracker.ShouldDisarmSystemPage(2u, 12u, 4096u, 0u, 0u, kPhysSize,
+                                       true));
+  CHECK(!tracker.ShouldDisarmSystemPage(1u, 12u, 4096u, 0u, 0u, kPhysSize,
+                                        true));
+  // On 16 KiB host pages (vA/vC AND vE), host page 0 still covers UMA page
+  // 0x00001000 so host page 0 MUST NOT be disarmed!
+  CHECK(!tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, 0u, 0u, kPhysSize,
+                                        true));
+  CHECK(!tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, kVeOff, kVeOff,
+                                        kVeSize, true));
+
+  // Case 4: Multi-page ZPD range [0x00003000, 0x00005000) spanning 16 KiB host
+  // pages 0 (UMA on 0x00000000) and 1 (unwatched).
+  tracker.ClearAll();
+  tracker.MarkArmed(0x00000000u, 0x1000u, PhysicalReadWatchConsumer::kGeneral);
+  tracker.MarkArmed(0x00003000u, 0x2000u,
+                    PhysicalReadWatchConsumer::kZpdStrict);
+  tracker.ClearArmed(0x00003000u, 0x2000u,
+                     PhysicalReadWatchConsumer::kZpdStrict);
+  // vA/vC host page 0 maps [0x0000, 0x4000) -> UMA at 0x0000 blocks disarm!
+  CHECK(!tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, 0u, 0u, kPhysSize,
+                                        true));
+  // vE host page 0 maps [0x1000, 0x4000) (0x0000 unmapped in vE) -> safe!
+  CHECK(tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, kVeOff, kVeOff, kVeSize,
+                                       true));
+  // Host page 1 maps [0x4000, 0x8000) -> no remaining consumer -> disarms!
+  CHECK(tracker.ShouldDisarmSystemPage(1u, 14u, 16384u, 0u, 0u, kPhysSize,
+                                       true));
+
+  // Case 5: Unconditional Decommit/Release (kAll / skip_if_still_watched=false)
+  // always disarms even when kGeneral is armed, and fault clearing clears both.
+  CHECK(tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, 0u, 0u, kPhysSize,
+                                       /*skip_if_still_watched=*/false));
+  tracker.MarkArmed(0x00003000u, 0x1000u,
+                    PhysicalReadWatchConsumer::kZpdStrict);
+  tracker.ClearArmed(0x00000000u, 0x4000u, PhysicalReadWatchConsumer::kAll);
+  CHECK(!tracker.AnyPageArmed(0x00000000u, 0x4000u,
+                              PhysicalReadWatchConsumer::kAll));
+  CHECK(tracker.ShouldDisarmSystemPage(0u, 14u, 16384u, 0u, 0u, kPhysSize,
+                                       true));
+}
+
+void TestReadWatchConsumerTrackerConcurrency() {
+  PhysicalReadWatchConsumerTracker tracker;
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> fault_clears{0};
+
+  std::vector<std::thread> fault_threads;
+  for (int tid = 0; tid < 4; ++tid) {
+    fault_threads.emplace_back([&, tid]() {
+      uint32_t step = static_cast<uint32_t>(tid) * 13u;
+      while (!stop.load(std::memory_order_acquire)) {
+        const uint32_t phys = 0x12000000u + ((step & 7u) << 12);
+        if (tracker.AnyPageArmed(phys, 0x4000u)) {
+          tracker.ClearArmed(phys, 0x4000u, PhysicalReadWatchConsumer::kAll);
+          fault_clears.fetch_add(1u, std::memory_order_relaxed);
+        }
+        ++step;
+      }
+    });
+  }
+
+  uint64_t preserved_checks = 0;
+  for (uint32_t i = 0; i < 6000u; ++i) {
+    const uint32_t uma_phys = 0x12000000u + ((i & 3u) << 12);
+    const uint32_t zpd_phys = 0x12001000u + ((i & 3u) << 12);
+    tracker.MarkArmed(uma_phys, 0x1000u, PhysicalReadWatchConsumer::kGeneral);
+    tracker.MarkArmed(zpd_phys, 0x1000u, PhysicalReadWatchConsumer::kZpdStrict);
+    tracker.ClearArmed(zpd_phys, 0x1000u,
+                       PhysicalReadWatchConsumer::kZpdStrict);
+    if (!tracker.ShouldDisarmSystemPage(zpd_phys >> 14, 14u, 16384u, 0u, 0u,
+                                        0x20000000u, true)) {
+      ++preserved_checks;
+    }
+    if ((i & 31u) == 0u) {
+      std::this_thread::yield();
+    }
+  }
+
+  stop.store(true, std::memory_order_release);
+  for (auto& t : fault_threads) {
+    t.join();
+  }
+  CHECK(fault_clears.load(std::memory_order_relaxed) + preserved_checks > 0u);
 }
 
 void TestWatchArmFailureFallback() {
@@ -355,9 +536,12 @@ void TestConcurrentFaultHandlerStress() {
 
 void TestSourceContracts(const std::string& cpp_root) {
   const std::string gpu_dir = cpp_root + "/xenia/src/xenia/gpu";
+  const std::string xe_dir = cpp_root + "/xenia/src/xenia";
   const std::string hdr = ReadFile(gpu_dir + "/zpd_strict_watch_logic.h");
   const std::string cp_h = ReadFile(gpu_dir + "/command_processor.h");
   const std::string cp_cc = ReadFile(gpu_dir + "/command_processor.cc");
+  const std::string mem_h = ReadFile(xe_dir + "/memory.h");
+  const std::string mem_cc = ReadFile(xe_dir + "/memory.cc");
   const std::string pm4_h =
       ReadFile(gpu_dir + "/pm4_command_processor_implement.h");
   const std::string vcp_cc =
@@ -451,7 +635,9 @@ void TestSourceContracts(const std::string& cpp_root) {
   CHECK(on_cnt_body.find("ClearStrictZpdPendingRetire();") !=
         std::string::npos);
 
-  // ArmStrictZpdPendingRetire disarms previous range BEFORE enabling new range.
+  // ArmStrictZpdPendingRetire disarms previous range BEFORE enabling new range,
+  // and all strict ZPD watch calls use PhysicalReadWatchConsumer::kZpdStrict so
+  // ZPD disarms never strip UMA/kFast read watches sharing a 4K/16K host page.
   const std::string arm_body = ExtractFunctionBody(
       cp_cc, "void CommandProcessor::ArmStrictZpdPendingRetire(");
   const size_t pos_prep = arm_body.find("zpd_strict_watch_.PrepareArm(");
@@ -463,6 +649,33 @@ void TestSourceContracts(const std::string& cpp_root) {
   CHECK(pos_enable != std::string::npos);
   CHECK(pos_prep < pos_disarm);
   CHECK(pos_disarm < pos_enable);
+  CHECK(arm_body.find("PhysicalReadWatchConsumer::kZpdStrict") !=
+        std::string::npos);
+
+  const std::string clear_body = ExtractFunctionBody(
+      cp_cc, "void CommandProcessor::ClearStrictZpdPendingRetire()");
+  CHECK(clear_body.find("PhysicalReadWatchConsumer::kZpdStrict") !=
+        std::string::npos);
+  CHECK(poll_body.find("PhysicalReadWatchConsumer::kZpdStrict") !=
+        std::string::npos);
+
+  // Memory per-consumer arbitration contracts (P1-5).
+  CHECK(mem_h.find("enum class PhysicalReadWatchConsumer") !=
+        std::string::npos);
+  CHECK(mem_h.find("class PhysicalReadWatchConsumerTracker") !=
+        std::string::npos);
+  CHECK(mem_h.find("ShouldDisarmPhysicalReadWatchSystemPage(") !=
+        std::string::npos);
+  const std::string mem_disarm_body =
+      ExtractFunctionBody(mem_cc, "void Memory::DisarmPhysicalReadWatches(");
+  CHECK(mem_disarm_body.find("PhysicalReadWatchConsumer::kAll") !=
+        std::string::npos);
+  CHECK(mem_disarm_body.find("DisarmReadWatches(physical_address, length, true)") !=
+        std::string::npos);
+  const std::string heap_disarm_body =
+      ExtractFunctionBody(mem_cc, "void PhysicalHeap::DisarmReadWatches(");
+  CHECK(heap_disarm_body.find("ShouldDisarmPhysicalReadWatchSystemPage(") !=
+        std::string::npos);
 
   // VulkanCommandProcessor active boundaries must not call unconditional
   // blocking PumpPendingRetire().
@@ -482,6 +695,8 @@ void TestSourceContracts(const std::string& cpp_root) {
 int main(int argc, char** argv) {
   TestWatchRangeAlignmentAndClamping();
   TestGenerationWraparound();
+  TestReadWatchConsumerArbitration4KAnd16K();
+  TestReadWatchConsumerTrackerConcurrency();
   TestWatchArmFailureFallback();
   TestMomentaryRingDrainAndContinuousIdleTimeout();
   TestCpuReadHitDisjointAndRearmTransitions();

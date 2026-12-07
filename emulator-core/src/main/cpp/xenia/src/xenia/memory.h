@@ -39,6 +39,9 @@ class PhysicalReadWatchBitmap {
   static constexpr uint32_t kPageCount = kPhysicalMemorySize >> kPageShift;
   static constexpr uint32_t kWordCount = kPageCount / 64u;
 
+  static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                "PhysicalReadWatchBitmap must be lock-free for fault handlers");
+
   PhysicalReadWatchBitmap() { ClearAll(); }
 
   void ClearAll() {
@@ -92,7 +95,25 @@ class PhysicalReadWatchBitmap {
     return true;
   }
 
+  bool AnyPageArmed(uint32_t physical_address, uint32_t length) const {
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!ComputePageRange(physical_address, length, first_page, last_page)) {
+      return false;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_page, last_page);
+      if ((armed_[w].load(std::memory_order_acquire) & mask) != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
  private:
+  friend class PhysicalReadWatchConsumerTracker;
   static bool ComputePageRange(uint32_t physical_address, uint32_t length,
                                uint32_t& first_page, uint32_t& last_page) {
     if (!length) {
@@ -123,6 +144,163 @@ class PhysicalReadWatchBitmap {
   }
 
   std::array<std::atomic<uint64_t>, kWordCount> armed_;
+};
+
+// Distinct consumers of physical memory read-watches (notify_on_read).
+// Per-consumer ownership prevents explicit disarming by one consumer (e.g.
+// strict ZPD retiring a report page) from stripping active read-watches owned
+// by another consumer (e.g. UMA/kFast resolve tracking) on the same 4 KiB
+// guest page or on a sibling 4 KiB page sharing a 16 KiB host system page.
+enum class PhysicalReadWatchConsumer : uint8_t {
+  kGeneral = 1u << 0,
+  kZpdStrict = 1u << 1,
+  kAll = kGeneral | kZpdStrict,
+};
+
+// Computes the guest physical address span [out_phys_start, out_phys_start +
+// out_phys_length) covered by a single host system page in a PhysicalHeap
+// view (handling 4 KiB / 16 KiB / 64 KiB host pages and vE0000000's 0x1000
+// offset). Returns false if the host page maps no bytes inside the heap.
+inline bool ComputeSystemPagePhysicalRange(
+    uint32_t system_page_index, uint32_t system_page_shift,
+    uint32_t system_page_size, uint32_t host_address_offset,
+    uint32_t physical_address_offset, uint32_t heap_size,
+    uint32_t& out_phys_start, uint32_t& out_phys_length) {
+  if (!system_page_size || !heap_size) {
+    return false;
+  }
+  const uint64_t host_start = uint64_t(system_page_index) << system_page_shift;
+  const uint64_t host_end = host_start + uint64_t(system_page_size);
+  if (host_end <= uint64_t(host_address_offset)) {
+    return false;
+  }
+  const uint64_t rel_start = host_start > uint64_t(host_address_offset)
+                                 ? (host_start - uint64_t(host_address_offset))
+                                 : 0u;
+  if (rel_start >= uint64_t(heap_size)) {
+    return false;
+  }
+  const uint64_t rel_end = std::min<uint64_t>(
+      host_end - uint64_t(host_address_offset), uint64_t(heap_size));
+  if (rel_end <= rel_start) {
+    return false;
+  }
+  out_phys_start = static_cast<uint32_t>(rel_start) + physical_address_offset;
+  out_phys_length = static_cast<uint32_t>(rel_end - rel_start);
+  return true;
+}
+
+// Lock-free per-consumer read-watch ownership tracker (two 16 KiB atomic
+// bitmaps, 32 KiB total). All operations are lock-free and async-signal-safe
+// for invocation from the guest CPU fault handler.
+class PhysicalReadWatchConsumerTracker {
+ public:
+  void ClearAll() {
+    general_.ClearAll();
+    zpd_strict_.ClearAll();
+  }
+
+  void MarkArmed(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kGeneral) {
+    const uint8_t bits = static_cast<uint8_t>(consumer);
+    if (bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kGeneral)) {
+      general_.MarkArmed(physical_address, length);
+    }
+    if (bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kZpdStrict)) {
+      zpd_strict_.MarkArmed(physical_address, length);
+    }
+  }
+
+  void ClearArmed(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kAll) {
+    const uint8_t bits = static_cast<uint8_t>(consumer);
+    if (bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kGeneral)) {
+      general_.ClearArmed(physical_address, length);
+    }
+    if (bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kZpdStrict)) {
+      zpd_strict_.ClearArmed(physical_address, length);
+    }
+  }
+
+  bool AreAllPagesArmed(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer =
+          PhysicalReadWatchConsumer::kGeneral) const {
+    if (consumer == PhysicalReadWatchConsumer::kGeneral) {
+      return general_.AreAllPagesArmed(physical_address, length);
+    }
+    if (consumer == PhysicalReadWatchConsumer::kZpdStrict) {
+      return zpd_strict_.AreAllPagesArmed(physical_address, length);
+    }
+    uint32_t first_page = 0;
+    uint32_t last_page = 0;
+    if (!PhysicalReadWatchBitmap::ComputePageRange(physical_address, length,
+                                                   first_page, last_page)) {
+      return true;
+    }
+    const uint32_t first_word = first_page >> 6;
+    const uint32_t last_word = last_page >> 6;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask =
+          PhysicalReadWatchBitmap::WordMask(w, first_page, last_page);
+      const uint64_t combined =
+          general_.armed_[w].load(std::memory_order_acquire) |
+          zpd_strict_.armed_[w].load(std::memory_order_acquire);
+      if ((combined & mask) != mask) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool AnyPageArmed(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kAll)
+      const {
+    const uint8_t bits = static_cast<uint8_t>(consumer);
+    if ((bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kGeneral)) &&
+        general_.AnyPageArmed(physical_address, length)) {
+      return true;
+    }
+    if ((bits & static_cast<uint8_t>(PhysicalReadWatchConsumer::kZpdStrict)) &&
+        zpd_strict_.AnyPageArmed(physical_address, length)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Host-system-page decision for PhysicalHeap::DisarmReadWatches: returns
+  // true iff it is safe to clear notify_on_read / PROT_NONE on
+  // system_page_index (always true for unconditional kAll disarms; otherwise
+  // true only when no consumer still owns any 4 KiB guest physical page mapped
+  // by this host page).
+  bool ShouldDisarmSystemPage(uint32_t system_page_index,
+                              uint32_t system_page_shift,
+                              uint32_t system_page_size,
+                              uint32_t host_address_offset,
+                              uint32_t physical_address_offset,
+                              uint32_t heap_size,
+                              bool skip_if_still_watched) const {
+    if (!skip_if_still_watched) {
+      return true;
+    }
+    uint32_t phys_start = 0;
+    uint32_t phys_length = 0;
+    if (!ComputeSystemPagePhysicalRange(
+            system_page_index, system_page_shift, system_page_size,
+            host_address_offset, physical_address_offset, heap_size, phys_start,
+            phys_length)) {
+      return true;
+    }
+    return !AnyPageArmed(phys_start, phys_length,
+                         PhysicalReadWatchConsumer::kAll);
+  }
+
+ private:
+  PhysicalReadWatchBitmap general_;
+  PhysicalReadWatchBitmap zpd_strict_;
 };
 
 // Shrinks an expanded write-unwatch system-page range [first, last] so it never
@@ -659,9 +837,13 @@ class PhysicalHeap : public BaseHeap {
 
   // Clears notify_on_read for [physical_address, physical_address + length) on
   // this physical view and restores host protection (kReadOnly if write-watched,
-  // otherwise guest/base POSIX protection). Used on Decommit/Release so freed
-  // physical ranges never leave orphaned PROT_NONE pages on alias views.
-  void DisarmReadWatches(uint32_t physical_address, uint32_t length);
+  // otherwise guest/base POSIX protection). Used on Decommit/Release
+  // (skip_if_still_watched=false) so freed physical ranges never leave orphaned
+  // PROT_NONE pages on alias views, and by consumer-scoped disarms
+  // (skip_if_still_watched=true) which keep host pages protected whenever
+  // another consumer still owns any 4 KiB page inside the host system page.
+  void DisarmReadWatches(uint32_t physical_address, uint32_t length,
+                         bool skip_if_still_watched = false);
 
   uint32_t SystemPagenumToGuestPagenum(uint32_t num) const {
     uint32_t system_base = num << system_page_shift_;
@@ -987,20 +1169,29 @@ class Memory {
   // snapped to system page boundaries.
   void EnablePhysicalMemoryAccessCallbacks(
       uint32_t physical_address, uint32_t length,
-      bool enable_invalidation_notifications, bool enable_data_providers);
+      bool enable_invalidation_notifications, bool enable_data_providers,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kGeneral);
 
   // Disarms physical read watches across all three physical alias views
-  // (vA0000000, vC0000000, vE0000000) and clears physical_read_watch_armed_
-  // before a physical range is decommitted or released.
-  void DisarmPhysicalReadWatches(uint32_t physical_address, uint32_t length);
+  // (vA0000000, vC0000000, vE0000000) and clears physical_read_watch_armed_.
+  // With kAll (default, used on Decommit/Release), disarms unconditionally.
+  // With a single consumer (e.g. kZpdStrict), clears only that consumer's bits
+  // and keeps host page protection intact on any host system page (4 KiB or
+  // 16 KiB) where another consumer still holds an active read-watch.
+  void DisarmPhysicalReadWatches(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kAll);
 
   // Lock-free query: returns true iff every 4 KiB physical page in
   // [physical_address, physical_address + length) still has its read-watch
-  // armed (not cleared by a CPU write or read fault since last enabled).
-  bool ArePhysicalPagesReadWatched(uint32_t physical_address,
-                                   uint32_t length) const {
-    return physical_read_watch_armed_.AreAllPagesArmed(physical_address,
-                                                       length);
+  // armed for the specified consumer (not cleared by a CPU write or read fault
+  // since last enabled).
+  bool ArePhysicalPagesReadWatched(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer =
+          PhysicalReadWatchConsumer::kGeneral) const {
+    return physical_read_watch_armed_.AreAllPagesArmed(physical_address, length,
+                                                       consumer);
   }
 
   // Keeps physical_membase_ writable while a GPU import pins it - any mprotect
@@ -1355,8 +1546,21 @@ class Memory {
 
   friend class BaseHeap;
 
-  void ClearPhysicalReadWatchArmed(uint32_t physical_address, uint32_t length) {
-    physical_read_watch_armed_.ClearArmed(physical_address, length);
+  void ClearPhysicalReadWatchArmed(
+      uint32_t physical_address, uint32_t length,
+      PhysicalReadWatchConsumer consumer = PhysicalReadWatchConsumer::kAll) {
+    physical_read_watch_armed_.ClearArmed(physical_address, length, consumer);
+  }
+
+  bool ShouldDisarmPhysicalReadWatchSystemPage(
+      uint32_t system_page_index, uint32_t system_page_shift,
+      uint32_t system_page_size, uint32_t host_address_offset,
+      uint32_t physical_address_offset, uint32_t heap_size,
+      bool skip_if_still_watched) const {
+    return physical_read_watch_armed_.ShouldDisarmSystemPage(
+        system_page_index, system_page_shift, system_page_size,
+        host_address_offset, physical_address_offset, heap_size,
+        skip_if_still_watched);
   }
 
   friend class PhysicalHeap;
@@ -1365,7 +1569,7 @@ class Memory {
       physical_memory_invalidation_callbacks_;
   std::vector<std::pair<PhysicalMemoryReadCallback, void*>*>
       physical_memory_read_callbacks_;
-  PhysicalReadWatchBitmap physical_read_watch_armed_;
+  PhysicalReadWatchConsumerTracker physical_read_watch_armed_;
 };
 
 }  // namespace xe
