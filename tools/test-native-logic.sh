@@ -203,6 +203,17 @@ done
 # v0.5.1 Xenolith Lote 2 (B1 vexptefp/vlogefp leaf helpers, B2 vmrghb/lb, B3 LoadV128Const, B5 A64/PPC opts & Guard D4).
 "${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_a64_b1_b5_test.cc" -o "$build/xenolith_a64_b1_b5_test"
 "$build/xenolith_a64_b1_b5_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (B4 Mbed TLS ARMv8 crypto + RtlComputeCrc32 HW + Guards D3/D6).
+mbed_dir="$cpp/xenia/third_party/mbedtls"
+mbed_xenia="$cpp/xenia/third_party/mbedtls-xenia"
+mbed_objs=()
+for mbed_c in "$mbed_dir/library/aes.c" "$mbed_dir/library/aesce.c" "$mbed_dir/library/sha1.c" "$mbed_dir/library/sha256.c" "$mbed_dir/library/platform_util.c" "$mbed_xenia/sha1_armv8.c"; do
+    mbed_obj="$build/mbedtls_$(basename "${mbed_c%.c}").o"
+    "${cxx[@]}" -x c -std=c17 -O1 -Wall -Wextra -Wno-unused-parameter -I "$mbed_dir/include" -I "$mbed_xenia" '-DMBEDTLS_CONFIG_FILE="xenia_mbedtls_config.h"' -c "$mbed_c" -o "$mbed_obj"
+    mbed_objs+=("$mbed_obj")
+done
+"${cxx[@]}" "${flags[@]}" -Werror -pthread -I "$mbed_dir/include" -I "$mbed_xenia" '-DMBEDTLS_CONFIG_FILE="xenia_mbedtls_config.h"' "$test/xenolith_crypto_crc32_test.cc" "${mbed_objs[@]}" -o "$build/xenolith_crypto_crc32_test"
+"$build/xenolith_crypto_crc32_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

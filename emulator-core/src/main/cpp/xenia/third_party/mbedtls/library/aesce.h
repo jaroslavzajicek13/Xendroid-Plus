@@ -35,7 +35,10 @@ extern "C" {
 
 #if defined(__linux__) && !defined(MBEDTLS_AES_USE_HARDWARE_ONLY)
 
-extern signed char mbedtls_aesce_has_support_result;
+#if !defined(__cplusplus) && !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+extern _Atomic signed char mbedtls_aesce_has_support_result;
+#endif
 
 /**
  * \brief          Internal function to detect the crypto extension in CPUs.
@@ -44,9 +47,17 @@ extern signed char mbedtls_aesce_has_support_result;
  */
 int mbedtls_aesce_has_support_impl(void);
 
-#define MBEDTLS_AESCE_HAS_SUPPORT() (mbedtls_aesce_has_support_result == -1 ? \
-                                     mbedtls_aesce_has_support_impl() : \
-                                     mbedtls_aesce_has_support_result)
+#if !defined(__cplusplus) && !defined(__STDC_NO_ATOMICS__)
+static inline int mbedtls_aesce_has_support_cached(void)
+{
+    signed char cached = atomic_load_explicit(&mbedtls_aesce_has_support_result,
+                                              memory_order_relaxed);
+    return cached == -1 ? mbedtls_aesce_has_support_impl() : (int)cached;
+}
+#define MBEDTLS_AESCE_HAS_SUPPORT() mbedtls_aesce_has_support_cached()
+#else
+#define MBEDTLS_AESCE_HAS_SUPPORT() mbedtls_aesce_has_support_impl()
+#endif
 
 #else /* defined(__linux__) && !defined(MBEDTLS_AES_USE_HARDWARE_ONLY) */
 

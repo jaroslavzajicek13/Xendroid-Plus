@@ -360,6 +360,37 @@ if (Test-Path $XenolithB1Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 2 (B4 Mbed TLS ARMv8 crypto + RtlComputeCrc32 HW + Guards D3/D6).
+$XenolithB4Src = Join-Path $TestDir "xenolith_crypto_crc32_test.cc"
+if (Test-Path $XenolithB4Src) {
+  $MbedDir = Join-Path $Xenia "third_party\mbedtls"
+  $MbedXeniaDir = Join-Path $Xenia "third_party\mbedtls-xenia"
+  $MbedInc = Join-Path $MbedDir "include"
+  $MbedLib = Join-Path $MbedDir "library"
+  $MbedCfgDef = '-DMBEDTLS_CONFIG_FILE=\"xenia_mbedtls_config.h\"'
+  $MbedCFiles = @(
+    (Join-Path $MbedLib "aes.c"),
+    (Join-Path $MbedLib "aesce.c"),
+    (Join-Path $MbedLib "sha1.c"),
+    (Join-Path $MbedLib "sha256.c"),
+    (Join-Path $MbedLib "platform_util.c"),
+    (Join-Path $MbedXeniaDir "sha1_armv8.c")
+  )
+  $MbedObjs = @()
+  foreach ($CFile in $MbedCFiles) {
+    $Obj = Join-Path $BuildDir ("mbedtls_" + [System.IO.Path]::GetFileNameWithoutExtension($CFile) + ".o")
+    & $Compiler -x c -std=c17 -O1 -Wall -Wextra -Wno-unused-parameter -DMBEDTLS_PLATFORM_C -I $MbedInc -I $MbedXeniaDir $MbedCfgDef -c $CFile -o $Obj
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $CFile" }
+    $MbedObjs += $Obj
+  }
+  $XenolithB4Exe = Join-Path $BuildDir "xenolith_crypto_crc32_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" "-DMBEDTLS_PLATFORM_C" "-I" $MbedInc "-I" $MbedXeniaDir $MbedCfgDef $XenolithB4Src @MbedObjs -o $XenolithB4Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_crypto_crc32_test" }
+  & $XenolithB4Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_crypto_crc32_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

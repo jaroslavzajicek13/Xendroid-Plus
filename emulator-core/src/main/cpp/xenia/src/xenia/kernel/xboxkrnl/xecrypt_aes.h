@@ -17,8 +17,11 @@
 
 #include "third_party/mbedtls/include/mbedtls/aes.h"
 
-#if defined(MBEDTLS_AESNI_C) || defined(MBEDTLS_AESCE_C) || \
-    defined(MBEDTLS_PADLOCK_C)
+// AES-NI and VIA Padlock may move the round keys to a 16-byte aligned offset.
+// The ARMv8 path (MBEDTLS_AESCE_C) keeps them at offset 0 and in the same byte
+// layout as the tables (forward keys as words, decryption keys reversed with
+// InvMixColumns on rounds 1 to 9), so either path reads what the other wrote.
+#if defined(MBEDTLS_AESNI_C) || defined(MBEDTLS_PADLOCK_C)
 #error "LoadAes expects the round keys at the start of the context buffer"
 #endif
 
