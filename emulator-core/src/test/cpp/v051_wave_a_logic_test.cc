@@ -98,9 +98,34 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
   WAVEA_CHECK(dc::kUmaCpuReadProbeIntervalFrames == 120u);
   WAVEA_CHECK(dc::kUmaCpuReadProbeGraceFrames == 32u);
 
-  constexpr uint32_t kUnreadMin256 = 256u * 1024u;
-  constexpr uint32_t kArmMin64 = std::min(kUnreadMin256, uint32_t(64u * 1024u));
+  // P1-4: ComputeUmaReadWatchMinBytes uses uint64_t arithmetic clamped to
+  // [0, UINT32_MAX] and never silently clamps values > 64 KiB back to 64 KiB.
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(-1) == 0u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(INT32_MIN) == 0u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(0) == 0u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(64) == 64u * 1024u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(256) == 256u * 1024u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(512) == 512u * 1024u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(4194303) == 4194303u * 1024u);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(4194304) == UINT32_MAX);
+  WAVEA_CHECK(dc::ComputeUmaReadWatchMinBytes(INT32_MAX) == UINT32_MAX);
+
+  constexpr uint32_t kArmMin64 = dc::ComputeUmaReadWatchMinBytes(64);
   WAVEA_CHECK(kArmMin64 == 64u * 1024u);
+  // Raising min_kb above 64 (e.g. 256) MUST disable unread-skip & force_reseed
+  // tracking for [64, 256) KB targets instead of being silently clamped to 64.
+  constexpr uint32_t kArmMin256 = dc::ComputeUmaReadWatchMinBytes(256);
+  WAVEA_CHECK(kArmMin256 == 256u * 1024u);
+  WAVEA_CHECK(!dc::IsUmaReadWatchProbeEligible(128u * 1024u, kArmMin256));
+  WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+      216u * 1024u, kArmMin256, false, false, false, true, false));
+  WAVEA_CHECK(dc::ShouldSkipUnreadUmaResolve(
+      256u * 1024u, kArmMin256, false, false, false, true, false));
+  // Overflow boundary (4194304 KiB -> UINT32_MAX) MUST never wrap to 0 and
+  // skip 16 KB Forza tiles.
+  constexpr uint32_t kArmMinMax = dc::ComputeUmaReadWatchMinBytes(4194304);
+  WAVEA_CHECK(!dc::ShouldSkipUnreadUmaResolve(
+      16u * 1024u, kArmMinMax, false, false, false, true, false));
 
   // Probe eligibility tracks uma_arm_min_bytes (64 KB), NOT 256 KB.
   WAVEA_CHECK(!dc::IsUmaReadWatchProbeEligible(32u * 1024u, kArmMin64));
@@ -261,11 +286,21 @@ void TestBug09UmaReadWatchSmallTargetProbe(const fs::path& repo_root) {
   }
 
   // Source contract check.
+  const fs::path cp_cc_path =
+      repo_root /
+      "emulator-core/src/main/cpp/xenia/src/xenia/gpu/command_processor.cc";
+  const std::string cp_cc = ReadSourceText(cp_cc_path);
+  WAVEA_CHECK(cp_cc.find("readback_resolve_uma_read_watch_min_kb, 64,") !=
+              std::string::npos);
   const fs::path vk_cp_cc_path =
       repo_root /
       "emulator-core/src/main/cpp/xenia/src/xenia/gpu/vulkan/"
       "vulkan_command_processor.cc";
   const std::string vk_cp_cc = ReadSourceText(vk_cp_cc_path);
+  WAVEA_CHECK(vk_cp_cc.find("draw_cuts::ComputeUmaReadWatchMinBytes(") !=
+              std::string::npos);
+  WAVEA_CHECK(vk_cp_cc.find("std::min(uma_unread_min_bytes,") ==
+              std::string::npos);
   WAVEA_CHECK(vk_cp_cc.find("draw_cuts::ShouldTrackUmaForceReseed(") !=
               std::string::npos);
   WAVEA_CHECK(vk_cp_cc.find("draw_cuts::IsUmaReadWatchProbeEligible("

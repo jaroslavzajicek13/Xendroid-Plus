@@ -810,6 +810,18 @@ inline UmaReadWatchDecision EvaluateUmaReadWatch(
   return decision;
 }
 
+// Converts readback_resolve_uma_read_watch_min_kb into a 32-bit byte threshold
+// using uint64_t arithmetic clamped to [0, UINT32_MAX] so values >= 4,194,304
+// KiB never wrap around 32-bit uint32_t and raising min_kb above 64 KiB takes
+// full effect (P1-4).
+inline constexpr uint32_t ComputeUmaReadWatchMinBytes(int32_t min_kb) {
+  if (min_kb <= 0) {
+    return 0u;
+  }
+  const uint64_t bytes = uint64_t(min_kb) * UINT64_C(1024);
+  return bytes >= uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(bytes);
+}
+
 // Every UMA resolve range with an armed physical read-watch (>= uma_arm_min_bytes,
 // 64 KB default) is eligible for periodic CPU-read probe demotion (BUG-09),
 // aspect/format scratch-reuse force_reseed tracking, and proven-unread skipping

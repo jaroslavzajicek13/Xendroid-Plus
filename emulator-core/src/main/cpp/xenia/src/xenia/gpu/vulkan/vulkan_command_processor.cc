@@ -908,13 +908,18 @@ void PollDebugPropertyOverrides(CommandProcessor& command_processor) {
   if (__system_property_get("debug.xendroid.uma_watch_min_kb",
                             uma_watch_min_value) > 0 &&
       uma_watch_min_value[0] >= '0' && uma_watch_min_value[0] <= '9') {
-    const int32_t min_kb = std::atoi(uma_watch_min_value);
-    if (cvars::readback_resolve_uma_read_watch_min_kb != min_kb) {
-      cvars::readback_resolve_uma_read_watch_min_kb = min_kb;
-      XELOGI(
-          "debug.xendroid.uma_watch_min_kb: "
-          "readback_resolve_uma_read_watch_min_kb = {}",
-          min_kb);
+    char* end_ptr = nullptr;
+    const long long parsed = std::strtoll(uma_watch_min_value, &end_ptr, 10);
+    if (end_ptr != uma_watch_min_value) {
+      const int32_t min_kb = static_cast<int32_t>(
+          std::clamp<long long>(parsed, 0LL, static_cast<long long>(INT32_MAX)));
+      if (cvars::readback_resolve_uma_read_watch_min_kb != min_kb) {
+        cvars::readback_resolve_uma_read_watch_min_kb = min_kb;
+        XELOGI(
+            "debug.xendroid.uma_watch_min_kb: "
+            "readback_resolve_uma_read_watch_min_kb = {}",
+            min_kb);
+      }
     }
   }
   // The shading rate of the multisampled scene draws, read per draw.
@@ -11446,11 +11451,13 @@ bool VulkanCommandProcessor::IssueCopy() {
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
       // Arm read-watching, periodic probe demotion, force_reseed tracking, and
-      // proven-unread skipping down to min(uma_unread_min_bytes, 64 KB) so
-      // CPU-read scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5
-      // lightmaps, Fable II R22 216 KB) are detected, protected across
-      // aspect/format transitions via force_reseed, and synced, while proven
-      // unread [64, 256) KB targets (e.g. Fable II's 11 unread mip/aux targets
+      // proven-unread skipping starting at uma_arm_min_bytes (64 KiB default;
+      // raising readback_resolve_uma_read_watch_min_kb raises the threshold
+      // without silent 64 KiB clamping or uint32_t overflow, P1-4) so CPU-read
+      // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps,
+      // Fable II R22 216 KB) are detected, protected across aspect/format
+      // transitions via force_reseed, and synced, while proven unread
+      // [64, 256) KB targets (e.g. Fable II's 11 unread mip/aux targets
       // totaling ~1,336 KB/fr) skip redundant async copies. Targets < 64 KB
       // (e.g. Forza Horizon 16 KB decal tiles and NFS:MW auto-exposure) remain
       // below uma_arm_min_bytes and never unread-skip or trigger wasted
@@ -11461,12 +11468,9 @@ bool VulkanCommandProcessor::IssueCopy() {
       // skipping never leaves stale bytes in guest RAM, while up to 8
       // steady-state per-frame recurring signatures stay warm with 0
       // reseeds/frame (Forza Horizon #65).
-      const uint32_t uma_unread_min_bytes =
-          uint32_t(
-              std::max(cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
-          1024u;
       const uint32_t uma_arm_min_bytes =
-          std::min(uma_unread_min_bytes, uint32_t(64u * 1024u));
+          draw_cuts::ComputeUmaReadWatchMinBytes(
+              cvars::readback_resolve_uma_read_watch_min_kb);
       const bool force_reseed =
           draw_cuts::ShouldTrackUmaForceReseed(
               mapped_sync_readback, written_length, uma_arm_min_bytes)

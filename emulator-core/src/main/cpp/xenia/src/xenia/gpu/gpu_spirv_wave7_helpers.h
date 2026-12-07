@@ -325,30 +325,37 @@ constexpr uint32_t kDepthCompareNotEqual = 5u;
 constexpr uint32_t kDepthCompareGreaterEqual = 6u;
 constexpr uint32_t kDepthCompareAlways = 7u;
 
-// BUG-11 Level 1: Determines whether converting raster depth to 20e4 float24
-// in the fragment shader (and enabling MSAA sample-rate shading) is required
-// for a draw's depth state:
+// BUG-11 Level 1 / P1-3: Determines whether converting raster depth to 20e4
+// float24 in the fragment shader (and enabling MSAA sample-rate shading) is
+// required for a draw's depth state:
 // - Kept whenever depth_write_enable is true (the stored D32F buffer must hold
 //   quantized float24 values for later equality tests and EDRAM aliasing).
-// - Kept when depth_test_enable is true and depth_compare_op includes equality
-//   (kEqual, kNotEqual, kLessEqual, kGreaterEqual), preventing float32 vs
-//   float24(z) mismatches on coplanar / post-Z-prepass geometry.
-// - Skipped when !depth_write_enable && (!depth_test_enable || compare_op in
-//   {kNever, kAlways, kLess, kGreater}), restoring hardware Early-Z, LRZ, and
-//   1x pixel-rate shading with zero coplanar/edge regression.
+// - Skipped when !depth_test_enable or compare_op is {kNever, kAlways} (exact
+//   under both truncating and rounding).
+// - Skipped for read-only kLess ONLY under kFloat24Truncating
+//   (!depth_float24_round), where trunc_f24(z) <= z makes
+//   `z < g_m <=> trunc_f24(z) < g_m` exact for quantized float24 g_m.
+// - Kept for kGreater (under truncating, 7/8 of coplanar values have
+//   z > trunc_f24(z) and would leak in reverse-Z) and for kLess/kGreater under
+//   kFloat24Rounding (round_f24(z) can round either way across g_m), as well as
+//   all equality-bearing ops ({kEqual, kNotEqual, kLessEqual, kGreaterEqual}).
 inline constexpr bool ShouldConvertDepthToFloat24ForDepthState(
     bool depth_test_enable, bool depth_write_enable,
-    uint32_t depth_compare_op) {
+    uint32_t depth_compare_op, bool depth_float24_round = false) {
   if (depth_write_enable) {
     return true;
   }
   if (!depth_test_enable) {
     return false;
   }
-  return depth_compare_op == kDepthCompareEqual ||
-         depth_compare_op == kDepthCompareNotEqual ||
-         depth_compare_op == kDepthCompareLessEqual ||
-         depth_compare_op == kDepthCompareGreaterEqual;
+  if (depth_compare_op == kDepthCompareNever ||
+      depth_compare_op == kDepthCompareAlways) {
+    return false;
+  }
+  if (depth_compare_op == kDepthCompareLess && !depth_float24_round) {
+    return false;
+  }
+  return true;
 }
 
 // Helper for depth-only draws (no guest PS) when selecting the float24
@@ -359,7 +366,7 @@ inline constexpr bool ShouldConvertDepthToFloat24ForDepthState(
 inline constexpr bool ShouldUseFloat24DepthOnlySubstitute(
     bool extended_dynamic_state, bool depth_only_skip_float24,
     bool depth_test_enable, bool depth_write_enable,
-    uint32_t depth_compare_op) {
+    uint32_t depth_compare_op, bool depth_float24_round = false) {
   if (depth_only_skip_float24) {
     return false;
   }
@@ -367,7 +374,8 @@ inline constexpr bool ShouldUseFloat24DepthOnlySubstitute(
     return true;
   }
   return ShouldConvertDepthToFloat24ForDepthState(
-      depth_test_enable, depth_write_enable, depth_compare_op);
+      depth_test_enable, depth_write_enable, depth_compare_op,
+      depth_float24_round);
 }
 
 // Determines whether a Vulkan graphics pipeline must enable per-sample shading

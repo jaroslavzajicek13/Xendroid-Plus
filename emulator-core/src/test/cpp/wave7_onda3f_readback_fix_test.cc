@@ -576,24 +576,20 @@ void TestSourceContracts(const fs::path& repo_root) {
   W7_3F_CHECK(vk_cp_cc.find("draw_cuts::MakeResolveSignature(") !=
               std::string::npos);
   {
-    // IssueCopy MUST arm read-watch, force_reseed tracking, probe demotion,
-    // and proven-unread skipping at uma_arm_min_bytes =
-    // min(uma_unread_min_bytes, 64 KB), while keeping < 64 KB targets never
+    // IssueCopy MUST compute uma_arm_min_bytes via ComputeUmaReadWatchMinBytes
+    // (64 KB default, overflow-safe uint64_t, without silently clamping values
+    // > 64 KB back to 64 KB) while keeping < uma_arm_min_bytes targets never
     // unread-skipped and never triggering UMA force_reseed. It evaluates
     // aspect-scoped UmaReadWatchState via EvaluateUmaReadWatch and syncs
     // CPU-read UMA resolves via draw_cuts::ShouldSyncUmaResolve without
     // inflating rb_uma_first_use.
-    const auto unread_decl =
-        vk_cp_cc.find("const uint32_t uma_unread_min_bytes =");
-    W7_3F_CHECK(unread_decl != std::string::npos);
-    const auto slice = vk_cp_cc.substr(unread_decl, 3600);
+    const auto arm_decl = vk_cp_cc.find("const uint32_t uma_arm_min_bytes =");
+    W7_3F_CHECK(arm_decl != std::string::npos);
+    const auto slice = vk_cp_cc.substr(arm_decl, 3600);
+    W7_3F_CHECK(slice.find("draw_cuts::ComputeUmaReadWatchMinBytes(") !=
+                std::string::npos);
     W7_3F_CHECK(slice.find("cvars::readback_resolve_uma_read_watch_min_kb") !=
                 std::string::npos);
-    W7_3F_CHECK(slice.find("const uint32_t uma_arm_min_bytes =") !=
-                std::string::npos);
-    W7_3F_CHECK(
-        slice.find("std::min(uma_unread_min_bytes, uint32_t(64u * 1024u))") !=
-        std::string::npos);
     W7_3F_CHECK(slice.find("draw_cuts::ShouldTrackUmaForceReseed(") !=
                 std::string::npos);
     W7_3F_CHECK(slice.find("written_length >= uma_arm_min_bytes") !=

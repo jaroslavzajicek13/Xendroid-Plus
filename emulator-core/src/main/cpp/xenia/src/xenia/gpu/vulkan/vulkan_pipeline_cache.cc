@@ -2171,7 +2171,8 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
                      description.depth_compare_op !=
                          xenos::CompareFunction::kAlways,
                  description.depth_write_enable != 0,
-                 uint32_t(description.depth_compare_op)) &&
+                 uint32_t(description.depth_compare_op),
+                 render_target_cache_.depth_float24_round()) &&
              (description.render_pass_key.depth_and_color_used & 0b1) &&
              description.render_pass_key.depth_format ==
                  xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -2716,13 +2717,16 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
       } else {
         description_out.depth_compare_op = xenos::CompareFunction::kAlways;
       }
-      if (!pixel_shader &&
+      if (!pixel_shader && depth_float24_convert_in_pixel_shader() &&
+          render_pass_key.depth_format ==
+              xenos::DepthRenderTargetFormat::kD24FS8 &&
           !wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
               description_out.depth_write_enable ||
                   description_out.depth_compare_op !=
                       xenos::CompareFunction::kAlways,
               description_out.depth_write_enable != 0,
-              uint32_t(description_out.depth_compare_op))) {
+              uint32_t(description_out.depth_compare_op),
+              render_target_cache_.depth_float24_round())) {
         description_out.depth_only_skip_float24 = 1;
       }
       if (normalized_depth_control.stencil_enable) {
@@ -3467,7 +3471,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                        description.depth_compare_op !=
                            xenos::CompareFunction::kAlways,
                    description.depth_write_enable != 0,
-                   uint32_t(description.depth_compare_op)) &&
+                   uint32_t(description.depth_compare_op),
+                   render_target_cache_.depth_float24_round()) &&
                (description.render_pass_key.depth_and_color_used & 0b1) &&
                description.render_pass_key.depth_format ==
                    xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -3744,7 +3749,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                       description.depth_compare_op !=
                           xenos::CompareFunction::kAlways,
                   description.depth_write_enable != 0,
-                  uint32_t(description.depth_compare_op));
+                  uint32_t(description.depth_compare_op),
+                  render_target_cache_.depth_float24_round());
     if (wave7_spirv::ShouldEnableSampleRateShading(
             edram_fragment_shader_interlock,
             host_msaa_samples != xenos::MsaaSamples::k1X,

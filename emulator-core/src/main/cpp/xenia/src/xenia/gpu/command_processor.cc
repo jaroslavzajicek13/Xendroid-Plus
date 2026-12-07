@@ -221,13 +221,15 @@ DEFINE_bool(
 UPDATE_from_bool(readback_resolve_uma_read_watch, 2026, 10, 8, 23, false);
 
 DEFINE_int32(
-    readback_resolve_uma_read_watch_min_kb, 256,
+    readback_resolve_uma_read_watch_min_kb, 64,
     "With readback_resolve_uma_read_watch: resolves writing less than this "
     "many KB are still copied after every resolve, read or not - few bytes, "
     "and what the game reads back may be in one without the read watch "
-    "noticing (Need for Speed: Most Wanted's exposure went white from its "
-    "first frames without them). Read per resolve "
-    "(debug.xendroid.uma_watch_min_kb on Android).",
+    "noticing (Forza Horizon 16 KB decal tiles and Need for Speed: Most "
+    "Wanted's auto-exposure stay protected below 64 KB, while proven-unread "
+    "targets >= 64 KB such as Fable II's auxiliary resolves skip redundant "
+    "copies). Raising this value disables read-watch/unread-skip for smaller "
+    "targets. Read per resolve (debug.xendroid.uma_watch_min_kb on Android).",
     "GPU");
 
 DEFINE_bool(
