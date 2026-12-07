@@ -114,7 +114,7 @@ fun GameCover(
                 Modifier.align(Alignment.TopEnd).padding(top = w * 0.06f, end = w * 0.06f).size(d).clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.55f)),
                 contentAlignment = Alignment.Center,
-            ) { Icon(XdIcons.starFilled, null, Modifier.size(d * 0.62f), tint = Color(0xFFF3CF55)) }
+            ) { Icon(XdIcons.starFilled, null, Modifier.size(d * 0.62f), tint = c.favorite) }
         }
         if (discLabel != null) {
             val size = with(LocalDensity.current) { maxOf(9.sp.toDp(), w * 0.075f).toSp() }

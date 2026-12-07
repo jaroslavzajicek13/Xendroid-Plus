@@ -1,6 +1,7 @@
 package xendroid.compose.ui.design
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,10 +54,12 @@ fun XdCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Xd.colors
+    val shape = RoundedCornerShape(XdRadius.lg)
     Column(
         modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(shape)
             .background(c.s1)
+            .border(1.dp, c.line, shape)
             .padding(horizontal = if (tight) 12.dp else 16.dp, vertical = if (tight) 10.dp else 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -101,7 +104,7 @@ fun XdKv(rows: List<Pair<String, String>>, modifier: Modifier = Modifier) {
         for ((k, v) in rows) {
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(k, style = XdText.note, color = c.fg3)
-                Text(v, style = XdText.note, color = c.fg, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
+                Text(v, style = XdText.noteNum, color = c.fg, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
             }
         }
     }
@@ -218,7 +221,7 @@ fun XdBadge(text: String, modifier: Modifier = Modifier, tone: BadgeTone = Badge
         Text(
             text,
             style = if (tone == BadgeTone.NEW) XdText.monoSm.copy(fontSize = 9.5.sp, letterSpacing = 0.07.em, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) else XdText.tiny.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
-            color = fg, maxLines = 1,
+            color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -233,7 +236,7 @@ fun XdStatusPill(text: String, tone: CompatTone, modifier: Modifier = Modifier) 
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(Modifier.size(7.dp).clip(CircleShape).background(color))
-        Text(text, style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = color, maxLines = 1)
+        Text(text, style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -270,8 +273,8 @@ fun XdKpi(value: String, unit: String, caption: String, modifier: Modifier = Mod
         Text(buildAnnotatedString {
             append(value)
             withStyle(SpanStyle(fontSize = 13.sp, color = c.fg2, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)) { append(" $unit") }
-        }, style = XdText.kpi, color = c.fg, maxLines = 1)
-        Text(caption, style = XdText.tiny, color = c.fg3, modifier = Modifier.padding(top = 3.dp))
+        }, style = XdText.kpi, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(caption, style = XdText.tiny, color = c.fg3, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
     }
 }
 
@@ -313,9 +316,11 @@ fun XdToml(text: String, modifier: Modifier = Modifier) {
             }
         }
     }
+    val c = Xd.colors
+    val shape = RoundedCornerShape(XdRadius.md)
     SelectionContainer(modifier) {
-        Text(styled, style = XdText.mono.copy(fontSize = 12.5.sp, lineHeight = 20.sp), color = Color(0xFFD7E2DB),
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFF0A0E0C))
+        Text(styled, style = XdText.mono.copy(fontSize = 12.5.sp, lineHeight = 20.sp), color = c.codeFg,
+            modifier = Modifier.fillMaxWidth().clip(shape).background(c.codeBg).border(1.dp, c.line, shape)
                 .padding(horizontal = 16.dp, vertical = 14.dp))
     }
 }

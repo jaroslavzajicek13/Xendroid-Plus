@@ -3,6 +3,7 @@ package xendroid.compose.ui.design
 import android.os.Build
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -10,6 +11,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,14 +22,21 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -38,6 +48,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -48,13 +59,18 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import kotlinx.coroutines.delay
+import xendroid.compose.R
 
 /**
  * The app's modal sheet: from the bottom in portrait, centred in landscape, on a dark scrim.
@@ -94,21 +110,28 @@ fun XdSheet(
             if (!inside.get()) focus.moveFocus(androidx.compose.ui.focus.FocusDirection.Next)
         }
         BoxWithConstraints(
-            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.58f)).tapOnly { if (dismissible) onDismiss() },
+            Modifier.fillMaxSize().background(c.scrim).tapOnly { if (dismissible) onDismiss() },
         ) {
             val landscape = maxWidth > maxHeight
             val maxW = if (wide) 660.dp else 560.dp
             val shape = if (landscape) RoundedCornerShape(20.dp) else RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+            val scroll = rememberScrollState()
             Column(
                 modifier
                     .align(if (landscape) Alignment.Center else Alignment.BottomCenter)
-                    .then(if (landscape) Modifier.padding(horizontal = 24.dp) else Modifier)
+                    .then(
+                        if (landscape) {
+                            Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 24.dp, vertical = 12.dp)
+                        } else {
+                            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        }
+                    )
                     .widthIn(max = maxW)
                     .fillMaxWidth()
                     .heightIn(max = maxHeight * if (landscape) 0.92f else 0.9f)
                     .clip(shape)
                     .background(c.solid(c.sheet))
-                    .border(1.dp, Color.White.copy(alpha = 0.06f), shape)
+                    .border(1.dp, c.panelBorder, shape)
                     .tapOnly {}
                     .onFocusChanged { inside.set(it.hasFocus) }
                     // By touch nothing takes the focus as the sheet opens (the screen is in touch
@@ -116,25 +139,44 @@ fun XdSheet(
                     // keyboard; a controller, out of touch mode, can always move in.
                     .then(if (landscape) Modifier else Modifier.navigationBarsPadding())
                     .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 20.dp),
+                    .verticalScrollFade(scroll)
+                    .verticalScroll(scroll)
+                    .padding(start = 20.dp, end = 20.dp, top = if (!landscape && dismissible) 10.dp else 16.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                if (!landscape && dismissible) {
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .width(36.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(c.line2)
+                    )
+                }
                 if (title != null) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(title, style = XdText.sheetTitle, color = c.fg, modifier = Modifier.weight(1f))
                         // With a controller, B closes: the X would only be the first stop of the focus
                         // (nearest the top, it took a controller's first press in the touch layout too).
                         if (closeButton && dismissible && !c.controller) {
-                            XdIconButton(XdIcons.x, null, onDismiss, Modifier.focusProperties { canFocus = false })
+                            XdIconButton(
+                                XdIcons.x,
+                                stringResource(R.string.xd_close),
+                                onDismiss,
+                                Modifier.focusProperties { canFocus = false },
+                            )
                         }
                     }
                     if (subtitle != null) Text(subtitle, style = XdText.note, color = c.fg3, modifier = Modifier.padding(top = 0.dp))
                 }
                 content()
                 if (actions != null) {
-                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) { Row(horizontalArrangement = Arrangement.spacedBy(8.dp), content = actions) }
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) { actions() }
                 }
             }
         }
@@ -174,24 +216,41 @@ fun XdDialogEdgeToEdge() {
 internal fun Modifier.tapOnly(onClick: () -> Unit): Modifier =
     this.focusProperties { canFocus = false }.clickable(interactionSource = null, indication = null, onClick = onClick)
 
-/** A choice inside a sheet: title, explanation, control at the end (the prototype's .opt). */
+/** A choice inside a sheet: title, explanation, control at the end (or stacked below on narrow screens). */
 @Composable
 fun XdSheetOption(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    stack: Boolean = false,
     control: (@Composable () -> Unit)? = null,
 ) {
     val c = Xd.colors
-    Row(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.s1).padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = XdText.label, color = c.fg)
-            if (subtitle != null) Text(subtitle, style = XdText.small, color = c.fg3)
+    val shape = RoundedCornerShape(12.dp)
+    if (stack && control != null) {
+        Column(
+            modifier.fillMaxWidth().clip(shape).background(c.s1).border(1.dp, c.line, shape)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = XdText.label, color = c.fg)
+                if (subtitle != null) Text(subtitle, style = XdText.small, color = c.fg3)
+            }
+            control()
         }
-        control?.invoke()
+    } else {
+        Row(
+            modifier.fillMaxWidth().clip(shape).background(c.s1).border(1.dp, c.line, shape)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = XdText.label, color = c.fg)
+                if (subtitle != null) Text(subtitle, style = XdText.small, color = c.fg3)
+            }
+            control?.invoke()
+        }
     }
 }
 
@@ -207,16 +266,30 @@ fun XdMenuItem(
     tint: Color? = null,
 ) {
     val c = Xd.colors
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
     val shape = RoundedCornerShape(12.dp)
     Row(
-        modifier.fillMaxWidth().focusRing(shape).clip(shape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = XdSize.touchMin)
+            .focusRing(shape)
+            .clip(shape)
+            .background(if (pressed) c.s2 else Color.Transparent)
+            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (icon != null) Icon(icon, null, Modifier.size(19.dp), tint = tint ?: if (enabled) c.fg2 else c.fg3)
         Column(Modifier.weight(1f)) {
-            Text(text, style = XdText.label, color = tint ?: if (enabled) c.fg else c.fg3)
-            if (subtitle != null) Text(subtitle, style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium), color = c.fg3)
+            Text(text, style = XdText.label, color = tint ?: if (enabled) c.fg else c.fg3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle != null) Text(
+                subtitle,
+                style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Medium),
+                color = c.fg3,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -250,20 +323,35 @@ fun XdToastHost(state: XdToastState, modifier: Modifier = Modifier) {
         }
     }
     val c = Xd.colors
-    Box(modifier.fillMaxWidth().padding(bottom = if (c.controller) 52.dp else 16.dp), contentAlignment = Alignment.BottomCenter) {
-        AnimatedVisibility(toast != null, enter = fadeIn() + slideInVertically { it / 3 }, exit = fadeOut() + slideOutVertically { it / 3 }) {
+    val reduced = rememberReducedMotion()
+    val enter = if (reduced) fadeIn(tween(XdMotion.FAST_MS)) else fadeIn(tween(XdMotion.FAST_MS)) + slideInVertically(tween(XdMotion.NORMAL_MS)) { it / 3 }
+    val exit = if (reduced) fadeOut(tween(XdMotion.FAST_MS)) else fadeOut(tween(XdMotion.EXIT_MS)) + slideOutVertically(tween(XdMotion.EXIT_MS)) { it / 3 }
+    Box(
+        modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(bottom = if (c.controller) 52.dp else 16.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        AnimatedVisibility(toast != null, enter = enter, exit = exit) {
             val t = toast ?: return@AnimatedVisibility
             Row(
-                Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xF7161C19))
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                Modifier
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(c.toastBg)
+                    .border(1.dp, c.panelBorder, RoundedCornerShape(12.dp))
+                    .semantics { liveRegion = LiveRegionMode.Polite }
                     .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(t.message, style = XdText.bodySm, color = Color(0xFFEEF4EF), maxLines = 3, overflow = TextOverflow.Ellipsis,
+                Text(t.message, style = XdText.bodySm, color = c.toastFg, maxLines = 3, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false))
                 if (t.action != null) Text(
                     t.action, style = XdText.labelSm.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.acc,
-                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { t.onAction?.invoke(); state.dismiss() }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(role = Role.Button) { t.onAction?.invoke(); state.dismiss() }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
         }

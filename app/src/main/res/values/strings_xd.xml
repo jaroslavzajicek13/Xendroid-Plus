@@ -10,6 +10,7 @@
     <string name="xd_area_settings">Settings</string>
     <string name="xd_back">Back</string>
     <string name="xd_close">Close</string>
+    <string name="xd_clear">Clear</string>
     <string name="xd_hint_select">Select</string>
     <string name="xd_hint_back">Back</string>
     <string name="xd_hint_sections">Sections</string>
@@ -27,4 +28,16 @@
     <string name="xd_hint_jump">Jump 5</string>
     <!-- %1$s: the controller button that goes back, A or B. -->
     <string name="xd_exit_again">Press %1$s again to exit</string>
+    <string name="xd_step_previous">Previous option</string>
+    <string name="xd_step_next">Next option</string>
+    <string name="xd_guide_group_nav">Navigation</string>
+    <string name="xd_guide_group_tools">Tools</string>
+    <string name="xd_menu_drag_handle">Swipe to close menu</string>
+    <string name="xd_menu_restart_title">Restart game?</string>
+    <string name="xd_menu_restart_body">This setting takes effect after restarting the game.</string>
+    <string name="xd_menu_restart_action">Restart game</string>
+    <string name="xd_menu_hud_sub">FPS and frame-time overlay</string>
+    <string name="xd_menu_stretch_sub">Stretch the game image to fill the display</string>
+    <string name="xd_set_pinned_cd">Unpin from quick settings</string>
+    <string name="xd_savestate_no_slots">No save state slots available.</string>
 </resources>
