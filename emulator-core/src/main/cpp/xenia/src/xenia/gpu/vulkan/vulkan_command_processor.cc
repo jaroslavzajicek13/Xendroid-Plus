@@ -1453,6 +1453,14 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
   }
   msaa_4x_scene_depth_surfaces_.clear();
   draw_samples_as_pixels_coarse_ = false;
+  tiling_band_sequence_seen_ = UINT32_MAX;
+  tiling_band_rows_ = 0;
+  tiling_band_replicate_ = 0;
+  tiling_band_draw_y_offset_ = 0;
+  tiling_band_draw_expand_scissor_ = false;
+  render_target_cache_->ResetTilingBandRenderTargets();
+  render_target_cache_->SetTilingBandResolveRows(0);
+  render_target_cache_->BeginFrame();
   frame_draw_index_ = 0;
   guest_draw_count_ = 0;
   memexport_batch_ = 0;
@@ -8752,40 +8760,45 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       tiling_band_sequence_seen_ = tiling_band_sequence();
       render_target_cache_->ResetTilingBandRenderTargets();
       tiling_band_rows_ = 0;
-      if (render_target_cache_->GetDrawScaleX() != 1 ||
-          render_target_cache_->GetDrawScaleY() != 1) {
-        DisableTilingBandMerge();
-      }
     }
     if (tiling_band_merge_active() && tiling_band_draw_participates()) {
-      // BUG-05 + BUG-06: tiling_band_rows_ is lazily latched in
-      // CommandProcessor::PrepareTilingBandDraw() via TryLatchTilingBandRows
-      // (rejecting >= kMergedTilingBandsHeight instead of * 2 > 720, deferring
-      // preliminary 8192x8192 clears / 720p Z-prepasses / 16x16 dummies).
-      tiling_band_rows_ = tiling_band_rows();
-      bool into_band_targets = false;
-      if (tiling_band_draw_per_band_only()) {
-        // P0-1: Post-resolve draw on a target already resolved in Band 0 runs
-        // strictly per-band (no scissor expansion, no row replication, shifted
-        // by +draw_y_offset in Band >= 1).
-        render_target_cache_->NoteTilingBandDraw(
-            /*first_band=*/false, normalized_depth_control,
-            normalized_color_mask, *vertex_shader, into_band_targets);
-        if (into_band_targets && tiling_band_draw_from_later_band()) {
-          tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
-        }
+      if (tiling_bands::ShouldDisableMergeForDrawScale(
+              /*draw_participates=*/true,
+              render_target_cache_->GetDrawScaleX(),
+              render_target_cache_->GetDrawScaleY())) {
+        DisableTilingBandMerge();
+        render_target_cache_->ResetTilingBandRenderTargets();
+        tiling_band_rows_ = 0;
       } else {
-        tiling_band_replicate_ |= render_target_cache_->NoteTilingBandDraw(
-            tiling_band_draw_physical_band() == 0, normalized_depth_control,
-            normalized_color_mask, *vertex_shader, into_band_targets);
-        if (into_band_targets) {
-          const bool expand_ok =
-              tiling_band_draw_physical_band() == 0
-                  ? (tiling_band_resolve_y_offset() == 0)
-                  : true;
-          tiling_band_draw_expand_scissor_ = expand_ok;
-          if (tiling_band_draw_from_later_band()) {
+        // BUG-05 + BUG-06: tiling_band_rows_ is lazily latched in
+        // CommandProcessor::PrepareTilingBandDraw() via TryLatchTilingBandRows
+        // (rejecting >= kMergedTilingBandsHeight instead of * 2 > 720, deferring
+        // preliminary 8192x8192 clears / 720p Z-prepasses / 16x16 dummies).
+        tiling_band_rows_ = tiling_band_rows();
+        bool into_band_targets = false;
+        if (tiling_band_draw_per_band_only()) {
+          // P0-1: Post-resolve draw on a target already resolved in Band 0 runs
+          // strictly per-band (no scissor expansion, no row replication, shifted
+          // by +draw_y_offset in Band >= 1).
+          render_target_cache_->NoteTilingBandDraw(
+              /*first_band=*/false, normalized_depth_control,
+              normalized_color_mask, *vertex_shader, into_band_targets);
+          if (into_band_targets && tiling_band_draw_from_later_band()) {
             tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
+          }
+        } else {
+          tiling_band_replicate_ |= render_target_cache_->NoteTilingBandDraw(
+              tiling_band_draw_physical_band() == 0, normalized_depth_control,
+              normalized_color_mask, *vertex_shader, into_band_targets);
+          if (into_band_targets) {
+            const bool expand_ok =
+                tiling_band_draw_physical_band() == 0
+                    ? (tiling_band_resolve_y_offset() == 0)
+                    : true;
+            tiling_band_draw_expand_scissor_ = expand_ok;
+            if (tiling_band_draw_from_later_band()) {
+              tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
+            }
           }
         }
       }

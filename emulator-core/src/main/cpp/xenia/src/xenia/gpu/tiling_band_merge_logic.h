@@ -81,6 +81,21 @@ constexpr bool IsValidTilingBandRows(
          (rows & 7u) == 0u;
 }
 
+// Determines whether the backend's per-draw effective scale (which folds in
+// both draw_resolution_scale and per-draw draw_samples_as_pixels_ from
+// vulkan_depth_4x_as_1x / vulkan_msaa_4x_as_2x2) is incompatible with merged
+// tiling bands. Non-participating deferred draws (such as pre-band 4x MSAA
+// aliased depth/color clear quads rewritten via draw_samples_as_pixels_ to
+// 1x/2x double-pitch in GTA IV, AC1, GoW1, and Fable II) must NOT disable
+// merging for the sequence; only participating band draws require 1x1
+// effective draw scale.
+constexpr bool ShouldDisableMergeForDrawScale(bool draw_participates,
+                                              uint32_t effective_draw_scale_x,
+                                              uint32_t effective_draw_scale_y) {
+  return draw_participates &&
+         (effective_draw_scale_x != 1u || effective_draw_scale_y != 1u);
+}
+
 struct EffectiveScissorY {
   uint32_t tl_y = 0;
   uint32_t height = 0;

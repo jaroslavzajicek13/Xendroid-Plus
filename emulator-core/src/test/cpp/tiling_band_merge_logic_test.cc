@@ -1312,6 +1312,322 @@ void TestP12Bit31PausedAndBand0SelectMask() {
   TBM2_CHECK(sim.state.sequence == seq + 1u);
 }
 
+void TestPostHwDeferredDrawSamplesAsPixelsAndFramedumps() {
+  // Pure decision helper: deferred draws with draw_samples_as_pixels_ (2x2 or
+  // 2x1) MUST NOT disable merging; only participating draws require 1x1 scale.
+  TBM2_CHECK(!ShouldDisableMergeForDrawScale(/*draw_participates=*/false, 2u, 2u));
+  TBM2_CHECK(!ShouldDisableMergeForDrawScale(/*draw_participates=*/false, 2u, 1u));
+  TBM2_CHECK(!ShouldDisableMergeForDrawScale(/*draw_participates=*/false, 1u, 2u));
+  TBM2_CHECK(!ShouldDisableMergeForDrawScale(/*draw_participates=*/true, 1u, 1u));
+  TBM2_CHECK(ShouldDisableMergeForDrawScale(/*draw_participates=*/true, 2u, 1u));
+  TBM2_CHECK(ShouldDisableMergeForDrawScale(/*draw_participates=*/true, 1u, 2u));
+  TBM2_CHECK(ShouldDisableMergeForDrawScale(/*draw_participates=*/true, 2u, 2u));
+
+  // Helper simulating VulkanCommandProcessor::IssueDraw() sequence-seen + scale
+  // gate on top of CommandProcessor::PrepareTilingBandDraw().
+  auto issue_with_backend_scale =
+      [](SimHarness& sim, uint32_t& seq_seen, uint32_t& backend_rows,
+         uint32_t addr, const DrawEvalInput& in, uint32_t draw_scale_x,
+         uint32_t draw_scale_y, bool touches_depth = false,
+         bool modifies_depth = false, uint32_t depth_base = 0u,
+         uint32_t color_write_slot_mask = 0u,
+         const std::array<uint32_t, kMaxColorRenderTargets>& color_bases = {}) {
+        const auto out = sim.IssueDraw(addr, in, touches_depth, modifies_depth,
+                                       depth_base, color_write_slot_mask,
+                                       color_bases);
+        if (out.execute && sim.state.is_active()) {
+          if (seq_seen != sim.state.sequence) {
+            seq_seen = sim.state.sequence;
+            backend_rows = 0u;
+          }
+          if (out.participates) {
+            if (ShouldDisableMergeForDrawScale(true, draw_scale_x,
+                                               draw_scale_y)) {
+              sim.state.merge_ok = false;
+              backend_rows = 0u;
+            } else {
+              backend_rows = sim.state.band_rows;
+            }
+          }
+        }
+        return out;
+      };
+
+  // 1) GTA IV real framedump sequence (framedumps_050/gta4):
+  //    Band 0 (sel=80000003): D 3049 4xMSAA depth clear rewritten via
+  //    vulkan_depth_4x_as_1x (draw_samples_as_pixels=true -> GetDrawScale=2x2),
+  //    1,115 2xMSAA scene draws (256px), R 10/11/12 (depth@0, color0@512),
+  //    D 4190 (stencil kKeep on depth@0, writing color2@1536 -> kPerBandOnly),
+  //    R 13/14. Band 1 (sel=C): D 4215 4xMSAA depth clear (skipped), 1,115
+  //    scene draws (wo_y=-256 -> skipped), D 5356 (kPerBandOnly). Band 2
+  //    (sel=30): D 5381 4xMSAA depth clear (skipped), 1,115 scene draws
+  //    (wo_y=-512 -> skipped), D 6522 (kPerBandOnly).
+  {
+    SimHarness sim;
+    uint32_t seq_seen = UINT32_MAX;
+    uint32_t backend_rows = 0u;
+    const std::array<uint32_t, kMaxColorRenderTargets> gta_colors = {
+        512u, 1024u, 1536u, 0u};
+
+    sim.WriteBinSelectLo(0x80000003u);
+    // D 3049: 4xMSAA unbounded clear quad with GetDrawScaleX/Y == 2x2.
+    const auto d3049 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(d3049.execute && !d3049.participates);
+    TBM2_CHECK(sim.state.is_active() && sim.state.merge_ok);
+
+    // 1,115 Band 0 2xMSAA draws (0..256) at native 1x1 scale.
+    for (uint32_t i = 0; i < 1115u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x2000u + i * 16u, MakeDraw(0u, 256u, 0),
+          1u, 1u, true, true, 0u, 0x7u, gta_colors);
+      TBM2_CHECK(r.execute && r.participates && r.physical_band == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 256u && backend_rows == 256u);
+    // R 10/11/12 resolve depth@0 & color0@512 in Band 0.
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/true, 0u);
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/false, 512u);
+    // D 4190: non-mutating stencil_enable/kKeep on depth@0, writing color2@1536.
+    const auto d4190 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x9000u, MakeDraw(0u, 256u, 0), 1u, 1u,
+        /*touches_depth=*/true, /*modifies_depth=*/false, 0u, 0x4u, gta_colors);
+    TBM2_CHECK(d4190.execute && d4190.participates && d4190.per_band_only);
+    TBM2_CHECK(sim.state.merge_ok);
+
+    // Band 1 (sel=C): D 4215 aliased 4xMSAA clear skipped, 1,115 draws skipped.
+    sim.WriteBinSelectLo(0xCu);
+    const auto d4215 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u,
+        true, true, 0u, 0u, gta_colors);
+    TBM2_CHECK(!d4215.execute &&
+               d4215.deferred_kind == DeferredKind::kUnboundedLaterBand);
+    for (uint32_t i = 0; i < 1115u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x2000u + i * 16u,
+          MakeDraw(256u, 512u, -256), 1u, 1u, true, true, 0u, 0x7u, gta_colors);
+      TBM2_CHECK(!r.execute);
+    }
+    TBM2_CHECK(sim.QueryResolveRows() == 256u);
+    const auto d5356 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x9000u, MakeDraw(256u, 512u, -256), 1u,
+        1u, true, false, 0u, 0x4u, gta_colors);
+    TBM2_CHECK(d5356.execute && d5356.per_band_only && d5356.y_offset == 256u);
+
+    // Band 2 (sel=30): D 5381 aliased clear skipped, 1,115 draws skipped.
+    sim.WriteBinSelectLo(0x30u);
+    const auto d5381 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u,
+        true, true, 0u, 0u, gta_colors);
+    TBM2_CHECK(!d5381.execute &&
+               d5381.deferred_kind == DeferredKind::kUnboundedLaterBand);
+    for (uint32_t i = 0; i < 1115u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x2000u + i * 16u,
+          MakeDraw(512u, 720u, -512), 1u, 1u, true, true, 0u, 0x7u, gta_colors);
+      TBM2_CHECK(!r.execute);
+    }
+    TBM2_CHECK(sim.QueryResolveRows() == 512u);
+    const auto d6522 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x9000u, MakeDraw(512u, 720u, -512), 1u,
+        1u, true, false, 0u, 0x4u, gta_colors);
+    TBM2_CHECK(d6522.execute && d6522.per_band_only && d6522.y_offset == 512u);
+
+    // Proves > 2,000 draws skipped (2 * 1,115 scene draws + 2 aliased clears).
+    TBM2_CHECK(sim.stat_draws == 3347u);
+    TBM2_CHECK(sim.stat_skipped == 2232u);
+  }
+
+  // 2) GoW1 real framedump sequence (framedumps_050/gow1):
+  //    Band 0 (sel=80000003): D 794 4xMSAA clear (2x2 draw_samples_as_pixels),
+  //    661 2xMSAA draws (512px), R 0/1. Band 1 (sel=C): 661 draws (wo_y=-512)
+  //    all skipped, R 2/3 resolves at y_offset=512.
+  {
+    SimHarness sim;
+    uint32_t seq_seen = UINT32_MAX;
+    uint32_t backend_rows = 0u;
+    const std::array<uint32_t, kMaxColorRenderTargets> gow_colors = {
+        1024u, 0u, 0u, 0u};
+
+    sim.WriteBinSelectLo(0x80000003u);
+    const auto d794 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(d794.execute && !d794.participates && sim.state.merge_ok);
+
+    for (uint32_t i = 0; i < 661u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x3000u + i * 16u, MakeDraw(0u, 512u, 0),
+          1u, 1u, true, true, 0u, 0x1u, gow_colors);
+      TBM2_CHECK(r.execute && r.participates && r.physical_band == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 512u && backend_rows == 512u);
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/false, 1024u);
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/true, 0u);
+
+    sim.WriteBinSelectLo(0xCu);
+    for (uint32_t i = 0; i < 661u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x3000u + i * 16u,
+          MakeDraw(512u, 720u, -512), 1u, 1u, true, true, 0u, 0x1u, gow_colors);
+      TBM2_CHECK(!r.execute);
+    }
+    TBM2_CHECK(sim.QueryResolveRows() == 512u);
+    TBM2_CHECK(sim.stat_draws == 1322u && sim.stat_skipped == 661u);
+  }
+
+  // 3) Fable II real framedump sequence (framedumps_050/fable2):
+  //    sel=80000003 -> sel=80000001: D 397 4xMSAA clear (2x2), 24x 16x16 dummy
+  //    draws, 484x 720p Z-prepass (marks depth@1008 fullscreen), R 9.
+  //    sel=80000003 -> sel=2: D 906 4xMSAA clear (2x2), R 10 (1xMSAA), 517
+  //    Band 0 draws (576px) + sel=80000003: 210 Band 0 draws, R 11.
+  //    sel=C -> sel=8: 24x 16x16 dummies, 600 Band 1 draws (wo_y=-576) skipped,
+  //    sel=C: 126 Band 1 draws skipped + 10 Band-1-only draws executed at y=576.
+  {
+    SimHarness sim;
+    uint32_t seq_seen = UINT32_MAX;
+    uint32_t backend_rows = 0u;
+    TilingBandFullscreenRtTracker fullscreen_rts;
+    constexpr uint32_t kFableDepthKey = 0x1008u;
+    const std::array<uint32_t, kMaxColorRenderTargets> fable_colors = {
+        0u, 0u, 0u, 0u};
+
+    sim.WriteBinSelectLo(0x80000003u);
+    sim.WriteBinSelectLo(0x80000001u);
+    const auto d397 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(d397.execute && !d397.participates && sim.state.merge_ok);
+    for (uint32_t i = 0; i < 24u; ++i) {
+      const auto dm = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x1100u + i * 4u, MakeDraw(0u, 16u, 0),
+          1u, 1u);
+      TBM2_CHECK(dm.execute && !dm.participates);
+    }
+    for (uint32_t i = 0; i < 484u; ++i) {
+      const auto zp = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x1200u + i * 8u, MakeDraw(0u, 720u, 0),
+          1u, 1u);
+      TBM2_CHECK(zp.execute && !zp.participates);
+      fullscreen_rts.MarkWritten(kFableDepthKey);
+    }
+    TBM2_CHECK(sim.state.band_rows == 0u &&
+               fullscreen_rts.Contains(kFableDepthKey));
+
+    sim.WriteBinSelectLo(0x80000003u);
+    sim.WriteBinSelectLo(0x2u);
+    const auto d906 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1F00u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(d906.execute && !d906.participates && sim.state.merge_ok);
+    for (uint32_t i = 0; i < 517u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x4000u + i * 16u, MakeDraw(0u, 576u, 0),
+          1u, 1u, true, true, 1008u, 0x1u, fable_colors);
+      TBM2_CHECK(r.execute && r.participates && r.physical_band == 0u);
+    }
+    sim.WriteBinSelectLo(0x80000003u);
+    for (uint32_t i = 0; i < 210u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x4000u + (517u + i) * 16u,
+          MakeDraw(0u, 576u, 0), 1u, 1u, true, true, 1008u, 0x1u, fable_colors);
+      TBM2_CHECK(r.execute && r.participates && r.physical_band == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 576u && backend_rows == 576u);
+    TBM2_CHECK(fullscreen_rts.Contains(kFableDepthKey));
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/false, 0u);
+
+    sim.WriteBinSelectLo(0xCu);
+    sim.WriteBinSelectLo(0x8u);
+    for (uint32_t i = 0; i < 24u; ++i) {
+      const auto dm = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x1100u + i * 4u, MakeDraw(0u, 16u, 0),
+          1u, 1u);
+      TBM2_CHECK(dm.execute && !dm.participates);
+    }
+    for (uint32_t i = 0; i < 600u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x4000u + i * 16u,
+          MakeDraw(576u, 720u, -576), 1u, 1u, true, true, 1008u, 0x1u,
+          fable_colors);
+      TBM2_CHECK(!r.execute);
+    }
+    sim.WriteBinSelectLo(0xCu);
+    for (uint32_t i = 600u; i < 726u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x4000u + i * 16u,
+          MakeDraw(576u, 720u, -576), 1u, 1u, true, true, 1008u, 0x1u,
+          fable_colors);
+      TBM2_CHECK(!r.execute);
+    }
+    for (uint32_t i = 0; i < 10u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x9000u + i * 16u,
+          MakeDraw(576u, 720u, -576), 1u, 1u, true, true, 1008u, 0x1u,
+          fable_colors);
+      TBM2_CHECK(r.execute && r.participates && r.from_later_band &&
+                 r.y_offset == 576u);
+    }
+    TBM2_CHECK(sim.QueryResolveRows() == 576u);
+    TBM2_CHECK(sim.stat_skipped == 726u);
+  }
+
+  // 4) AC1 real framedump sequence (framedumps_050/ac1):
+  //    Band 0 (sel=80000003): Draw #0 4xMSAA clear (2x2 draw_samples_as_pixels),
+  //    624 2xMSAA draws (384px), R 4 (depth@0), D 1659 mutates depth@0 ->
+  //    disables merge cleanly (P0-B) so D 1720 and Band 1 (sel=C) run natively!
+  {
+    SimHarness sim;
+    uint32_t seq_seen = UINT32_MAX;
+    uint32_t backend_rows = 0u;
+    const std::array<uint32_t, kMaxColorRenderTargets> ac1_colors = {
+        768u, 0u, 0u, 0u};
+
+    sim.WriteBinSelectLo(0x80000003u);
+    const auto clr0 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(clr0.execute && !clr0.participates && sim.state.merge_ok);
+
+    for (uint32_t i = 0; i < 624u; ++i) {
+      const auto r = issue_with_backend_scale(
+          sim, seq_seen, backend_rows, 0x5000u + i * 16u, MakeDraw(0u, 384u, 0),
+          1u, 1u, true, true, 0u, 0x1u, ac1_colors);
+      TBM2_CHECK(r.execute && r.participates && r.physical_band == 0u);
+    }
+    TBM2_CHECK(sim.state.band_rows == 384u && backend_rows == 384u);
+    // R 4 resolves depth@0.
+    sim.state.MarkBand0ResolvedTarget(/*is_depth=*/true, 0u);
+    // D 1659 writes depth@0 post-resolve -> disables merge safely (P0-B).
+    const auto d1659 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x8F00u, MakeDraw(0u, 384u, 0), 1u, 1u,
+        /*touches_depth=*/true, /*modifies_depth=*/true, 0u, 0u, ac1_colors);
+    TBM2_CHECK(d1659.execute && !sim.state.merge_ok);
+    // Band 1 runs natively with zero skipped draws.
+    sim.WriteBinSelectLo(0xCu);
+    const auto b1 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x5000u, MakeDraw(384u, 720u, -384), 1u,
+        1u, true, true, 0u, 0x1u, ac1_colors);
+    TBM2_CHECK(b1.execute && !b1.participates);
+    TBM2_CHECK(sim.stat_draws == 624u && sim.stat_skipped == 0u);
+  }
+
+  // 5) Scaled rendering (draw_resolution_scale = 2x2) on a participating draw
+  //    still disables merging immediately and skips 0 draws.
+  {
+    SimHarness sim;
+    uint32_t seq_seen = UINT32_MAX;
+    uint32_t backend_rows = 0u;
+    sim.WriteBinSelectLo(0x80000003u);
+    const auto clr0 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x1000u, MakeDraw(0u, 8192u, 0), 2u, 2u);
+    TBM2_CHECK(clr0.execute && sim.state.merge_ok);
+    const auto d0 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x2000u, MakeDraw(0u, 256u, 0), 2u, 2u);
+    TBM2_CHECK(d0.execute && !sim.state.merge_ok && backend_rows == 0u);
+    sim.WriteBinSelectLo(0xCu);
+    const auto d1 = issue_with_backend_scale(
+        sim, seq_seen, backend_rows, 0x2000u, MakeDraw(256u, 512u, -256), 2u,
+        2u);
+    TBM2_CHECK(d1.execute && sim.stat_skipped == 0u);
+  }
+}
+
 void TestSourceContracts(const fs::path& cpp_dir) {
   const fs::path xenia_dir = cpp_dir / "xenia/src/xenia";
   const fs::path gpu_dir = xenia_dir / "gpu";
@@ -1456,6 +1772,33 @@ void TestSourceContracts(const fs::path& cpp_dir) {
              std::string::npos);
   TBM2_CHECK(vrtc_cc.find("!tiling_band_fullscreen_written_rts_.Contains(") !=
              std::string::npos);
+
+  // Post-HW Fix 2: backend draw-scale guard MUST run only on participating
+  // draws via ShouldDisableMergeForDrawScale (never on deferred 4xMSAA clear
+  // quads with draw_samples_as_pixels_), and Restore() must clear tiling-band
+  // backend/RT-cache state.
+  const size_t seq_seen_pos =
+      vcp_cc.find("if (tiling_band_sequence_seen_ != tiling_band_sequence()) {");
+  const size_t part_pos = vcp_cc.find(
+      "if (tiling_band_merge_active() && tiling_band_draw_participates()) {",
+      seq_seen_pos);
+  const size_t scale_guard_pos =
+      vcp_cc.find("ShouldDisableMergeForDrawScale(", part_pos);
+  TBM2_CHECK(seq_seen_pos != std::string::npos &&
+             part_pos != std::string::npos &&
+             scale_guard_pos != std::string::npos && seq_seen_pos < part_pos &&
+             part_pos < scale_guard_pos);
+  // Ensure the sequence-seen block itself no longer calls DisableTilingBandMerge.
+  TBM2_CHECK(vcp_cc.substr(seq_seen_pos, part_pos - seq_seen_pos)
+                 .find("DisableTilingBandMerge") == std::string::npos);
+  const std::string restore_body =
+      ExtractFunctionBody(vcp_cc, "bool VulkanCommandProcessor::Restore(");
+  TBM2_CHECK(restore_body.find("tiling_band_sequence_seen_ = UINT32_MAX;") !=
+             std::string::npos);
+  TBM2_CHECK(restore_body.find("ResetTilingBandRenderTargets();") !=
+             std::string::npos);
+  TBM2_CHECK(restore_body.find("SetTilingBandResolveRows(0);") !=
+             std::string::npos);
 }
 
 }  // namespace
@@ -1473,6 +1816,7 @@ int main(int argc, char** argv) {
   TestP02FableIIFullscreenPreLatchSuppression();
   TestP11LearnedHintMatchesMsaaAndPitch();
   TestP12Bit31PausedAndBand0SelectMask();
+  TestPostHwDeferredDrawSamplesAsPixelsAndFramedumps();
   TestSourceContracts(ResolveCppDir(argc, argv));
   std::puts("tiling_band_merge_logic_test: PASS");
   return 0;
