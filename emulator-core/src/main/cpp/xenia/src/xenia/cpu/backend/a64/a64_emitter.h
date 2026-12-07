@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_BACKEND_A64_A64_EMITTER_H_
 #define XENIA_CPU_BACKEND_A64_A64_EMITTER_H_
 
+#include <deque>
 #include <functional>
 #include <unordered_map>
 #include <vector>
@@ -300,6 +301,45 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
     return true;
   }
 
+  // lvx/stvx reach the backend as `and ea, ~0xF` feeding straight into the
+  // vector access, whose ComputeMemoryAddress truncates the address to 32 bits
+  // in w0 anyway. The AND then emits nothing and hands its source register and
+  // mask over; one W-form AND does both (edge 7a5d9713a). Keyed on the AND's
+  // destination register; cleared on read. The access must take it, or Emit
+  // fails the function.
+  void MarkFusedAddressMask(int dest_reg, int src_reg, uint32_t mask) {
+    fused_addr_mask_dest_reg_ = dest_reg;
+    fused_addr_mask_src_reg_ = src_reg;
+    fused_addr_mask_imm_ = mask;
+  }
+  bool HasFusedAddressMask(int dest_reg) const {
+    return dest_reg >= 0 && fused_addr_mask_dest_reg_ == dest_reg;
+  }
+  bool ConsumeFusedAddressMask(int dest_reg, int* out_src_reg,
+                               uint32_t* out_mask) {
+    if (dest_reg < 0 || fused_addr_mask_dest_reg_ != dest_reg) {
+      return false;
+    }
+    *out_src_reg = fused_addr_mask_src_reg_;
+    *out_mask = fused_addr_mask_imm_;
+    fused_addr_mask_dest_reg_ = -1;
+    return true;
+  }
+
+  // A guest call writes its return address twice from the same immediate:
+  // into the host stack slot and into the guest link register. The first
+  // leaves it in x0, and `reader`, the HIR instruction right after it, may
+  // store it from there (edge 6bc0aa54f). Nothing is emitted between two
+  // adjacent sequences of one block; an optional handoff, dropped at block
+  // starts.
+  void MarkX0HoldsConstant(const hir::Instr* reader, uint64_t value) {
+    x0_constant_reader_ = reader;
+    x0_constant_ = value;
+  }
+  bool X0HoldsConstant(const hir::Instr* reader, uint64_t value) const {
+    return reader && reader == x0_constant_reader_ && value == x0_constant_;
+  }
+
   // SOURCE_OFFSET, CONTEXT_BARRIER and NOP emit no code that touches NZCV
   // (here SOURCE_OFFSET only records a source map entry). COMMENT does not
   // pass: it calls TraceString when instruction tracing is on.
@@ -398,7 +438,9 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
     }
   }
 
-  std::vector<TailEmitter> tail_code_;
+  // A deque, so adding a tail doesn't move the labels already handed out
+  // (edge b739f7d0b).
+  std::deque<TailEmitter> tail_code_;
   std::vector<PendingDirectCall> pending_direct_calls_;
   std::vector<PendingIndirectCallPic> pending_indirect_call_pics_;
   std::vector<Xbyak_aarch64::Label*> label_cache_;
@@ -411,12 +453,25 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Map from HIR label IDs to xbyak_aarch64 Labels.
   std::unordered_map<uint32_t, Xbyak_aarch64::Label*> label_map_;
 
-  // The compare-branch handoff between adjacent sequences; see
-  // MarkFusedCompareBranch.
-  void ResetSequenceHandoffs() { fused_cmp_branch_reg_ = -1; }
-  bool sequence_handoff_pending() const { return fused_cmp_branch_reg_ >= 0; }
+  // The compare-branch / address-mask / x0-constant handoffs between adjacent
+  // sequences.
+  void ResetSequenceHandoffs() {
+    fused_cmp_branch_reg_ = -1;
+    fused_addr_mask_dest_reg_ = -1;
+    x0_constant_reader_ = nullptr;
+  }
+  bool sequence_handoff_pending() const {
+    return fused_cmp_branch_reg_ >= 0 || fused_addr_mask_dest_reg_ >= 0;
+  }
   int fused_cmp_branch_reg_ = -1;
   Xbyak_aarch64::Cond fused_cmp_branch_cond_ = Xbyak_aarch64::EQ;
+  // See MarkFusedAddressMask.
+  int fused_addr_mask_dest_reg_ = -1;
+  int fused_addr_mask_src_reg_ = -1;
+  uint32_t fused_addr_mask_imm_ = 0;
+  // See MarkX0HoldsConstant.
+  const hir::Instr* x0_constant_reader_ = nullptr;
+  uint64_t x0_constant_ = 0;
 
   A64FpcrTracker fpcr_tracker_;
   uint32_t BranchTargetBlockIndex(const hir::Instr* instr) const;

@@ -472,10 +472,13 @@ int InstrEmit_mtfsfx(PPCHIRBuilder& f, const InstrData& i) {
   } else {
     assert_zero(i.XFL.W);
     // Store under control of mask.
-    // Expand the mask from 8 bits -> 32 bits.
+    // Expand the mask from 8 bits -> 32 bits. FM bit 0 (the MSB) selects
+    // FPSCR field 0 (the top nibble), FM bit 7 (the LSB) field 7 (RN in the
+    // low bits). It was reversed: mtfsf 0x01 changed FX..OX instead of RN.
+    // From TheCafeGuy/XDroid360 6e75cb2e2.
     uint32_t mask = 0;
     for (int j = 0; j < 8; j++) {
-      if (i.XFL.FM & (1 << (j ^ 7))) {
+      if (i.XFL.FM & (1 << j)) {
         mask |= 0xF << (4 * j);
       }
     }

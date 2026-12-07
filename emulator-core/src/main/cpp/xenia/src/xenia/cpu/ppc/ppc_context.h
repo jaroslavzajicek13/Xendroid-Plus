@@ -395,11 +395,14 @@ typedef struct alignas(64) PPCContext_s {
   // These are split to make it easier to do DCE on unused stores.
   uint64_t cr() const;
   void set_cr(uint64_t value);
-  // Only CA, OV and SO are modelled, the rest read as zero.
+  // Only CA, OV, SO and the byte count are modelled, the rest read as zero.
   uint32_t xer() const;
   void set_xer(uint32_t value);
   // todo: remove, saturation should be represented by a vector
   uint8_t vscr_sat;
+  // XER[25:31], the byte count of lswx and stswx (edge 2d982d55c). Kept in
+  // the padding before vrsave so no other field moves.
+  uint8_t xer_count;
 
   uint32_t vrsave;
 

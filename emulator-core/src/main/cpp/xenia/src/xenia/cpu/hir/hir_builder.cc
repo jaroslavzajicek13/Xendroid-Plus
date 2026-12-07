@@ -2106,6 +2106,30 @@ Value* HIRBuilder::VectorShr(Value* value1, Value* value2, TypeName part_type) {
   return i->dest;
 }
 
+Value* HIRBuilder::VectorShlBits(Value* value, Value* counts) {
+  ASSERT_VECTOR_TYPE(value);
+  ASSERT_VECTOR_TYPE(counts);
+
+  Instr* i =
+      AppendInstr(OPCODE_VECTOR_SHL_BITS_info, 0, AllocValue(VEC128_TYPE));
+  i->set_src1(value);
+  i->set_src2(counts);
+  i->src3.value = NULL;
+  return i->dest;
+}
+
+Value* HIRBuilder::VectorShrBits(Value* value, Value* counts) {
+  ASSERT_VECTOR_TYPE(value);
+  ASSERT_VECTOR_TYPE(counts);
+
+  Instr* i =
+      AppendInstr(OPCODE_VECTOR_SHR_BITS_info, 0, AllocValue(VEC128_TYPE));
+  i->set_src1(value);
+  i->set_src2(counts);
+  i->src3.value = NULL;
+  return i->dest;
+}
+
 Value* HIRBuilder::Sha(Value* value1, Value* value2) {
   ASSERT_INTEGER_TYPE(value1);
   ASSERT_INTEGER_TYPE(value2);

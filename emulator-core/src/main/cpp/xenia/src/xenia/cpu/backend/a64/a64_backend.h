@@ -174,6 +174,10 @@ struct A64BackendContext {
   uint64_t try_acquire_reservation_helper_address;
   uint64_t reserved_store_32_helper_address;
   uint64_t reserved_store_64_helper_address;
+  // Shared VMX vexptefp/vlogefp leaf helpers (called via blr x17 in Vmx mode
+  // without GuestToHostThunk; avoids per-call-site polynomial bloat).
+  uint64_t vmx_pow2_helper_address;
+  uint64_t vmx_log2_helper_address;
   // The encoded indirection table (A64CodeCache), the same way: its bias,
   // the code cache base and the external side table.
   uint64_t indirection_table_base_bias;
@@ -272,6 +276,8 @@ class A64Backend : public Backend {
   void* vrsqrtefp_scalar_helper() const { return vrsqrtefp_scalar_helper_; }
   void* vrsqrtefp_vector_helper() const { return vrsqrtefp_vector_helper_; }
   void* frsqrte_helper() const { return frsqrte_helper_; }
+  void* vmx_pow2_helper() const { return vmx_pow2_helper_; }
+  void* vmx_log2_helper() const { return vmx_log2_helper_; }
 
   bool Initialize(Processor* processor) override;
 
@@ -376,6 +382,8 @@ class A64Backend : public Backend {
   void* vrsqrtefp_scalar_helper_ = nullptr;
   void* vrsqrtefp_vector_helper_ = nullptr;
   void* frsqrte_helper_ = nullptr;
+  void* vmx_pow2_helper_ = nullptr;
+  void* vmx_log2_helper_ = nullptr;
   ReservedStoreThunk reserved_store_32_thunk_ = nullptr;
   ReservedStoreThunk reserved_store_64_thunk_ = nullptr;
   ReservedStoreFaultSite reserved_store_fault_sites_[2] = {};

@@ -275,6 +275,16 @@ inline void LoadV128Const(A64Emitter& e, int vreg_idx, const vec128_t& val) {
   e.ldr(QReg(vreg_idx), e.GetV128ConstLabel(val));
 }
 
+// A 128-bit constant from its two doublewords (low lane 0 first), for
+// LoadV128Const: one literal-pool ldr or movi instead of movz/movk chains
+// through x0, fmov and ins (dfdx047/Xenolith 63542530c).
+inline vec128_t V128FromU64(uint64_t lo, uint64_t hi) {
+  vec128_t v;
+  v.u64[0] = lo;
+  v.u64[1] = hi;
+  return v;
+}
+
 // Resolve a V128 operand to a register index, loading constants into
 // scratch_idx if needed.
 template <typename T>
@@ -286,6 +296,17 @@ inline int SrcVReg(A64Emitter& e, const T& op, int scratch_idx) {
   return op.reg().getIdx();
 }
 
+// The vE0000000 PhysicalHeap shift (see Memory::TranslateVirtual), only for
+// hosts whose allocation granularity is above 4 KB. Branch-free on the
+// zero-extended guest address in w0: w17 = w0 + 0x1000, kept only when
+// w0 >= 0xE0000000. Clobbers w17 and NZCV.
+inline void EmitPhysicalRemapW0(A64Emitter& e) {
+  e.mov(e.w17, 0xE0000000u);
+  e.cmp(e.w0, e.w17);
+  e.add(e.w17, e.w0, 1, 12);  // w17 = w0 + 0x1000 via LSL #12
+  e.csel(e.w0, e.w0, e.w17, Xbyak_aarch64::LO);
+}
+
 // Compute a guest memory address, returning the XReg for [x21, xN] addressing.
 // For constants, loads the address into x0 (scratch).
 inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
@@ -294,7 +315,7 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
   if (guest.is_constant) {
     uint32_t address = static_cast<uint32_t>(guest.constant());
     if (address >= 0xE0000000 &&
-        xe::memory::allocation_granularity() > 0x1000) {
+        xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew) {
       address += 0x1000;
     }
     e.mov(e.x0, static_cast<uint64_t>(address));
@@ -303,13 +324,18 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
     auto src = guest.reg();
     // Guest addresses are always 32-bit. Clear any stale upper bits before
     // applying the host membase so guest pointers can't escape above 4 GB.
-    e.mov(e.w0, WReg(src.getIdx()));
+    int mask_src_reg;
+    uint32_t mask;
+    if (e.ConsumeFusedAddressMask(src.getIdx(), &mask_src_reg, &mask)) {
+      // The producing AND emitted nothing; its mask and this truncation are
+      // the same W-form instruction (edge 7a5d9713a). Clearing bits 3:0 can't
+      // change the remap decision on bits 31:29 below.
+      e.and_(e.w0, WReg(mask_src_reg), static_cast<uint64_t>(mask));
+    } else {
+      e.mov(e.w0, WReg(src.getIdx()));
+    }
     if (xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew) {
-      // Branch-free: w17 = w0 + 0x1000, kept only when w0 >= 0xE0000000.
-      e.mov(e.w17, 0xE0000000u);
-      e.cmp(e.w0, e.w17);
-      e.add(e.w17, e.w0, 1, 12);  // w17 = w0 + 0x1000 via LSL #12
-      e.csel(e.w0, e.w0, e.w17, LO);
+      EmitPhysicalRemapW0(e);
     }
     return e.x0;
   }
@@ -318,17 +344,17 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest,
 // The host operand of a plain guest load or store. On hosts that need no
 // 0xE0000000 remap (4 KB allocation granularity, or 16 KB when
 // LOAD_STORE_NO_PHYSICAL_SKEW proves the address avoids 0xE0000000), a guest
-// address held in a register is addressed as [membase, wN, uxtw]: the access
-// zero-extends it, eliminating the `mov w0, wN` of ComputeMemoryAddress
-// (wmarti 59d83a39f). Otherwise, or for a constant, it is [membase, w0, uxtw]
-// after ComputeMemoryAddress (equivalent to [x21, x0]). mmio_handler.cc
-// decodes both forms for the fault path. Leaves x0 untouched in the folded
-// form, so a caller wanting the address afterwards (tracing) must call
-// ComputeMemoryAddress itself.
+// address held in a register without a pending fused address mask is addressed
+// as [membase, wN, uxtw]: the access zero-extends it, eliminating the
+// `mov w0, wN` of ComputeMemoryAddress (wmarti 59d83a39f). Otherwise, or for a
+// constant, it is [membase, w0, uxtw] after ComputeMemoryAddress (equivalent to
+// [x21, x0]). mmio_handler.cc decodes both forms for the fault path. Leaves x0
+// untouched in the folded form, so a caller wanting the address afterwards
+// (tracing) must call ComputeMemoryAddress itself.
 inline Xbyak_aarch64::AdrExt GuestMemOperand(A64Emitter& e, const I64Op& guest,
                                              bool skip_physical_skew = false) {
   using namespace Xbyak_aarch64;
-  if (!guest.is_constant &&
+  if (!guest.is_constant && !e.HasFusedAddressMask(guest.reg().getIdx()) &&
       (xe::memory::allocation_granularity() <= 0x1000 || skip_physical_skew)) {
     return ptr(e.GetMembaseReg(), WReg(guest.reg().getIdx()), UXTW);
   }
@@ -394,46 +420,48 @@ inline void EmitGuestOffsetAdd(A64Emitter& e, const WReg& base,
 // returning the XReg for [x21, xN] addressing; the result is always
 // x0 = zext32(uint32(guest + offset)).
 //
-// The 0xE0000000 fixup (only when allocation_granularity() > 0x1000) is
-// decided from and applied to the BASE address alone, before the offset is
-// added - exactly as the unfused ComputeMemoryAddress + offset-add pair
-// behaved. Note: the x64 backend fixes up the base+offset SUM instead
-// (x64_seq_memory.cc, ComputeMemoryAddressOffset); that latent divergence
-// predates this helper and is intentionally left unchanged here.
+// The 0xE0000000 fixup (only when allocation_granularity() > 0x1000 and not
+// skip_physical_skew) is decided from and applied to the effective address,
+// base + offset, as the memory map and Memory::TranslateVirtual do (edge
+// 004ece768, wmarti 90d23d7f7; the x64 backend did so already). Deciding it on
+// the base alone missed the shift for a base below 0xE0000000 whose access
+// lands at or above it, and applied it to one landing below.
 inline XReg ComputeMemoryAddressOffset(A64Emitter& e, const I64Op& guest,
                                        const I64Op& offset,
                                        bool skip_physical_skew = false) {
   using namespace Xbyak_aarch64;
+  const bool remap =
+      xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew;
   if (!offset.is_constant) {
     // Register offset (no current PPC producer, but reachable through HIR):
-    // zero-extend/fix up the base as usual, then one W-register add wraps the
-    // guest arithmetic at 32 bits.
-    ComputeMemoryAddress(e, guest, skip_physical_skew);
+    // one W-register add wraps the guest arithmetic at 32 bits.
+    if (guest.is_constant) {
+      e.mov(e.w0,
+            static_cast<uint64_t>(static_cast<uint32_t>(guest.constant())));
+    } else {
+      e.mov(e.w0, WReg(guest.reg().getIdx()));
+    }
     e.add(e.w0, e.w0, WReg(offset.reg().getIdx()));
+    if (remap) {
+      EmitPhysicalRemapW0(e);
+    }
     return e.x0;
   }
   const uint32_t offset_const = static_cast<uint32_t>(offset.constant());
   if (guest.is_constant) {
-    uint32_t address = static_cast<uint32_t>(guest.constant());
-    if (address >= 0xE0000000 &&
-        xe::memory::allocation_granularity() > 0x1000) {
+    // Guest address arithmetic wraps at 32 bits.
+    uint32_t address = static_cast<uint32_t>(guest.constant()) + offset_const;
+    if (address >= 0xE0000000 && remap) {
       address += 0x1000;
     }
-    // Guest address arithmetic wraps at 32 bits.
-    address += offset_const;
     e.mov(e.x0, static_cast<uint64_t>(address));
     return e.x0;
   }
-  if (xe::memory::allocation_granularity() > 0x1000 && !skip_physical_skew) {
-    // The runtime fixup must see the zero-extended base before the offset is
-    // applied; ComputeMemoryAddress emits exactly that block into w0.
-    ComputeMemoryAddress(e, guest, false);
-    EmitGuestOffsetAdd(e, e.w0, offset_const);
-  } else {
-    // Hot path (4 KiB pages, or proven non-0xE0000000 r1 stack access):
-    // fold the zero-extending base copy into the offset add itself -
-    // typically a single 'add/sub w0, wBASE, #imm'.
-    EmitGuestOffsetAdd(e, WReg(guest.reg().getIdx()), offset_const);
+  // Fold the zero-extending base copy into the offset add itself - typically
+  // a single 'add/sub w0, wBASE, #imm' - then remap the sum.
+  EmitGuestOffsetAdd(e, WReg(guest.reg().getIdx()), offset_const);
+  if (remap) {
+    EmitPhysicalRemapW0(e);
   }
   return e.x0;
 }

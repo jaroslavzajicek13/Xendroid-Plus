@@ -349,6 +349,17 @@ if (Test-Path $XenolithA4Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 2 (B1 vexptefp/vlogefp leaf helpers, B2 vmrghb/lb, B3 LoadV128Const, B5 A64/PPC opts & Guard D4).
+$XenolithB1Src = Join-Path $TestDir "xenolith_a64_b1_b5_test.cc"
+if (Test-Path $XenolithB1Src) {
+  $XenolithB1Exe = Join-Path $BuildDir "xenolith_a64_b1_b5_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithB1Src -o $XenolithB1Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_a64_b1_b5_test" }
+  & $XenolithB1Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_a64_b1_b5_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

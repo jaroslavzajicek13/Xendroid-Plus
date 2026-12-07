@@ -767,3 +767,15 @@ DEFINE_OPCODE(
     "is_unordered",
     OPCODE_SIG_V_V_V,
     0)
+
+DEFINE_OPCODE(
+    OPCODE_VECTOR_SHL_BITS,
+    "vector_shl_bits",
+    OPCODE_SIG_V_V_V,
+    0)
+
+DEFINE_OPCODE(
+    OPCODE_VECTOR_SHR_BITS,
+    "vector_shr_bits",
+    OPCODE_SIG_V_V_V,
+    0)
