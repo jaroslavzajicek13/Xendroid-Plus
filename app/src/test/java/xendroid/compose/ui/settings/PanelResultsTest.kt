@@ -57,4 +57,33 @@ class PanelResultsTest {
         assertTrue("the Summary already searches every tab", summary.elsewhere.isEmpty())
         assertTrue(summary.rows.map(::groupOf).toSet().size > 1)
     }
+
+    @Test fun preNormalizedSearchStripsDiacriticsAndMatchesRawSearch() {
+        assertEquals("resolucao de video e audio", normalizeSearchText("Resolução de Vídeo e Áudio"))
+
+        val localizedRaw = SettingCatalog.settings(SettingLevel.ALL).associateWith { s ->
+            "Resolução " + s.title + " " + s.desc
+        }
+        val localizedPre = localizedRaw.mapValues { (_, v) -> normalizeSearchText(v) }
+
+        val fromPre = panelResults(
+            group = SettingGroup.IMAGE,
+            state = state("resolucao"),
+            editing = editing,
+            pinned = emptyList(),
+            searchText = { localizedPre.getValue(it) },
+            preNormalized = true,
+        )
+        val fromRaw = panelResults(
+            group = SettingGroup.IMAGE,
+            state = state("Resolução"),
+            editing = editing,
+            pinned = emptyList(),
+            searchText = { localizedRaw.getValue(it) },
+            preNormalized = false,
+        )
+        assertEquals(SettingCatalog.settings(SettingGroup.IMAGE).size, fromPre.rows.size)
+        assertEquals(fromRaw.rows, fromPre.rows)
+        assertEquals(fromRaw.elsewhere, fromPre.elsewhere)
+    }
 }

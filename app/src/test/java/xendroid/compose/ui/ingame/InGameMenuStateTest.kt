@@ -195,4 +195,12 @@ class InGameMenuStateTest {
         assertEquals(1, logs.move(-1).selected)
         assertEquals(0, logs.move(-1).move(1).selected)
     }
+
+    @Test fun negativeLogCountViaCopyKeepsSelectedAlignedWithCount() {
+        val logs = InGameMenuState().show(pause = true).copy(logPicker = true, logCount = -3, logSelection = 1)
+        assertEquals(2, logs.count)
+        assertEquals(1, logs.selected)
+        assertEquals(0, logs.move(1).selected)
+        assertEquals(1, logs.move(1).move(-1).selected)
+    }
 }

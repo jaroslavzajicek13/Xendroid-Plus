@@ -208,4 +208,25 @@ class PatchStoreTest {
         assertEquals(listOf("Widescreen" to false, "60 FPS" to true), settled.entries.map { it.name to it.isEnabled })
         assertFalse(settled.update!!.pending)
     }
+
+    @Test fun prepareForLaunchIsolatesPerFileWriteFailureAndStillSyncs() {
+        store.setEnabled(name, 0, true)
+        val bad = "584114C6 - Bad.patch.toml"
+        val good = "584114C7 - Good.patch.toml"
+        val badV1 = HEADER + patch("Bad Fix", "0x1", enabled = true)
+        val goodV1 = HEADER + patch("Good Fix", "0x2", enabled = true)
+        // Force atomicText(base(bad), ...) to fail with a non-empty directory occupying the target path.
+        File(dir, "$bad.base").apply {
+            mkdirs()
+            File(this, "blocker").writeText("busy")
+        }
+        assets.files = mapOf(name to V2, bad to badV1, good to goodV1)
+
+        assertEquals(1, store.prepareForLaunch())
+        assertFalse(File(dir, bad).exists())
+        assertEquals(goodV1, File(dir, good).readText())
+        assertEquals(goodV1, File(dir, "$good.base").readText())
+        // syncAll() still ran after the isolated failure and updated the toggled file to V2.
+        assertEquals(PatchTomlEditor.setEnabled(V2, 1, true), onDisk())
+    }
 }

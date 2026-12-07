@@ -105,4 +105,38 @@ class ShaderCachesTest {
         assertEquals(0, ShaderCaches.touchTitle(cache, null, nowMs = 6_000L))
         assertEquals(0, ShaderCaches.touchTitle(cache, "../../etc", nowMs = 6_000L))
     }
+
+    @Test fun trimForLaunchSkipsEvictionWhenTitleIdIsUnknownOrZero() {
+        val cache = folder.newFolder("cache_launch_guard")
+        val a = file(cache, "shaders/local/11111111.vk.bin", 600).apply { setLastModified(1_000L) }
+        val b = file(cache, "shaders/local/22222222.vk.bin", 600).apply { setLastModified(500L) }
+
+        // Over budget (1200 > 800), but launching title is unknown or 00000000: must NOT evict.
+        assertEquals(ShaderCaches.Cleared(0, 0, 0), ShaderCaches.trimForLaunch(cache, null, budgetBytes = 800L))
+        assertEquals(ShaderCaches.Cleared(0, 0, 0), ShaderCaches.trimForLaunch(cache, "", budgetBytes = 800L))
+        assertEquals(ShaderCaches.Cleared(0, 0, 0), ShaderCaches.trimForLaunch(cache, "00000000", budgetBytes = 800L))
+        assertTrue(a.exists())
+        assertTrue(b.exists())
+
+        // Once the launching title is known, it is touched and protected while older titles are trimmed.
+        val trimmed = ShaderCaches.trimForLaunch(cache, "22222222", budgetBytes = 800L, nowMs = 9_000L)
+        assertEquals(ShaderCaches.Cleared(files = 1, bytes = 600, failed = 0), trimmed)
+        assertFalse(a.exists())
+        assertTrue(b.exists())
+        assertEquals(9_000L, b.lastModified())
+    }
+
+    @Test fun lowercaseCacheFilenamesAreMatchedTouchedAndCleared() {
+        val cache = folder.newFolder("cache_lowercase")
+        val lowerLocal = file(cache, "shaders/local/4d5309c9.vk.bin", 250).apply { setLastModified(1_000L) }
+        val lowerShare = file(cache, "shaders/shareable/4d5309c9.xsh", 150).apply { setLastModified(1_000L) }
+
+        assertEquals(listOf(lowerLocal, lowerShare).sortedBy { it.path }, ShaderCaches.files(cache, "4D5309C9"))
+        assertEquals(2, ShaderCaches.touchTitle(cache, "4D5309C9", nowMs = 7_000L))
+        assertEquals(7_000L, lowerLocal.lastModified())
+        assertEquals(7_000L, lowerShare.lastModified())
+        assertEquals(ShaderCaches.Cleared(files = 2, bytes = 400, failed = 0), ShaderCaches.clear(cache, "4D5309C9"))
+        assertFalse(lowerLocal.exists())
+        assertFalse(lowerShare.exists())
+    }
 }
