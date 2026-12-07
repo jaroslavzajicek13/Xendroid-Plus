@@ -1,6 +1,8 @@
 package xendroid.compose.ui.design
 
 import android.os.Build
+import android.view.KeyEvent
+import android.view.Window
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -43,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -71,6 +74,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import kotlinx.coroutines.delay
 import xendroid.compose.R
+import xendroid.compose.gamepad.MenuButtons
 
 /**
  * The app's modal sheet: from the bottom in portrait, centred in landscape, on a dark scrim.
@@ -87,6 +91,7 @@ fun XdSheet(
     dismissible: Boolean = true,
     closeButton: Boolean = true,
     actions: (@Composable RowScope.() -> Unit)? = null,
+    swapConfirmInput: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Dialog(
@@ -97,7 +102,7 @@ fun XdSheet(
         ),
     ) {
         (LocalView.current.parent as? DialogWindowProvider)?.window?.setDimAmount(0f)
-        XdDialogEdgeToEdge()
+        XdDialogEdgeToEdge(swapConfirmInput = swapConfirmInput)
         val c = Xd.colors
         // Round 2: with a controller the sheet's first control has the focus as it opens, so A
         // works at once (nothing had it, and the first press only woke the focus up). A sheet
@@ -192,7 +197,7 @@ fun XdSheet(
  * screen. Call it first thing inside the Dialog's content.
  */
 @Composable
-fun XdDialogEdgeToEdge() {
+fun XdDialogEdgeToEdge(swapConfirmInput: Boolean = true) {
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window ?: return
     SideEffect {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -203,6 +208,26 @@ fun XdDialogEdgeToEdge() {
                 attrs.layoutInDisplayCutoutMode = cutout
                 window.attributes = attrs
             }
+        }
+    }
+    val swap = LocalSwapConfirm.current
+    DisposableEffect(window, swap, swapConfirmInput) {
+        if (!swap || !swapConfirmInput) return@DisposableEffect onDispose {}
+        val original = window.callback ?: return@DisposableEffect onDispose {}
+        val wrapped = object : Window.Callback by original {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                val code = MenuButtons.dialogSwapKey(event.keyCode, swapConfirm = true)
+                    ?: return original.dispatchKeyEvent(event)
+                val translated = KeyEvent(
+                    event.downTime, event.eventTime, event.action, code, event.repeatCount,
+                    event.metaState, event.deviceId, event.scanCode, event.flags, event.source,
+                )
+                return original.dispatchKeyEvent(translated)
+            }
+        }
+        window.callback = wrapped
+        onDispose {
+            if (window.callback === wrapped) window.callback = original
         }
     }
 }

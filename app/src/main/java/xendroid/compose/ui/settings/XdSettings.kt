@@ -41,6 +41,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -209,12 +210,15 @@ fun visibleSettings(
     pinned: List<String>,
     level: SettingLevel = state.level,
     searchText: (Setting) -> String,
+    preNormalized: Boolean = false,
 ): List<Setting> {
-    val q = normalize(state.query.trim())
+    val q = normalizeSearchText(state.query.trim())
     return settings.filter { s ->
         val meta = SettingCatalog.meta(s)
         meta.level <= level &&
-            (q.isEmpty() || normalize(searchText(s)).contains(q) || normalize(s.key.replace('|', '.')).contains(q)) &&
+            (q.isEmpty() ||
+                (if (preNormalized) searchText(s) else normalizeSearchText(searchText(s))).contains(q) ||
+                s.key.replace('|', '.').lowercase().contains(q)) &&
             when (state.filter) {
                 SettingFilter.ALL -> true
                 SettingFilter.CHANGED -> editing.changed(s)
@@ -239,20 +243,23 @@ fun panelResults(
     editing: SettingsEditing,
     pinned: List<String>,
     searchText: (Setting) -> String,
+    preNormalized: Boolean = false,
 ): PanelResults {
     val here = if (group == null) SettingCatalog.settings(SettingLevel.ALL) else SettingCatalog.settings(group)
-    val perLevel = SettingLevel.entries.map { visibleSettings(here, state, editing, pinned, it, searchText) }
+    val perLevel = SettingLevel.entries.map { visibleSettings(here, state, editing, pinned, it, searchText, preNormalized) }
     val rows = perLevel[state.level.ordinal]
     val narrowed = state.query.isNotBlank() || state.filter != SettingFilter.ALL
     val hidden = if (narrowed) perLevel.last().size - rows.size else 0
     val elsewhere = if (state.query.isBlank() || group == null) emptyList()
     else SettingCatalog.groups.filter { it != group }
-        .flatMap { visibleSettings(SettingCatalog.settings(it), state, editing, pinned, SettingLevel.ALL, searchText) }
+        .flatMap { visibleSettings(SettingCatalog.settings(it), state, editing, pinned, SettingLevel.ALL, searchText, preNormalized) }
     return PanelResults(rows, perLevel.map { it.size }, hidden, elsewhere)
 }
 
-private fun normalize(s: String): String =
-    java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "").lowercase()
+private val DIACRITICS = Regex("\\p{M}+")
+
+internal fun normalizeSearchText(s: String): String =
+    java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replace(DIACRITICS, "").lowercase()
 
 // ------------------------------------------------------------------ texts
 
@@ -596,6 +603,7 @@ fun XdControllerSettingRow(s: Setting, editing: SettingsEditing, modifier: Modif
     var picking by remember { mutableStateOf(false) }
     if (picking) DriverPickerSheet(s, editing, onOpenDrivers) { picking = false }
     val shape = RoundedCornerShape(13.dp)
+    val accent = if (editing.forGame) c.acc else c.changed
     val sub = when {
         dependency != null -> dependency
         editing.forGame && changed -> stringResource(R.string.xd_set_c_game_from_global, valueLabel(s, editing.globalRaw(s)))
@@ -613,7 +621,7 @@ fun XdControllerSettingRow(s: Setting, editing: SettingsEditing, modifier: Modif
             .clip(shape)
             .background(when {
                 focused -> c.acc.copy(alpha = 0.22f).compositeOver(Color.Black.copy(alpha = 0.2f))
-                changed -> c.acc.copy(alpha = 0.13f).compositeOver(Color.White.copy(alpha = 0.05f))
+                changed -> accent.copy(alpha = 0.13f).compositeOver(Color.White.copy(alpha = 0.05f))
                 else -> c.s1
             })
             .then(if (focused) Modifier.border(2.dp, c.acc, shape) else Modifier)
@@ -790,10 +798,18 @@ fun XdSettingsPanel(
 ) {
     val c = Xd.colors
     val context = LocalContext.current
-    val searchTexts = remember(context) {
-        SettingCatalog.settings(SettingLevel.ALL).associateWith { settingSearchText2(context, it) }
+    val localeKey = LocalConfiguration.current.locales.toLanguageTags()
+    val searchTexts = remember(context, localeKey) {
+        SettingCatalog.settings(SettingLevel.ALL).associateWith { normalizeSearchText(settingSearchText2(context, it)) }
     }
-    val found = panelResults(group, state, editing, pinned) { searchTexts[it] ?: settingSearchText2(context, it) }
+    val found = panelResults(
+        group = group,
+        state = state,
+        editing = editing,
+        pinned = pinned,
+        searchText = { searchTexts[it] ?: normalizeSearchText(settingSearchText2(context, it)) },
+        preNormalized = true,
+    )
     val rows = found.rows
     val hidden = found.hidden
     val elsewhere = found.elsewhere

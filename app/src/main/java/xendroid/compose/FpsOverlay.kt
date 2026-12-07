@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.hardware.BatteryState
 import android.os.BatteryManager
 import android.os.Build
@@ -35,6 +36,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -562,11 +564,17 @@ fun FpsOverlay(
     val graph = if (style.graph) history else null
     if (style.layout == HudLayout.HORIZONTAL) {
         // Round 2: a bar along the top or the bottom; a pinch sizes it, kept for this game.
+        val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+        val cutoutSides = if (portrait && style.edge == HudEdge.TOP) {
+            WindowInsetsSides.Horizontal + WindowInsetsSides.Top
+        } else {
+            WindowInsetsSides.Horizontal
+        }
         Box(modifier.fillMaxSize()) {
             HudBar(sample, detail, metrics, look, style, scale, baseFontSizeSp, graph, panelSections,
                 Modifier
                     .align(if (style.edge == HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(cutoutSides))
                     .pointerInput(titleId) {
                         detectTransformGestures { _, _, zoom, _ ->
                             scale = (scale * zoom).coerceIn(HudPlacements.MIN_SCALE, HudPlacements.MAX_SCALE)

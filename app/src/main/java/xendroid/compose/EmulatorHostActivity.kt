@@ -1408,9 +1408,13 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         val mode = xendroid.compose.ui.design.InputModeStore.read(this@EmulatorHostActivity)
                             .resolve(xendroid.compose.ui.design.rememberControllerConnected())
                         xendroidTheme(mode = mode) {
-                            xendroid.compose.ui.ingame.LaunchFailureScreen(failure, loadingArt.value,
-                                onBack = ::leave, onRetry = { tryAgain() }, onShareLogs = { shareSessionLogs(null) },
-                                onRetrySystemDriver = { tryAgain(systemDriver = true) })
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
+                            ) {
+                                xendroid.compose.ui.ingame.LaunchFailureScreen(failure, loadingArt.value,
+                                    onBack = ::leave, onRetry = { tryAgain() }, onShareLogs = { shareSessionLogs(null) },
+                                    onRetrySystemDriver = { tryAgain(systemDriver = true) })
+                            }
                         }
                     }
                 }
@@ -1962,6 +1966,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         splitRecorded = text
                     }
 
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
+                    ) {
                     Box(Modifier.fillMaxSize().onGloballyPositioned { c ->
                         val next = c.size to c.positionInWindow().y.roundToInt()
                         if (next != layoutBox) layoutBox = next
@@ -2395,63 +2402,6 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                     Modifier.fillMaxSize(),
                             )
 
-                            if (editorOpen.value) {
-                                xendroidTheme(mode = hostMode) { GamepadEditorScreen(
-                                    controller = gamepad,
-                                    onDone = { editorOpen.value = false },
-                                    inGame = true,
-                                    titleId = activeTitleState.value,
-                                    gameName = loadingName,
-                                ) }
-                            } else if (keymapOpen.value) {
-                                xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalXdToast provides hostToast,
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        Box(Modifier.fillMaxSize()) {
-                                            xendroid.compose.ui.keymap.KeymapScreen(
-                                                vm = hostKeymapVm,
-                                                onBack = { keymapOpen.value = false },
-                                                inGame = true,
-                                            )
-                                            xendroid.compose.ui.design.XdToastHost(
-                                                hostToast,
-                                                Modifier.align(Alignment.BottomCenter),
-                                            )
-                                        }
-                                    }
-                                }
-                            } else if (saveStatesOpen.value) {
-                                xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        SaveStatesOverlay(
-                                            state = saveStatesState.value,
-                                            onSelectSlot = { idx -> saveStatesState.value = saveStatesState.value.selectSlot(idx) },
-                                            onSave = ::saveToSelectedSlot,
-                                            onLoad = ::loadSelectedSlot,
-                                            onUndo = ::undoLastSaveStateLoad,
-                                            onAskDelete = { saveStatesState.value = saveStatesState.value.askDeleteSelected() },
-                                            onCancelDelete = { saveStatesState.value = saveStatesState.value.cancelDelete() },
-                                            onConfirmDelete = ::confirmDeleteSaveState,
-                                            onClose = { closeSaveStates(resumeGame = false) },
-                                            onColumnsChanged = { cols -> saveStatesColumns = cols },
-                                        )
-                                    }
-                                }
-                            } else if (
-                                !menuState.value.open && booted && keyboardRequestState.value == null &&
-                                discRequestState.value == null && messageBoxRequestState.value == null
-                            ) {
-                                // Round 2: no button over the game; a drag in from the left edge opens the menu.
-                                InGameMenuEdge(
-                                    onOpen = { openMenu(fromPad = false) },
-                                    modifier = Modifier.align(Alignment.CenterStart),
-                                )
-                            }
-
                             val menuVisible = !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value && menuState.value.open
                             val menuReducedMotion = xendroid.compose.ui.design.rememberReducedMotion()
                             androidx.compose.animation.AnimatedVisibility(
@@ -2468,34 +2418,96 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                 ),
                             ) {
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        // Round 2: the menu's values from this activity's state ([menuModel]).
-                                        LaunchedEffect(cfg.globals.style) { controlStyle.value = xendroid.compose.gamepad.ControlStyle.parse(cfg.globals.style) }
-                                        InGameMenu(
-                                            state = menuState.value,
-                                            model = menuModel(cfg),
-                                            onPage = { page ->
+                                    // Round 2: the menu's values from this activity's state ([menuModel]).
+                                    LaunchedEffect(cfg.globals.style) { controlStyle.value = xendroid.compose.gamepad.ControlStyle.parse(cfg.globals.style) }
+                                    InGameMenu(
+                                        state = menuState.value,
+                                        model = menuModel(cfg),
+                                        onPage = { page ->
+                                            if (menuVisible) {
                                                 menuPadNav.value = false
                                                 menuState.value = menuState.value.goToPage(page)
-                                            },
-                                            onSelect = { index ->
+                                            }
+                                        },
+                                        onSelect = { index ->
+                                            if (menuVisible) {
                                                 menuPadNav.value = false
                                                 menuState.value = menuState.value.select(index)
-                                            },
-                                            onAction = ::performMenuAction,
-                                            onAdjust = ::adjustMenuAction,
-                                            onChoose = ::chooseMenuOption,
-                                            onSet = ::setMenuValue,
-                                            onSetDone = ::finishMenuValue,
-                                            onLogChoice = ::chooseLogSession,
-                                            onQuitChoice = ::chooseMenuQuit,
-                                            onDismiss = ::backMenu,
-                                            highlightSelection = (hostMode == xendroid.compose.ui.design.InputMode.CONTROLLER) || menuPadNav.value,
-                                        )
+                                            }
+                                        },
+                                        onAction = { action -> if (menuVisible) performMenuAction(action) },
+                                        onAdjust = { action, delta -> if (menuVisible) adjustMenuAction(action, delta) },
+                                        onChoose = { action, index -> if (menuVisible) chooseMenuOption(action, index) },
+                                        onSet = { action, fraction -> if (menuVisible) setMenuValue(action, fraction) },
+                                        onSetDone = { action -> if (menuVisible) finishMenuValue(action) },
+                                        onLogChoice = { idx ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                chooseLogSession(idx)
+                                            }
+                                        },
+                                        onQuitChoice = { quit ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                chooseMenuQuit(quit)
+                                            }
+                                        },
+                                        onDismiss = { if (menuVisible) backMenu() },
+                                        highlightSelection = (hostMode == xendroid.compose.ui.design.InputMode.CONTROLLER) || menuPadNav.value,
+                                    )
+                                }
+                            }
+
+                            if (editorOpen.value) {
+                                xendroidTheme(mode = hostMode) { GamepadEditorScreen(
+                                    controller = gamepad,
+                                    onDone = { editorOpen.value = false; surfaceView?.requestFocus() },
+                                    inGame = true,
+                                    titleId = activeTitleState.value,
+                                    gameName = loadingName,
+                                ) }
+                            } else if (keymapOpen.value) {
+                                xendroidTheme(scale = uiScale, mode = hostMode) {
+                                    androidx.compose.runtime.CompositionLocalProvider(
+                                        xendroid.compose.ui.design.LocalXdToast provides hostToast,
+                                    ) {
+                                        Box(Modifier.fillMaxSize()) {
+                                            xendroid.compose.ui.keymap.KeymapScreen(
+                                                vm = hostKeymapVm,
+                                                onBack = { keymapOpen.value = false; surfaceView?.requestFocus() },
+                                                inGame = true,
+                                            )
+                                            xendroid.compose.ui.design.XdToastHost(
+                                                hostToast,
+                                                Modifier.align(Alignment.BottomCenter),
+                                            )
+                                        }
                                     }
                                 }
+                            } else if (saveStatesOpen.value) {
+                                xendroidTheme(scale = uiScale, mode = hostMode) {
+                                    SaveStatesOverlay(
+                                        state = saveStatesState.value,
+                                        onSelectSlot = { idx -> saveStatesState.value = saveStatesState.value.selectSlot(idx) },
+                                        onSave = ::saveToSelectedSlot,
+                                        onLoad = ::loadSelectedSlot,
+                                        onUndo = ::undoLastSaveStateLoad,
+                                        onAskDelete = { saveStatesState.value = saveStatesState.value.askDeleteSelected() },
+                                        onCancelDelete = { saveStatesState.value = saveStatesState.value.cancelDelete() },
+                                        onConfirmDelete = ::confirmDeleteSaveState,
+                                        onClose = { closeSaveStates(resumeGame = false) },
+                                        onColumnsChanged = { cols -> saveStatesColumns = cols },
+                                    )
+                                }
+                            } else if (
+                                !menuState.value.open && booted && keyboardRequestState.value == null &&
+                                discRequestState.value == null && messageBoxRequestState.value == null
+                            ) {
+                                // Round 2: no button over the game; a drag in from the left edge opens the menu.
+                                InGameMenuEdge(
+                                    onOpen = { openMenu(fromPad = false) },
+                                    modifier = Modifier.align(Alignment.CenterStart),
+                                )
                             }
 
                             val keyboardRequest by
@@ -2546,72 +2558,61 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
                             keyboardRequest?.let { req ->
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        GuestKeyboardPanel(
-                                            request = req,
-                                            grid = keyboardGrid.value,
-                                            onGridChange = { keyboardGrid.value = it },
-                                            onAccept = { text -> acceptKeyboard(text) },
-                                            onCancel = { cancelKeyboard() },
-                                            modifier = Modifier.fillMaxSize(),
-                                            gameName = loadingName,
-                                            art = loadingArt.value,
-                                        )
-                                    }
+                                    GuestKeyboardPanel(
+                                        request = req,
+                                        grid = keyboardGrid.value,
+                                        onGridChange = { keyboardGrid.value = it },
+                                        onAccept = { text -> acceptKeyboard(text) },
+                                        onCancel = { cancelKeyboard() },
+                                        modifier = Modifier.fillMaxSize(),
+                                        gameName = loadingName,
+                                        art = loadingArt.value,
+                                    )
                                 }
                             }
 
                             messageBoxRequest?.let { req ->
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        GuestMessageBoxPanel(
-                                            request = req,
-                                            selected = panelSelectedState.intValue,
-                                            onChoose = { button -> answerMessageBox(button) },
-                                            modifier = Modifier.fillMaxSize(),
-                                            gameName = loadingName,
-                                            art = loadingArt.value,
-                                        )
-                                    }
+                                    GuestMessageBoxPanel(
+                                        request = req,
+                                        selected = panelSelectedState.intValue,
+                                        onChoose = { button -> answerMessageBox(button) },
+                                        modifier = Modifier.fillMaxSize(),
+                                        gameName = loadingName,
+                                        art = loadingArt.value,
+                                    )
                                 }
                             }
 
                             discRequest?.let { req ->
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
-                                    androidx.compose.runtime.CompositionLocalProvider(
-                                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
-                                    ) {
-                                        DiscSwapPanel(
-                                            request = req,
+                                    DiscSwapPanel(
+                                        request = req,
 
-                                            selected =
-                                                panelSelectedState.intValue,
+                                        selected =
+                                            panelSelectedState.intValue,
 
-                                            onChoose = {
-                                                path ->
-                                                chooseDisc(
-                                                    path
-                                                )
-                                            },
+                                        onChoose = {
+                                            path ->
+                                            chooseDisc(
+                                                path
+                                            )
+                                        },
 
-                                            onCancel = {
-                                                cancelDisc()
-                                            },
+                                        onCancel = {
+                                            cancelDisc()
+                                        },
 
-                                            modifier =
-                                                Modifier.fillMaxSize(),
+                                        modifier =
+                                            Modifier.fillMaxSize(),
 
-                                            gameName = loadingName,
-                                            art = loadingArt.value,
-                                            current = discInDrive ?: launchedGame,
-                                        )
-                                    }
+                                        gameName = loadingName,
+                                        art = loadingArt.value,
+                                        current = discInDrive ?: launchedGame,
+                                    )
                                 }
                             }
+                    }
                     }
 
                     val menuOpen = menuState.value.open
@@ -2677,9 +2678,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     }
                     BackHandler(enabled = editorOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen) {
                         editorOpen.value = false
+                        surfaceView?.requestFocus()
                     }
                     BackHandler(enabled = keymapOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen) {
                         keymapOpen.value = false
+                        surfaceView?.requestFocus()
                     }
                 }
             }
@@ -2986,6 +2989,17 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
                 event.keyCode == KeyEvent.KEYCODE_DEL ||
                 event.keyCode == KeyEvent.KEYCODE_FORWARD_DEL)
+        ) {
+            return when (event.action) {
+                KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
+                KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
+                else -> true
+            }
+        }
+        // Host-driven navigation for InGameMenu so a stray focused view never steals pad/menu keys.
+        if (menuState.value.open && !hasGuestPrompt() && !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value &&
+            event.keyCode != KeyEvent.KEYCODE_BACK &&
+            (isControllerEvent(event) || isPanelKey(event.keyCode) || event.keyCode == KeyEvent.KEYCODE_ESCAPE)
         ) {
             return when (event.action) {
                 KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
@@ -3653,6 +3667,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun backMenu() {
+        if (!menuState.value.open || editorOpen.value || keymapOpen.value || saveStatesOpen.value) return
         if (menuState.value.logPicker) menuState.value = menuState.value.closeLogs()
         else if (menuState.value.confirmingQuit) menuState.value = menuState.value.cancelQuit()
         else closeMenuAndResume()
@@ -4854,8 +4869,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 true
             }
             xendroid.compose.gamepad.MenuButtons.Intent.CONFIRM -> {
+                val inMenu = menuState.value.open && !hasGuestPrompt()
+                if (inMenu) menuPadNav.value = true
                 nav.activate(
-                    if (menuState.value.open && !hasGuestPrompt()) menuState.value.selected
+                    if (inMenu) menuState.value.selected
                     else panelSelectedState.intValue
                 )
                 true
@@ -4982,6 +4999,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         messageBoxRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun chooseDisc(
@@ -5000,6 +5018,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         discRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun cancelDisc() {
@@ -5015,6 +5034,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         discRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun isControllerEvent(event: KeyEvent): Boolean =
@@ -5101,6 +5121,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         keyboardRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun cancelKeyboard() {
@@ -5116,6 +5137,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         keyboardRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     // ---- XSAV v3 Save States overlay orchestration & host-driven 2D gamepad navigation ----

@@ -978,7 +978,7 @@ fun CGuide(onDismiss: () -> Unit, currentArea: XdArea? = null) {
                     .background(Brush.verticalGradient(listOf(Color(0xFF151B18), Color(0xFF0D110F))))
                     .border(1.dp, c.panelBorder, shape)
                     .tapOnly {}
-                    .pointerInput(rtl) {
+                    .pointerInput(rtl, onDismiss) {
                         detectHorizontalDragGestures(
                             onDragEnd = {
                                 val closed = if (rtl) dragPx > dismissThresholdPx else dragPx < -dismissThresholdPx

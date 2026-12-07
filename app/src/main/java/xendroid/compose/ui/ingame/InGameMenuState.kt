@@ -228,7 +228,7 @@ data class InGameMenuState(
     val selected: Int
         get() = when {
             confirmingQuit -> confirmationSelection.coerceIn(0, 1)
-            logPicker -> logSelection.coerceIn(0, (logCount + 1).coerceAtLeast(0))
+            logPicker -> logSelection.coerceIn(0, logCount.coerceAtLeast(0) + 1)
             else -> {
                 val maxIdx = (actions().size - 1).coerceAtLeast(0)
                 selections[page.ordinal].coerceIn(0, maxIdx)

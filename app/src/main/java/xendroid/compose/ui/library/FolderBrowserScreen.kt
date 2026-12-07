@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +56,7 @@ import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.XdTextInput
 import xendroid.compose.ui.design.focusRing
 import xendroid.compose.ui.design.horizontalScrollFade
+import xendroid.compose.ui.design.rememberReducedMotion
 
 /**
  * Lote 6: the app's own folder browser (java.io.File; the SAF picker is refused by some ROMs),
@@ -120,7 +122,12 @@ fun FolderBrowserScreen(
                 roots.forEach { r -> XdChip(r.label, r == root, { current = r.dir }, icon = if (r.removable) XdIcons.sd else XdIcons.phone) }
             }
             val crumbScroll = rememberScrollState()
-            LaunchedEffect(current.absolutePath) { crumbScroll.animateScrollTo(crumbScroll.maxValue) }
+            val reducedMotion = rememberReducedMotion()
+            LaunchedEffect(current.absolutePath, reducedMotion) {
+                withFrameNanos { }
+                if (reducedMotion) crumbScroll.scrollTo(crumbScroll.maxValue)
+                else crumbScroll.animateScrollTo(crumbScroll.maxValue)
+            }
             Row(
                 Modifier.fillMaxWidth().horizontalScrollFade(crumbScroll).horizontalScroll(crumbScroll),
                 verticalAlignment = Alignment.CenterVertically,

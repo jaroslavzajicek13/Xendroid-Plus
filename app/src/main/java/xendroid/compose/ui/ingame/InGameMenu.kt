@@ -231,6 +231,7 @@ fun InGameMenu(
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val density = LocalDensity.current
     var dragDismissPx by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(state.open) { if (state.open) dragDismissPx = 0f }
     val scrimInteraction = remember { MutableInteractionSource() }
     val panelInteraction = remember { MutableInteractionSource() }
     BoxWithConstraints(
@@ -259,12 +260,13 @@ fun InGameMenu(
         val shape = if (portrait) RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) else RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
         val panel = if (portrait) Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.86f)
         else Modifier.align(Alignment.CenterStart).width(drawerWidth).fillMaxHeight()
+        val dialog = state.confirmingQuit || state.logPicker
         val chromeSwipe = if (portrait) {
-            Modifier.pointerInput(onDismiss) {
+            Modifier.pointerInput(onDismiss, dialog) {
                 detectVerticalDragGestures(
                     onDragEnd = {
                         val closed = dragDismissPx > dismissThresholdPx
-                        dragDismissPx = 0f
+                        if (!closed || dialog) dragDismissPx = 0f
                         if (closed) onDismiss()
                     },
                     onDragCancel = { dragDismissPx = 0f },
@@ -273,11 +275,11 @@ fun InGameMenu(
                 }
             }
         } else {
-            Modifier.pointerInput(onDismiss, rtl) {
+            Modifier.pointerInput(onDismiss, rtl, dialog) {
                 detectHorizontalDragGestures(
                     onDragEnd = {
                         val closed = if (rtl) dragDismissPx > dismissThresholdPx else dragDismissPx < -dismissThresholdPx
-                        dragDismissPx = 0f
+                        if (!closed || dialog) dragDismissPx = 0f
                         if (closed) onDismiss()
                     },
                     onDragCancel = { dragDismissPx = 0f },
@@ -305,7 +307,6 @@ fun InGameMenu(
                 .padding(horizontal = if (short) 12.dp else 16.dp, vertical = if (short) 10.dp else 14.dp),
             verticalArrangement = Arrangement.spacedBy(if (short) 8.dp else 10.dp),
         ) {
-            val dialog = state.confirmingQuit || state.logPicker
             if (portrait) {
                 val handleDesc = stringResource(R.string.xd_menu_drag_handle)
                 Box(
@@ -324,7 +325,7 @@ fun InGameMenu(
                 model = model,
                 controller = controller,
                 compactActions = !portrait && !dialog,
-                onClose = { onAction(InGameAction.RESUME) },
+                onClose = onDismiss,
                 onQuit = { onAction(InGameAction.QUIT) },
                 onChanges = { onPage(InGamePage.SESSION) },
                 modifier = chromeSwipe,
@@ -352,7 +353,7 @@ fun InGameMenu(
                 CHints(listOf(XdHint(if (swap) "B" else "A", stringResource(R.string.xd_hint_select)),
                     XdHint("◀/▶", stringResource(R.string.menu_hint_adjust)),
                     XdHint("LB/RB", stringResource(R.string.menu_hint_categories)),
-                    XdHint(if (swap) "A" else "B", stringResource(R.string.xd_close)) { onAction(InGameAction.RESUME) }),
+                    XdHint(if (swap) "A" else "B", stringResource(R.string.xd_close)) { onDismiss() }),
                     Modifier.clip(RoundedCornerShape(12.dp)), scrim = false)
             } else if (!dialog && portrait) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

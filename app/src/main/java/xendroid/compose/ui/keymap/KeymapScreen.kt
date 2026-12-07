@@ -281,7 +281,7 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
     XdSheet(onDismiss = onDismiss, title = stringResource(R.string.km_press, label), actions = {
         XdButton(stringResource(R.string.xd_km_leave_unbound), { onKey(0) }, kind = XdButtonKind.GHOST)
         XdButton(stringResource(R.string.common_cancel), onDismiss)
-    }) {
+    }, swapConfirmInput = false) {
         // #97: a pad in analog mode sends its triggers only as axes. Past half way they stand
         // for its L2 and R2 keys, whose mapping the game's trigger axes follow. The sheet is a
         // dialog: the controller's motion goes to its own window, not to the activity's.

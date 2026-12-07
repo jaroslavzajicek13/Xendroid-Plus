@@ -34,6 +34,14 @@ object MenuButtons {
         else -> null
     }
 
+    /**
+     * For Compose Dialog windows (which have their own Window and bypass Activity.dispatchKeyEvent):
+     * leaves A/B untouched when [swapConfirm] is false (preserving Android's default Dialog click/back
+     * and text-field behavior), and translates A -> Back / B -> Dpad-Center when [swapConfirm] is true.
+     */
+    fun dialogSwapKey(keyCode: Int, swapConfirm: Boolean): Int? =
+        if (!swapConfirm) null else frontendKey(keyCode, swapConfirm = true)
+
     /** -1, 1, or 0 when [keyCode] is not a direction. */
     fun direction(keyCode: Int): Int = when (intentOf(keyCode, swapConfirm = false)) {
         Intent.PREVIOUS -> -1
