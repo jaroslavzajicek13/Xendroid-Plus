@@ -2968,6 +2968,34 @@ void Emulator::RelaunchTitle(const std::string& host_path,
                                               : nullptr));
 #endif
 
+  // The fresh command processor sets up its context on its own worker thread,
+  // which can still be at it (seconds on slow devices) when LaunchPath below
+  // has the title running. The title's first ring packets then sit
+  // unconsumed, which hardware never lets happen: Minecraft: Story Mode -
+  // Season Two (584114C6) tiles a texture over its own just-submitted ring
+  // during D3D setup, the command processor later parses that texture as
+  // packets (ExecutePacketType0 overflow at the ring start), and on the
+  // Qualcomm driver the GPU never shows a frame. A boot has the command
+  // processor ready long before the title runs; wait for it here too.
+  if (graphics_system_ && graphics_system_->command_processor()) {
+    const auto wait_begin = std::chrono::steady_clock::now();
+    const bool ready =
+        graphics_system_->command_processor()->WaitForWorkerReady(
+            std::chrono::seconds(30));
+    const auto waited_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - wait_begin)
+            .count();
+    if (ready) {
+      XELOGI("RelaunchTitle: command processor ready after {} ms", waited_ms);
+    } else {
+      XELOGW(
+          "RelaunchTitle: command processor not ready after {} ms; launching "
+          "anyway",
+          waited_ms);
+    }
+  }
+
   // Populate launch data on the fresh xam module.
   auto xam_new =
       kernel_state_->GetKernelModule<kernel::xam::XamModule>("xam.xex");
@@ -3075,44 +3103,63 @@ void Emulator::MountStandardDrives() {
     }
   }
 
-  if (cvars::mount_cache) {
 #if XE_PLATFORM_xendroid
+  {
+    bool mount_cache_explicit = false;
+    if (cvar::ConfigVars) {
+      const auto it = cvar::ConfigVars->find("mount_cache");
+      if (it != cvar::ConfigVars->end() && it->second) {
+        mount_cache_explicit = it->second->has_explicit_value();
+      }
+    }
+    const bool explicitly_disabled =
+        mount_cache_explicit && !cvars::mount_cache;
     const auto relaunch_cache_root =
         cache_root_.empty() ? (storage_root_ / "cache") : cache_root_;
-    const auto cache_paths = xendroid::vfs_cache::BuildTitleCachePaths(
-        relaunch_cache_root, title_id_.value_or(0));
-    std::error_code dir_ec;
-    if (!xendroid::vfs_cache::EnsureCachePartitionDirs(cache_paths, dir_ec)) {
-      XELOGE("Unable to create VFS cache directories under {}: {}",
-             cache_paths.title_dir.string(), dir_ec.message());
-    } else {
-      auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
-          "\\CACHE0", cache_paths.cache0_dir, false);
-      if (!cache0_device->Initialize()) {
-        XELOGE("Unable to scan cache0 path: {}",
-               cache_paths.cache0_dir.string());
+    uint64_t available_bytes = 0;
+    std::error_code space_ec;
+    const bool space_ok = xendroid::vfs_cache::QueryAvailableSpaceBytes(
+        relaunch_cache_root, available_bytes, space_ec);
+    const auto cache_decision = xendroid::vfs_cache::EvaluateMountCachePolicy(
+        cvars::mount_cache, explicitly_disabled, space_ok, available_bytes);
+    if (cache_decision.should_mount) {
+      const auto cache_paths = xendroid::vfs_cache::BuildTitleCachePaths(
+          relaunch_cache_root, title_id_.value_or(0));
+      std::error_code dir_ec;
+      if (!xendroid::vfs_cache::EnsureCachePartitionDirs(cache_paths, dir_ec)) {
+        XELOGE("Unable to create VFS cache directories under {}: {}",
+               cache_paths.title_dir.string(), dir_ec.message());
       } else {
-        if (!fs->RegisterDevice(std::move(cache0_device))) {
-          XELOGE("Unable to register cache0 path");
+        auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
+            "\\CACHE0", cache_paths.cache0_dir, false);
+        if (!cache0_device->Initialize()) {
+          XELOGE("Unable to scan cache0 path: {}",
+                 cache_paths.cache0_dir.string());
         } else {
-          fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
+          if (!fs->RegisterDevice(std::move(cache0_device))) {
+            XELOGE("Unable to register cache0 path");
+          } else {
+            fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
+          }
         }
-      }
 
-      auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
-          "\\CACHE1", cache_paths.cache1_dir, false);
-      if (!cache1_device->Initialize()) {
-        XELOGE("Unable to scan cache1 path: {}",
-               cache_paths.cache1_dir.string());
-      } else {
-        if (!fs->RegisterDevice(std::move(cache1_device))) {
-          XELOGE("Unable to register cache1 path");
+        auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
+            "\\CACHE1", cache_paths.cache1_dir, false);
+        if (!cache1_device->Initialize()) {
+          XELOGE("Unable to scan cache1 path: {}",
+                 cache_paths.cache1_dir.string());
         } else {
-          fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
+          if (!fs->RegisterDevice(std::move(cache1_device))) {
+            XELOGE("Unable to register cache1 path");
+          } else {
+            fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
+          }
         }
       }
     }
+  }
 #else
+  if (cvars::mount_cache) {
     auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
         "\\CACHE0", storage_root_ / "cache0", false);
     if (!cache0_device->Initialize()) {
@@ -3136,8 +3183,8 @@ void Emulator::MountStandardDrives() {
         fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
       }
     }
-#endif
   }
+#endif
 
   if (cvars::mount_memory_unit) {
     auto mu_device = std::make_unique<xe::vfs::HostPathDevice>(

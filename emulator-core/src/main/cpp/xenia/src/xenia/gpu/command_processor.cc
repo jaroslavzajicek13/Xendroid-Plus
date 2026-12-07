@@ -502,10 +502,12 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       register_file_(graphics_system_->register_file()),
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
+      worker_ready_event_(xe::threading::Event::CreateManualResetEvent(false)),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       pause_resume_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0),
       pm4_ib_cache_(&shared_page_watch_refcount_) {
+  assert_not_null(worker_ready_event_);
   assert_not_null(write_ptr_index_event_);
   assert_not_null(pause_resume_event_);
   // Parse and cache readback resolve mode once
@@ -2010,11 +2012,19 @@ void CommandProcessor::ThrottlePresentation() {
   }
 }
 
+bool CommandProcessor::WaitForWorkerReady(std::chrono::milliseconds timeout) {
+  return xe::threading::Wait(worker_ready_event_.get(), false, timeout) ==
+         xe::threading::WaitResult::kSuccess;
+}
+
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    // Release a waiter in WaitForWorkerReady before reporting.
+    worker_ready_event_->Set();
     xe::FatalError("Unable to setup command processor internal state");
     return;
   }
+  worker_ready_event_->Set();
 
 #if defined(__ANDROID__)
   int32_t& last_logged_nice = GpuCommandsLastLoggedNiceState();

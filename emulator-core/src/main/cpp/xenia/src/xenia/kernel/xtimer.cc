@@ -62,6 +62,8 @@ XTimer::~XTimer() {
 }
 
 void XTimer::Initialize(uint32_t timer_type) {
+  // CancelAll can already see this timer (TheCafeGuy/XDroid360 6e75cb2e2).
+  std::lock_guard<std::mutex> lock(timer_lock_);
   assert_false(timer_);
   switch (timer_type) {
     case 0:  // NotificationTimer
@@ -96,9 +98,8 @@ void XTimer::CancelAll() {
   auto global_lock = xe::global_critical_region::AcquireDirect();
   std::lock_guard<std::mutex> lock(LiveTimersLock());
   for (XTimer* timer : LiveTimers()) {
-    if (timer->timer_) {
-      timer->Cancel();
-    }
+    // Cancel() checks timer_ under timer_lock_.
+    timer->Cancel();
   }
 }
 
@@ -200,6 +201,9 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   using xe::chrono::WinSystemClock;
   using xe::chrono::XSystemClock;
 
+  // Declared before the lock so the previous APC thread's reference is
+  // dropped after timer_lock_ is released (see RemoveApc).
+  object_ref<XThread> old_apc_thread;
   std::lock_guard<std::mutex> lock(timer_lock_);
 
   period_ms = Clock::ScaleGuestDurationMillis(period_ms);
@@ -226,7 +230,7 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   // The previous expiry must not be able to queue the APC while it is reused.
   timer_->Cancel();
   armed_gen_.store(0, std::memory_order_release);
-  RemoveApc();
+  old_apc_thread = RemoveApc();
   if (signal_) {
     // KeSetTimer clears the signal state.
     signal_->Reset();
@@ -250,10 +254,15 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
 }
 
 X_STATUS XTimer::Cancel() {
+  // Released after timer_lock_ (see RemoveApc).
+  object_ref<XThread> old_apc_thread;
   std::lock_guard<std::mutex> lock(timer_lock_);
+  if (!timer_) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
   bool result = timer_->Cancel();
   armed_gen_.store(0, std::memory_order_release);
-  RemoveApc();
+  old_apc_thread = RemoveApc();
   return result ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
 }
 
@@ -268,11 +277,11 @@ bool XTimer::IsSignaled() {
                               xe::threading::WaitResult::kSuccess;
 }
 
-void XTimer::RemoveApc() {
+object_ref<XThread> XTimer::RemoveApc() {
   if (apc_thread_) {
     apc_thread_->RemoveOwnedApc(apc_ptr_);
-    apc_thread_.reset();
   }
+  return std::move(apc_thread_);
 }
 
 bool XTimer::Save(ByteStream* stream) {

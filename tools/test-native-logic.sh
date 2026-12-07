@@ -214,6 +214,9 @@ for mbed_c in "$mbed_dir/library/aes.c" "$mbed_dir/library/aesce.c" "$mbed_dir/l
 done
 "${cxx[@]}" "${flags[@]}" -Werror -pthread -I "$mbed_dir/include" -I "$mbed_xenia" '-DMBEDTLS_CONFIG_FILE="xenia_mbedtls_config.h"' "$test/xenolith_crypto_crc32_test.cc" "${mbed_objs[@]}" -o "$build/xenolith_crypto_crc32_test"
 "$build/xenolith_crypto_crc32_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (A5 VFS cache0/cache1 + Guards D5/D7, B6 XTimer ABBA, B7 Relaunch, B11 STFS save_xuid).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_vfs_xtimer_relaunch_test.cc" -o "$build/xenolith_vfs_xtimer_relaunch_test"
+"$build/xenolith_vfs_xtimer_relaunch_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

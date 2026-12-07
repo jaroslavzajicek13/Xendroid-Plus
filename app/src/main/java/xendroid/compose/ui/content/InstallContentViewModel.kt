@@ -106,7 +106,10 @@ class InstallContentViewModel(
         if (meta.contentType == ContentPaths.PROFILE_CONTENT_TYPE)
             return PreCheck.Ok(name, label)
         if (meta.titleId == null) return PreCheck.Ok(name, label)
-        val pkgDir = File(ContentPaths.contentDir(meta.titleId, meta.contentType), meta.packageName)
+        // Saved games are installed under the signed-in profile (see saveOwnerXuid).
+        val owner = if (meta.contentType == ContentPaths.SAVED_GAME_CONTENT_TYPE)
+            saveOwnerXuid(appContext).ifEmpty { ContentPaths.MACHINE_XUID } else ContentPaths.MACHINE_XUID
+        val pkgDir = File(ContentPaths.contentDir(meta.titleId, meta.contentType, owner), meta.packageName)
         return if (pkgDir.exists()) PreCheck.Overwrite(name) else PreCheck.Ok(name, label)
     }
 
@@ -195,8 +198,9 @@ class InstallContentViewModel(
         }
         val status = withContext(Dispatchers.IO) {
             val emu = EmulatorRuntime.emulator ?: return@withContext -1
+            val saveXuid = saveOwnerXuid(appContext)
             runCatching { StorageAccess.acquire().use {
-                emu.install_content(srcPath, ContentPaths.contentRoot().absolutePath)
+                emu.install_content(srcPath, ContentPaths.contentRoot().absolutePath, saveXuid)
             } }.getOrDefault(0xC0000022.toInt())
         }
         poll.cancel()

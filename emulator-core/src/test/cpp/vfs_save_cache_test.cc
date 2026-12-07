@@ -273,6 +273,36 @@ void test_cache_partitions_and_utility_drive_remount(
   expect(vfs.ResolvePath("cache:\\shader_table.bin") == nullptr,
          "formatting Cache0 emptied title cache: folder");
 
+  // Guard D7: atomic SaveCacheHeader must not leave a stray .tmp sidecar.
+  auto tmp_header_path = header_path;
+  tmp_header_path += ".tmp";
+  expect(std::filesystem::exists(header_path) &&
+             !std::filesystem::exists(tmp_header_path),
+         "atomic SaveCacheHeader wrote header cleanly with no leftover .tmp");
+
+  // Guard D5 / A5: XMountUtilityDrive opens the raw cache partition as its
+  // volume root (FILE_DIRECTORY_FILE on a file) to verify the formatted
+  // cluster size (a mismatch forces a reformat on every mount).
+  File* volume = nullptr;
+  action = FileAction::kDoesNotExist;
+  expect(vfs.OpenFile(nullptr, "\\Device\\Harddisk0\\Cache0\\",
+                      FileDisposition::kOpen, FileAccess::kFileReadData, true,
+                      false, &volume, &action) == X_STATUS_SUCCESS &&
+             volume->entry() == cache0_part &&
+             volume->entry()->sectors_per_allocation_unit() == 8,
+         "open the formatted Cache0 as a directory, reporting its cluster size");
+  volume->Destroy();
+
+  // Guard D5: opening an actual directory with is_non_directory=true must
+  // still be rejected with X_STATUS_FILE_IS_A_DIRECTORY.
+  File* dir_as_file = nullptr;
+  action = FileAction::kDoesNotExist;
+  expect(vfs.OpenFile(nullptr, "\\CACHE", FileDisposition::kOpen,
+                      FileAccess::kFileReadData, false, true, &dir_as_file,
+                      &action) == X_STATUS_FILE_IS_A_DIRECTORY &&
+             dir_as_file == nullptr,
+         "opening a directory with is_non_directory still returns FILE_IS_A_DIRECTORY");
+
   // Reload header into a fresh NullDevice (simulating RelaunchTitle / next
   // boot) and verify both Partition0 table and Cache0 cluster size persist.
   auto next_raw =

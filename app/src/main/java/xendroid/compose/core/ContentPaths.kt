@@ -11,9 +11,11 @@ import java.io.File
  *   content/<XUID 016X>/<TitleID 08X>/<ContentType 08X>/<pkgDir>/...
  *
  * Non-profile content (DLC, title updates, ...) lives under machine XUID
- * 0000000000000000 (content_manager.cc:108-112); profiles use their account XUID.
+ * 0000000000000000 (content_manager.cc:108-112); profiles use their account XUID, and
+ * imported saved games the XUID of the profile signed in to slot 0.
  */
 object ContentPaths {
+    const val SAVED_GAME_CONTENT_TYPE = 0x00000001
     const val DLC_CONTENT_TYPE = 0x00000002
     const val TU_CONTENT_TYPE = 0x000B0000
     const val PROFILE_CONTENT_TYPE = 0x00010000
@@ -53,7 +55,7 @@ object ContentPaths {
      *  absolute external app-data path passed to the core as --storage_root. */
     fun contentRoot(): File = File(Utils.get_storage_root_path(), "content")
 
-    /** content/0000000000000000/<TITLE_ID>/<CONTENT_TYPE 08X> under the machine XUID. */
-    fun contentDir(titleId: String, contentType: Int): File =
-        File(contentRoot(), "$MACHINE_XUID/${titleId.uppercase()}/%08X".format(contentType))
+    /** content/<XUID>/<TITLE_ID>/<CONTENT_TYPE 08X>, under the machine XUID by default. */
+    fun contentDir(titleId: String, contentType: Int, xuid: String = MACHINE_XUID): File =
+        File(contentRoot(), "${xuid.uppercase()}/${titleId.uppercase()}/%08X".format(contentType))
 }

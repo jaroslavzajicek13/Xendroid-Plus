@@ -391,6 +391,17 @@ if (Test-Path $XenolithB4Src) {
   $Passed++
 }
 
+# v0.5.1 Xenolith Lote 2 (A5 VFS cache0/cache1 + Guards D5/D7, B6 XTimer ABBA, B7 Relaunch, B11 STFS save_xuid).
+$XenolithA5Src = Join-Path $TestDir "xenolith_vfs_xtimer_relaunch_test.cc"
+if (Test-Path $XenolithA5Src) {
+  $XenolithA5Exe = Join-Path $BuildDir "xenolith_vfs_xtimer_relaunch_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA5Src -o $XenolithA5Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_vfs_xtimer_relaunch_test" }
+  & $XenolithA5Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_vfs_xtimer_relaunch_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

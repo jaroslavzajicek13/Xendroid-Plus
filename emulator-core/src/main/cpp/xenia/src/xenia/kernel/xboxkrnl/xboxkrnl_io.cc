@@ -38,10 +38,10 @@ namespace xe {
 namespace kernel {
 namespace xboxkrnl {
 
-// Low bit probably means do not queue to IO ports.
-static bool QueuesApc(uint32_t apc_routine, uint32_t apc_context) {
-  return (apc_routine & ~1u) && apc_context;
-}
+// Any completion routine is queued, whatever its context. XAPI's completion
+// trampoline (bit 0 set) passes no context and finds its request from the
+// status block it gets, as XFileCache does for its copies to the utility drive.
+static bool QueuesApc(uint32_t apc_routine) { return apc_routine & ~1u; }
 
 // Status last, so a caller polling it for completion reads a valid count.
 static void WriteIoStatus(X_IO_STATUS_BLOCK* status_block, X_STATUS status,
@@ -120,7 +120,7 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
   const bool disable_read_apc_inline =
       !is_write && (cvars::file_read_no_apc_inline ||
                     kernel_state()->title_id() == 0x555307D3u);
-  if (pends && !disable_read_apc_inline && QueuesApc(apc_routine, apc_context) &&
+  if (pends && !disable_read_apc_inline && QueuesApc(apc_routine) &&
       !(apc_routine & 1) && thread->in_user_apc()) {
     pends = false;
     scheduler->NoteFileRequest(GuestScheduler::FileRequestEvent::kApcInline);
@@ -149,7 +149,7 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
     if (status_block) {
       WriteIoStatus(status_block, status, bytes);
     }
-    if (QueuesApc(apc_routine, apc_context)) {
+    if (QueuesApc(apc_routine)) {
       thread->EnqueueApc(apc_routine & ~1u, apc_context, status_block_address,
                          0);
     }
