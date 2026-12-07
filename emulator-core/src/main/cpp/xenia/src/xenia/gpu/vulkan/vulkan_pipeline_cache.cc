@@ -4214,6 +4214,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                        sizeof(pipeline_create_info.layout));
     XXH3_64bits_update(&hstate, &depth_stencil_state,
                        sizeof(depth_stencil_state));
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
     XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
@@ -4223,8 +4225,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
-    XXH3_64bits_update(&hstate, &sample_locations_enabled,
-                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &description.render_pass_key,
                        sizeof(description.render_pass_key));
     const uint64_t fs_key = XXH3_64bits_digest(&hstate);
@@ -4256,6 +4256,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, color_blend_attachments,
                        sizeof(VkPipelineColorBlendAttachmentState) *
                            color_blend_state.attachmentCount);
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
     XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
@@ -4265,8 +4267,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
-    XXH3_64bits_update(&hstate, &sample_locations_enabled,
-                       sizeof(sample_locations_enabled));
     const uint64_t fo_key = XXH3_64bits_digest(&hstate);
     VkGraphicsPipelineCreateInfo fo_ci = {};
     fo_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;

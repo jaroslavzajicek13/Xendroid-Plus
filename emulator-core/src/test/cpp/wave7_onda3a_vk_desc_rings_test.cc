@@ -619,7 +619,7 @@ void TestDescriptorBufferSourceContractsAndReviewFocus1(
   W7_3A_CHECK(dcb_h.find("CmdVkBindDescriptorBuffersEXT") != std::string::npos);
   W7_3A_CHECK(dcb_h.find("CmdVkSetDescriptorBufferOffsetsEXT") !=
               std::string::npos);
-  W7_3A_CHECK(dcb_h.find("kReplayStatCommandCount = 69") != std::string::npos);
+  W7_3A_CHECK(dcb_h.find("kReplayStatCommandCount = 71") != std::string::npos);
   W7_3A_CHECK(dcb_cc.find("dfn.vkCmdBindDescriptorBuffersEXT") !=
               std::string::npos);
   W7_3A_CHECK(dcb_cc.find("dfn.vkCmdSetDescriptorBufferOffsetsEXT") !=
