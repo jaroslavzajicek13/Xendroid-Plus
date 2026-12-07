@@ -25,6 +25,10 @@ class EmulatorSession {
     // quit could let a restore race the guest's final storage writes.
     @Volatile private var contentLease: xendroid.compose.archive.ContentLease? = null
 
+    /** The active storage lease acquired by [prepareStorage], for pre-boot setup that mutates content. */
+    internal val activeContentLease: xendroid.compose.archive.ContentLease?
+        get() = contentLease
+
     @Volatile
     var booted: Boolean = false
         private set

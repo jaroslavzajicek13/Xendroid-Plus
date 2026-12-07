@@ -160,6 +160,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         /** 15e: shown while the game starts; a path to one of this app's own cover files. */
         const val EXTRA_GAME_NAME = "game_name"
         const val EXTRA_GAME_ART = "game_art"
+        const val EXTRA_TITLE_ID = "title_id"
         /** 15e: "Try again" asks the main process to start the game again in a new :emu. */
         const val ACTION_RELAUNCH_GAME = "xendroid.intent.action.RELAUNCH_GAME"
         /** R4 "Start with…": command-line cvars for this launch only, honoured with this app's
@@ -169,7 +170,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         /** The extras a relaunch carries over (the game, its discs, what the loading screen shows,
          *  the options of this launch). */
         val RELAUNCH_EXTRAS = listOf(EXTRA_GAME_URI, EXTRA_DISC_LABELS, EXTRA_DISC_PATHS, EXTRA_GAME_NAME, EXTRA_GAME_ART,
-            EXTRA_LAUNCH_ARGS, EXTRA_LAUNCH_TOKEN)
+            EXTRA_TITLE_ID, EXTRA_LAUNCH_ARGS, EXTRA_LAUNCH_TOKEN)
 
         private const val KC_DPAD_LEFT = 0
         private const val KC_DPAD_UP = 1
@@ -822,9 +823,6 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             keyMap =
                 withContext(Dispatchers.IO) {
                     EmulatorRuntime.ensureLoaded()
-                    // A game opened straight from a shortcut or a frontend, before the library
-                    // ever ran, had no profile: Forza Horizon stops at "No Gamer Profiles".
-                    runCatching { xendroid.compose.core.ProfileBootstrap.ensureDefaultProfile(applicationContext) }
 
                     store.androidToGameKey.firstOrNull()
                         ?: GameButtons.DEFAULT_LOOKUP
@@ -937,6 +935,18 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             // no run and boots nothing (the activity is already finishing).
             if (bootCancelled) return@launch
 
+            // A game opened straight from a shortcut or a frontend, before the library ever ran,
+            // had no profile (e.g. Forza Horizon stops at "No Gamer Profiles"). Run only after
+            // external storage permission is granted and reuse session's active ContentLease.
+            session.activeContentLease?.let { lease ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        xendroid.compose.core.ProfileBootstrap.ensureDefaultProfile(applicationContext, lease)
+                    }
+                }
+            }
+            if (bootCancelled) return@launch
+
             // Runs left open by a :emu that died (crash, kill) are closed first, then this
             // run starts. Frontend-only launches never start the main process to do it.
             runId = withContext(Dispatchers.IO) {
@@ -979,22 +989,15 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             // Prevent unbounded shader/pipeline cache growth across many titles (4 GiB LRU cap;
             // never touches guest cache0/cache1/vfs_cache partitions or saves). Guard D2: refresh
-            // the launching title's shader cache mtime and pass its titleId as keepTitleId so a
-            // warm cache is never evicted during launch.
+            // the launching title's shader cache mtime and pass its titleId as keepTitleId; skip
+            // eviction when titleId is unknown so a warm cache is never evicted unprotected.
             withContext(Dispatchers.IO) {
                 runCatching {
-                    val configuredCache = ConfigStore(applicationContext).openLiveSnapshot().let { handle ->
-                        try { handle.getString("Storage", "cache_root") } finally { handle.closeDiscard() }
-                    }
-                    val cacheRoot = xendroid.compose.core.ShaderCaches.cacheRoot(
-                        java.io.File(Utils.get_storage_root_path()),
-                        configuredCache,
-                    )
                     val launchTitleId = bootGuardTitleId
-                    xendroid.compose.core.ShaderCaches.touchTitle(cacheRoot, launchTitleId)
-                    val trimmed = xendroid.compose.core.ShaderCaches.trimToBudget(
-                        cacheRoot,
-                        keepTitleId = launchTitleId,
+                        ?: ProfileBootGuard.normalizeTitleId(intent?.getStringExtra(EXTRA_TITLE_ID))
+                    val trimmed = xendroid.compose.core.ShaderCaches.trimForLaunch(
+                        resolveShaderCacheRoot(),
+                        launchTitleId,
                     )
                     if (trimmed.files > 0) {
                         Log.i(TAG, "Trimmed ${trimmed.files} old shader cache files (${trimmed.bytes / (1024 * 1024)} MB)")
@@ -1625,9 +1628,21 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun resolveShaderCacheRoot(): java.io.File {
+        val configuredCache = ConfigStore(applicationContext).openLiveSnapshot().let { handle ->
+            try { handle.getString("Storage", "cache_root") } finally { handle.closeDiscard() }
+        }
+        return xendroid.compose.core.ShaderCaches.cacheRoot(
+            java.io.File(Utils.get_storage_root_path()),
+            configuredCache,
+        )
+    }
+
     private fun evaluateProfileBootGuardBeforeLaunch(gamePath: String): String? = runCatching {
         if (bootCancelled) return@runCatching null
-        val titleId = resolveBootTitleId(gamePath) ?: return@runCatching null
+        val titleId = resolveBootTitleId(gamePath)
+            ?: ProfileBootGuard.normalizeTitleId(intent?.getStringExtra(EXTRA_TITLE_ID))
+            ?: return@runCatching null
         bootGuardTitleId = titleId
         if (bootCancelled) return@runCatching null
         val store = ConfigStore(applicationContext)
@@ -2134,6 +2149,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                             recordEvent("driver", driver.label)
                                         }
                                         if (activeTitle != null) lifecycleScope.launch(Dispatchers.IO) {
+                                            runCatching {
+                                                xendroid.compose.core.ShaderCaches.touchTitle(resolveShaderCacheRoot(), activeTitle)
+                                            }.onFailure { Log.w(TAG, "Refreshing active title shader cache mtime failed", it) }
                                             runCatching { SessionLogs.noteTitle(activeTitle, BuildConfig.VERSION_NAME) }
                                                 .onFailure { Log.w(TAG, "Writing diagnostic session context failed", it) }
                                             val profile = runCatching { firstPlayerXuid() }

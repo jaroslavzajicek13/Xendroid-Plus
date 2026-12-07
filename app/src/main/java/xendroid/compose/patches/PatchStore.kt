@@ -106,10 +106,12 @@ class PatchStore(
             val catalog = runCatching { assets.read(name) }.getOrNull() ?: continue
             // Cheap text check first: almost every catalog file has every patch off.
             if (!DEFAULT_ON.containsMatchIn(catalog) || PatchCatalog.enabledKeys(catalog).isEmpty()) continue
-            patchesDir.mkdirs()
-            ArchiveFiles.atomicText(base(name), catalog)       // base first: a kill leaves no orphan copy
-            ArchiveFiles.atomicText(file(name), catalog)
-            copied++
+            val ok = runCatching {
+                patchesDir.mkdirs()
+                ArchiveFiles.atomicText(base(name), catalog)       // base first: a kill leaves no orphan copy
+                ArchiveFiles.atomicText(file(name), catalog)
+            }.isSuccess
+            if (ok) copied++
         }
         syncAll()
         return copied

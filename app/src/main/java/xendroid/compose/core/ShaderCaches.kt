@@ -33,7 +33,7 @@ object ShaderCaches {
         val shaders = File(cacheRoot, "shaders")
         return listOf("shareable", "local").flatMap { folder ->
             File(shaders, folder).listFiles().orEmpty().filter { file ->
-                file.name.startsWith("$id.") && !Files.isSymbolicLink(file.toPath()) && file.isFile
+                file.name.startsWith("$id.", ignoreCase = true) && !Files.isSymbolicLink(file.toPath()) && file.isFile
             }
         }.sortedBy { it.path }
     }
@@ -68,6 +68,25 @@ object ShaderCaches {
             if (file.setLastModified(nowMs)) touched++
         }
         return touched
+    }
+
+    /**
+     * Launch-time cache maintenance (Guard D2): refreshes `lastModified` on [launchTitleId]'s
+     * cache files and evicts older titles to stay within [budgetBytes]. When [launchTitleId] is
+     * unknown (null, malformed, or `00000000`), skips eviction altogether so the launching
+     * title's own warm cache can never be evicted unprotected.
+     */
+    fun trimForLaunch(
+        cacheRoot: File,
+        launchTitleId: String?,
+        budgetBytes: Long = DEFAULT_BUDGET_BYTES,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Cleared {
+        val id = launchTitleId?.trim()?.uppercase()
+            ?.takeIf { titlePattern.matches(it) && it != "00000000" }
+            ?: return Cleared(0, 0, 0)
+        touchTitle(cacheRoot, id, nowMs)
+        return trimToBudget(cacheRoot, budgetBytes, keepTitleId = id)
     }
 
     /**
