@@ -40,6 +40,7 @@
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
+#include "xenia/gpu/zpd_strict_watch_logic.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/ui/presentation_runtime.h"
@@ -929,9 +930,26 @@ class CommandProcessor {
                             const ZPDQueryCounts& delta_counts,
                             bool write_begin_record);
 
-  // Called from PrepareForWait so strict mode can retire before guest loops
-  // again. Gives up after kStrictZPDRetireMaxStalls.
+  // Called when strict mode needs to retire a pending report (read-watch hit,
+  // watch arm fallback, or continuous >=2 ms idle fallback). Gives up after
+  // kStrictZPDRetireMaxStalls.
   void PumpPendingRetire();
+  // Retires only when the guest CPU read-watch fired or could not be armed
+  // (used at active primary-buffer / submission boundaries to avoid stalling
+  // the GPU prematurely while queries are unread).
+  void PumpPendingRetireIfDemanded();
+  // Non-blocking poll + on-demand strict retire during idle waits.
+  void PollStrictZpdPendingRetireOnWait(bool always_poll_viz, bool allow_rearm,
+                                        bool force_poll_completion = true);
+  void ResetStrictZpdIdleTimer() { zpd_strict_watch_.ResetIdleTimer(); }
+  static void ZpdStrictReadCallbackThunk(void* context_ptr,
+                                         uint32_t physical_address_start,
+                                         uint32_t length);
+  bool EnsureStrictZpdReadWatchRegistered();
+  void ArmStrictZpdPendingRetire(ReportHandle report_handle,
+                                 uint32_t report_record_base);
+  void ClearStrictZpdPendingRetire();
+  void ShutdownStrictZpdReadWatch();
 
   // Divides a segment's host count by the scale area it ran under.
   static uint32_t NormalizeSampleCount(uint64_t samples, uint32_t scale_area);
@@ -954,9 +972,7 @@ class CommandProcessor {
     fast_zpd_report_cached_values_.clear();
     fake_zpd_sample_count_ = 0;
     querybatch_zpd_sample_count_ = UINT32_MAX;
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
-    zpd_pending_retire_start_ms_ = 0;
+    ClearStrictZpdPendingRetire();
     zpd_force_fake_fallback_ = false;
   }
 
@@ -1033,6 +1049,9 @@ class CommandProcessor {
   uint32_t zpd_pending_retire_stalls_ = 0;
   // Uptime in ms when zpd_pending_retire_handle_ was first set.
   uint64_t zpd_pending_retire_start_ms_ = 0;
+  bool zpd_pumping_pending_retire_ = false;
+  void* zpd_read_watch_callback_handle_ = nullptr;
+  ZpdStrictReadWatchState zpd_strict_watch_;
 
   // Set by the backend when resolution scale changes.
   uint32_t zpd_draw_resolution_scale_x_ = 1;

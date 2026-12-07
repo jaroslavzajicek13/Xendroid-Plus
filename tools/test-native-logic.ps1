@@ -217,6 +217,17 @@ if (Test-Path $WaveCSrc) {
   $Passed++
 }
 
+# v0.5.1 Wave C GPU (BUG-19 strict ZPD on-demand lock-free physical read-watch).
+$ZpdWatchSrc = Join-Path $TestDir "zpd_strict_watch_logic_test.cc"
+if (Test-Path $ZpdWatchSrc) {
+  $ZpdWatchExe = Join-Path $BuildDir "zpd_strict_watch_logic_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $ZpdWatchSrc -o $ZpdWatchExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for zpd_strict_watch_logic_test" }
+  & $ZpdWatchExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: zpd_strict_watch_logic_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

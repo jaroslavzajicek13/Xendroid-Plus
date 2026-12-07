@@ -6281,9 +6281,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
-  // Pump any completed resolves now since the guest is likely about to poll.
+  // Pump any completed resolves now; in strict mode only block if the guest
+  // CPU read-watch actually observed a poll (or the watch could not be armed).
   PumpQueryResolves();
-  PumpPendingRetire();
+  PumpPendingRetireIfDemanded();
 
   if (cvars::submit_on_primary_buffer_end && submission_open_ &&
       !scratch_buffer_used_ && CanEndSubmissionImmediately()) {
@@ -13617,7 +13618,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
 
       PumpQueryResolves();
-      PumpPendingRetire();
+      PumpPendingRetireIfDemanded();
     } else {
       // Synchronous path (vulkan_async_submit_worker == false):
       // Submit sparse binds earlier, before executing the deferred command
@@ -13876,9 +13877,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
 
       // Process any ZPD resolves that completed with this submission.
-      // Block if strict mode has a pending result waiting on the guest sentinel.
+      // Only block if strict mode observed a guest CPU read on the watched
+      // report page (or the read-watch could not be armed).
       PumpQueryResolves();
-      PumpPendingRetire();
+      PumpPendingRetireIfDemanded();
     }
   } else if (is_swap && async_submit_worker_active_) {
     // Even if the swap submission was already closed earlier, ensure all

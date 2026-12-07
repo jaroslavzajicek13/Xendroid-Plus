@@ -1406,6 +1406,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
   } while (!matched);
 
+  if (probe_begin_ns) {
+    COMMAND_PROCESSOR::ResetStrictZpdIdleTimer();
+  }
   if (unmet_begin_ns) {
     COMMAND_PROCESSOR::FrameStatsEndWaitRegMem(unmet_begin_ns);
   }

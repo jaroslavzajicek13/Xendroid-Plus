@@ -164,6 +164,9 @@ done
 # v0.5.1 Wave C CPU/Kernel (BUG-18 direct-ready WakeForSignal/WakeCpu/XEvent::Pulse, BUG-17 HLE fast-paths & A64 inline).
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/v051_wave_c_cpu_test.cc" -o "$build/v051_wave_c_cpu_test"
 "$build/v051_wave_c_cpu_test" "$cpp"
+# v0.5.1 Wave C GPU (BUG-19 strict ZPD on-demand lock-free physical read-watch).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/zpd_strict_watch_logic_test.cc" -o "$build/zpd_strict_watch_logic_test"
+"$build/zpd_strict_watch_logic_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then

@@ -573,6 +573,7 @@ void CommandProcessor::Shutdown() {
   }
 
   ShutdownPm4IbCache();
+  ShutdownStrictZpdReadWatch();
 
   cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
   if (kernel_state_ && kernel_state_->guest_scheduler()) {
@@ -2077,12 +2078,17 @@ void CommandProcessor::WorkerThreadMain() {
         }
         loop_count++;
         SubmitHeldSignals();
+        PollStrictZpdPendingRetireOnWait(
+            /*always_poll_viz=*/false, /*allow_rearm=*/false,
+            /*force_poll_completion=*/loop_count >
+                cvars::gpu_stall_spin_iterations);
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ &&
                !has_pending_fns_.load(std::memory_order_acquire) &&
                (write_ptr_index == 0xBAADF00D ||
                 read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
+      ResetStrictZpdIdleTimer();
       if (fs_stall_begin) {
         const uint64_t stall_ns = FrameStatsNow() - fs_stall_begin;
         frame_time_stats_.stall_ns += stall_ns;
@@ -2098,6 +2104,7 @@ void CommandProcessor::WorkerThreadMain() {
     // Execute. Note that we handle wraparound transparently.
     const uint64_t fs_exec_begin = FrameStatsBegin();
     const uint64_t fs_exec_epoch = frame_stats_reset_epoch_;
+    ResetStrictZpdIdleTimer();
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
     PerformCompletedHeldSignals();
     if (fs_exec_begin && frame_stats_reset_epoch_ == fs_exec_epoch) {
@@ -2262,6 +2269,7 @@ bool CommandProcessor::SetupContext() {
 void CommandProcessor::ShutdownContext() {
   EndTilingBandSequence(/*reset_learned_hint=*/true);
   ShutdownPm4IbCache();
+  ShutdownStrictZpdReadWatch();
   ResetVIZState();
   ResetZPDState();
 }
@@ -2856,16 +2864,12 @@ void CommandProcessor::MakeCoherent() {
 void CommandProcessor::PrepareForWait() {
   trace_writer_.Flush();
   SubmitHeldSignals();
-  // Only refresh completion if there is a strict ZPD retire or VIZ resolve
-  // pending so PumpPendingRetire sees the latest progress without extra
-  // overhead.
-  if (zpd_pending_retire_handle_ != kInvalidReportHandle ||
-      viz_pending_resolves_ != 0) {
-    PollCompletedSubmission();
-  }
-  // Give strict ZPD a chance to retire a pending report before the guest's
-  // loop polls again.
-  PumpPendingRetire();
+  // Always refresh completion non-blockingly when strict ZPD or VIZ work is
+  // pending, and only block in PumpPendingRetire() on demand (CPU read-watch
+  // hit, watch arm failure, or >=2 ms continuous idle fallback).
+  PollStrictZpdPendingRetireOnWait(/*always_poll_viz=*/true,
+                                   /*allow_rearm=*/true,
+                                   /*force_poll_completion=*/true);
 }
 
 void CommandProcessor::WriteGuestFence(uint8_t* destination,
@@ -3245,7 +3249,11 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
           zpd_stats_.failed++;
         }
       }
-      logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
+      const ReportHandle dying_handle = zpd_active_segment_.report_handle;
+      logical_zpd_reports_.erase(dying_handle);
+      if (zpd_pending_retire_handle_ == dying_handle) {
+        ClearStrictZpdPendingRetire();
+      }
       zpd_active_segment_ = {};
     }
   }
@@ -3267,6 +3275,7 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
   }
 
   PendingZPDSlot pending_slot = GetPendingZPDSlot(slot_base, end_record);
+  const ReportHandle reused_pending_handle = pending_slot.report_handle;
 
   if (pending_slot.report_handle != kInvalidReportHandle) {
     zpd_stats_.same_slot_reuse++;
@@ -3307,6 +3316,10 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
 
   // Bump slot sequence — invalidates pending writes from prior lifetime.
   uint64_t slot_sequence_id = ++zpd_slot_sequences_[slot_base];
+  if (reused_pending_handle != kInvalidReportHandle &&
+      zpd_pending_retire_handle_ == reused_pending_handle) {
+    ClearStrictZpdPendingRetire();
+  }
 
   // By default, BEGIN drops the cached value so an orphaned END doesn't replay
   // something from a prior lifetime. The alternate fast path keeps it around
@@ -3385,6 +3398,9 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
 
   if (!report_record_base) {
     logical_zpd_reports_.erase(report_handle);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
     if (cvars::occlusion_query_log) {
       XELOGI(
           "ZPD: EndZPDReport dropping handle={} with unknown record "
@@ -3445,6 +3461,9 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
   if (resolved_immediately) {
     CommitZPDReport(logical, final_value);
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
   }
 
   bool has_cross_slot_end =
@@ -3478,9 +3497,7 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
       // OnZPDQueryResolved already committed and erased the report; nothing
       // left to defer.
     } else if (zpd_pending_retire_handle_ != report_handle) {
-      zpd_pending_retire_handle_ = report_handle;
-      zpd_pending_retire_stalls_ = 0;
-      zpd_pending_retire_start_ms_ = Clock::QueryHostUptimeMillis();
+      ArmStrictZpdPendingRetire(report_handle, report_record_base);
     }
   }
 
@@ -3501,7 +3518,11 @@ void CommandProcessor::OpenQuerySegment(bool can_close_submission) {
   if (!IsZPDQueryPoolReady()) {
     zpd_stats_.failed++;
     zpd_force_fake_fallback_ = true;
-    logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
+    const ReportHandle failed_handle = zpd_active_segment_.report_handle;
+    logical_zpd_reports_.erase(failed_handle);
+    if (zpd_pending_retire_handle_ == failed_handle) {
+      ClearStrictZpdPendingRetire();
+    }
     zpd_active_segment_ = {};
     return;
   }
@@ -3636,6 +3657,9 @@ void CommandProcessor::OnZPDQueryResolved(ReportHandle report_handle,
       CommitZPDReport(logical, final_value);
     }
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
   }
 }
 
@@ -3687,21 +3711,165 @@ void CommandProcessor::OnZPDQueryCountsResolved(
       CommitZPDReport(logical, final_value);
     }
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
+  }
+}
+
+void CommandProcessor::ZpdStrictReadCallbackThunk(
+    void* context_ptr, uint32_t physical_address_start, uint32_t length) {
+  // Fault-handler context: lock-free atomics only.
+  auto* self = static_cast<CommandProcessor*>(context_ptr);
+  self->zpd_strict_watch_.OnPhysicalMemoryRead(physical_address_start, length);
+}
+
+bool CommandProcessor::EnsureStrictZpdReadWatchRegistered() {
+  if (!memory_) {
+    return false;
+  }
+  if (!zpd_read_watch_callback_handle_) {
+    zpd_read_watch_callback_handle_ =
+        memory_->RegisterPhysicalMemoryReadCallback(ZpdStrictReadCallbackThunk,
+                                                    this);
+  }
+  return zpd_read_watch_callback_handle_ != nullptr;
+}
+
+void CommandProcessor::ArmStrictZpdPendingRetire(ReportHandle report_handle,
+                                                 uint32_t report_record_base) {
+  zpd_pending_retire_handle_ = report_handle;
+  zpd_pending_retire_stalls_ = 0;
+  zpd_pending_retire_start_ms_ = Clock::QueryHostUptimeMillis();
+
+  const bool callback_ok = EnsureStrictZpdReadWatchRegistered();
+  const StrictZpdArmPlan plan = zpd_strict_watch_.PrepareArm(
+      report_record_base,
+      static_cast<uint32_t>(sizeof(xenos::xe_gpu_depth_sample_counts)),
+      callback_ok);
+  if (plan.disarm_previous.valid && memory_) {
+    memory_->DisarmPhysicalReadWatches(plan.disarm_previous.page_base,
+                                       plan.disarm_previous.page_length);
+  }
+  if (plan.should_enable_watch && memory_) {
+    const bool needs_enable =
+        !plan.same_page_as_previous || plan.previous_read_observed ||
+        !memory_->ArePhysicalPagesReadWatched(plan.arm.page_base,
+                                              plan.arm.page_length);
+    if (needs_enable) {
+      memory_->EnablePhysicalMemoryAccessCallbacks(
+          plan.arm.page_base, plan.arm.page_length,
+          /*enable_invalidation_notifications=*/false,
+          /*enable_data_providers=*/true);
+    }
+  }
+}
+
+void CommandProcessor::ClearStrictZpdPendingRetire() {
+  zpd_pending_retire_handle_ = kInvalidReportHandle;
+  zpd_pending_retire_stalls_ = 0;
+  zpd_pending_retire_start_ms_ = 0;
+  const StrictZpdWatchRange previous = zpd_strict_watch_.Disarm();
+  if (previous.valid && memory_) {
+    memory_->DisarmPhysicalReadWatches(previous.page_base,
+                                       previous.page_length);
+  }
+}
+
+void CommandProcessor::ShutdownStrictZpdReadWatch() {
+  ClearStrictZpdPendingRetire();
+  if (zpd_read_watch_callback_handle_) {
+    if (memory_) {
+      memory_->UnregisterPhysicalMemoryReadCallback(
+          zpd_read_watch_callback_handle_);
+    }
+    zpd_read_watch_callback_handle_ = nullptr;
+  }
+}
+
+void CommandProcessor::PumpPendingRetireIfDemanded() {
+  if (zpd_pending_retire_handle_ == kInvalidReportHandle) {
+    return;
+  }
+  const StrictZpdRetireReason reason =
+      zpd_strict_watch_.EvaluateActiveRetire(/*has_pending_retire=*/true);
+  if (reason != StrictZpdRetireReason::kDefer) {
+    PumpPendingRetire();
+  }
+}
+
+void CommandProcessor::PollStrictZpdPendingRetireOnWait(
+    bool always_poll_viz, bool allow_rearm, bool force_poll_completion) {
+  const bool has_pending_zpd =
+      zpd_pending_retire_handle_ != kInvalidReportHandle;
+  if (!has_pending_zpd) {
+    zpd_strict_watch_.ResetIdleTimer();
+    if (always_poll_viz && viz_pending_resolves_ != 0) {
+      PollCompletedSubmission();
+    }
+    return;
+  }
+
+  StrictZpdRetireReason reason = StrictZpdRetireReason::kDefer;
+  if (!force_poll_completion) {
+    reason = zpd_strict_watch_.EvaluateIdleRetire(
+        /*has_pending_retire=*/true, FrameStatsNow(),
+        /*same_slot_reuse=*/false);
+    if (reason == StrictZpdRetireReason::kDefer) {
+      return;
+    }
+  }
+
+  PollCompletedSubmission();
+  PumpQueryResolves();
+
+  if (zpd_pending_retire_handle_ == kInvalidReportHandle) {
+    zpd_strict_watch_.ResetIdleTimer();
+    return;
+  }
+
+  if (force_poll_completion) {
+    reason = zpd_strict_watch_.EvaluateIdleRetire(
+        /*has_pending_retire=*/true, FrameStatsNow(),
+        /*same_slot_reuse=*/false);
+  }
+  if (reason != StrictZpdRetireReason::kDefer) {
+    PumpPendingRetire();
+    return;
+  }
+
+  if (allow_rearm && memory_) {
+    const StrictZpdWatchRange range = zpd_strict_watch_.armed_range();
+    if (range.valid &&
+        !memory_->ArePhysicalPagesReadWatched(range.page_base,
+                                              range.page_length)) {
+      memory_->EnablePhysicalMemoryAccessCallbacks(
+          range.page_base, range.page_length,
+          /*enable_invalidation_notifications=*/false,
+          /*enable_data_providers=*/true);
+    }
   }
 }
 
 void CommandProcessor::PumpPendingRetire() {
+  if (zpd_pumping_pending_retire_) {
+    return;
+  }
   ReportHandle handle_to_await = zpd_pending_retire_handle_;
   if (handle_to_await == kInvalidReportHandle) {
     return;
   }
+  struct ScopedPumpGuard {
+    bool& active;
+    explicit ScopedPumpGuard(bool& flag) : active(flag) { active = true; }
+    ~ScopedPumpGuard() { active = false; }
+  } pump_guard(zpd_pumping_pending_retire_);
 
   auto logical_report = logical_zpd_reports_.find(handle_to_await);
   if (logical_report == logical_zpd_reports_.end()) {
     // If the report is already gone it retired through another path.
     // Clear so we don't spin on a handle that no longer exists.
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
     return;
   }
 
@@ -3717,16 +3885,14 @@ void CommandProcessor::PumpPendingRetire() {
     PumpQueryResolves();
     logical_report = logical_zpd_reports_.find(handle_to_await);
     if (logical_report == logical_zpd_reports_.end()) {
-      zpd_pending_retire_handle_ = kInvalidReportHandle;
-      zpd_pending_retire_stalls_ = 0;
+      ClearStrictZpdPendingRetire();
       return;
     }
     wait_for_submission = logical_report->second.last_segment_end_submission;
   }
 
   if (AwaitQueryResolve(handle_to_await, wait_for_submission)) {
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
     return;
   }
 
@@ -3755,8 +3921,7 @@ void CommandProcessor::PumpPendingRetire() {
       CommitZPDReport(logical_report->second, fallback_delta);
     }
     logical_zpd_reports_.erase(logical_report);
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
   }
 }
 
