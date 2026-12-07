@@ -349,7 +349,9 @@ void TestSourceContracts(const std::string& cpp_root) {
                    "current_float_constant_map_pixel_") != std::string::npos);
   }
 
-  // Guard D3: arm64_simd.h uses baseline ARMv8.0-A AdvSIMD only — no CRC32.
+  // Guard D3: arm64_simd.h keeps baseline ARMv8.0-A AdvSIMD for copies and
+  // scanners, and gates optional CRC32 (B4) behind runtime AT_HWCAP +
+  // function-scoped target("crc") with a portable table fallback.
   EXPECT(arm64_simd_h.find("vrev16q_u8") != std::string::npos);
   EXPECT(arm64_simd_h.find("vrev32q_u8") != std::string::npos);
   EXPECT(arm64_simd_h.find("vrev64q_u8") != std::string::npos);
@@ -357,8 +359,9 @@ void TestSourceContracts(const std::string& cpp_root) {
   EXPECT(arm64_simd_h.find("vld1q_u16_x4") != std::string::npos);
   EXPECT(arm64_simd_h.find("vld1q_u32_x4") != std::string::npos);
   EXPECT(arm64_simd_h.find("__crc32") == std::string::npos);
-  EXPECT(arm64_simd_h.find("Crc32Ieee") == std::string::npos);
-  EXPECT(arm64_simd_h.find("armv8-a+crc") == std::string::npos);
+  EXPECT(arm64_simd_h.find("target(\"crc\")") != std::string::npos);
+  EXPECT(arm64_simd_h.find("getauxval(AT_HWCAP)") != std::string::npos);
+  EXPECT(arm64_simd_h.find("Crc32IeeeTable") != std::string::npos);
 
   // Guard D4: memory.cc keeps AMD64 + generic branches intact and wires ARM64
   // to arm64::CopyAndSwap<2/4/8>.
