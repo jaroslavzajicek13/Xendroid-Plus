@@ -228,6 +228,17 @@ if (Test-Path $ZpdWatchSrc) {
   $Passed++
 }
 
+# v0.5.1 Wave D (BUG-14/15 resolve-dest promotion/columns/2D arrays).
+$WaveDResolveSrc = Join-Path $TestDir "v051_wave_d_resolve_dest_test.cc"
+if (Test-Path $WaveDResolveSrc) {
+  $WaveDResolveExe = Join-Path $BuildDir "v051_wave_d_resolve_dest_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDResolveSrc -o $WaveDResolveExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_resolve_dest_test" }
+  & $WaveDResolveExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_resolve_dest_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

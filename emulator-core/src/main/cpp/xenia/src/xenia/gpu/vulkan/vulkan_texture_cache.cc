@@ -37,6 +37,7 @@
 DECLARE_bool(texture_lookup_memo);
 DECLARE_bool(texture_partial_reload);
 DECLARE_bool(tiled_shared_memory);
+DECLARE_bool(vulkan_direct_host_resolve_depth_to_8888);
 DECLARE_bool(vulkan_resolve_draw_barriers_at_resolve);
 
 DEFINE_bool(
@@ -1921,10 +1922,13 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
        format != xenos::TextureFormat::k_24_8_FLOAT)) {
     return VK_NULL_HANDLE;
   }
-  // Strips advance the base, so match by containment, taking the closest
-  // preceding base among the textures in the format the resolve writes.
+  // Strips advance the base, so match by containment, preferring an exact
+  // format match over a depth->k_8_8_8_8 alias (BUG-14: prevents k_8_8_8_8
+  // from shadowing k_24_8/k_24_8_FLOAT sharing the same base, e.g. AC1
+  // 1D990000), then taking the closest preceding base.
   VulkanTexture* best = nullptr;
   uint32_t best_base = 0;
+  bool best_exact_format = false;
   for (const auto& pair : resolve_dest_textures_) {
     VulkanTexture* texture = pair.second;
     if (!texture) {
@@ -1932,16 +1936,20 @@ VkImageView VulkanTextureCache::GetResolveDestStorageViewForCompute(
     }
     const TextureKey& key = texture->key();
     uint32_t texture_size = std::max(texture->GetGuestBaseSize(), uint32_t(1));
+    const bool exact_format = (key.format == format);
     if (base < pair.first || base >= pair.first + texture_size ||
         key.pitch != pitch_div_32 || uint32_t(key.endianness) != endian ||
-        (key.format != format &&
+        (!exact_format &&
          !(is_depth && depth_into_8888 &&
            key.format == xenos::TextureFormat::k_8_8_8_8))) {
       continue;
     }
-    if (!best || pair.first > best_base) {
+    if (resolve_opts::ShouldPreferComputeResolveDestCandidate(
+            best != nullptr, best_base, best_exact_format, pair.first,
+            exact_format)) {
       best = texture;
       best_base = pair.first;
+      best_exact_format = exact_format;
     }
   }
   if (base_delta_out) {
@@ -2401,10 +2409,41 @@ bool VulkanTextureCache::ShouldPromoteToResolveDest(
         key.GetDepthOrArraySize() > 1 || d.is_array) {
       continue;
     }
-    if (key.format != GetBaseFormat(xenos::TextureFormat(d.format))) {
+    if (d.endian >= 4 || uint32_t(key.endianness) != d.endian) {
       continue;
     }
-    if (d.endian >= 4 || uint32_t(key.endianness) != d.endian) {
+    const xenos::TextureFormat resolve_base_fmt =
+        GetBaseFormat(xenos::TextureFormat(d.format));
+    bool has_exact_depth_promoted_at_base = false;
+    if (key.format != resolve_base_fmt &&
+        resolve_opts::IsDepthTo8888ResolveAlias(
+            cvars::vulkan_direct_host_resolve_depth_to_8888,
+            uint32_t(key.format), uint32_t(resolve_base_fmt),
+            uint32_t(xenos::TextureFormat::k_8_8_8_8),
+            uint32_t(xenos::TextureFormat::k_24_8),
+            uint32_t(xenos::TextureFormat::k_24_8_FLOAT))) {
+      auto range = resolve_dest_textures_.equal_range(d.base);
+      for (auto it = range.first; it != range.second; ++it) {
+        const VulkanTexture* existing = it->second;
+        if (!existing) {
+          continue;
+        }
+        const TextureKey& existing_key = existing->key();
+        if (existing_key.format == resolve_base_fmt &&
+            existing_key.pitch == key.pitch &&
+            existing_key.endianness == key.endianness) {
+          has_exact_depth_promoted_at_base = true;
+          break;
+        }
+      }
+    }
+    if (!resolve_opts::MatchesResolveDestPromotionFormat(
+            uint32_t(key.format), uint32_t(resolve_base_fmt),
+            cvars::vulkan_direct_host_resolve_depth_to_8888,
+            has_exact_depth_promoted_at_base,
+            uint32_t(xenos::TextureFormat::k_8_8_8_8),
+            uint32_t(xenos::TextureFormat::k_24_8),
+            uint32_t(xenos::TextureFormat::k_24_8_FLOAT))) {
       continue;
     }
     return true;

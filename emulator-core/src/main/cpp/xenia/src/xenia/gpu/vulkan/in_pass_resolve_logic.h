@@ -494,6 +494,53 @@ constexpr InPassRenderPassState EvaluateInPassActiveRenderPass(
   return InPassRenderPassState::kReady;
 }
 
+// BUG-14: Depth resolve (k_24_8 / k_24_8_FLOAT) -> k_8_8_8_8 texture aliasing
+// helper shared by ShouldPromoteToResolveDest() and unit tests.
+constexpr bool IsDepthTo8888ResolveAlias(bool allow_depth_to_8888,
+                                         uint32_t texture_format,
+                                         uint32_t resolve_base_format,
+                                         uint32_t format_8_8_8_8,
+                                         uint32_t format_24_8,
+                                         uint32_t format_24_8_float) {
+  return allow_depth_to_8888 && texture_format == format_8_8_8_8 &&
+         (resolve_base_format == format_24_8 ||
+          resolve_base_format == format_24_8_float);
+}
+
+constexpr bool MatchesResolveDestPromotionFormat(
+    uint32_t texture_format, uint32_t resolve_base_format,
+    bool allow_depth_to_8888, bool has_exact_depth_promoted_at_base,
+    uint32_t format_8_8_8_8, uint32_t format_24_8, uint32_t format_24_8_float) {
+  if (texture_format == resolve_base_format) {
+    return true;
+  }
+  if (has_exact_depth_promoted_at_base) {
+    return false;
+  }
+  return IsDepthTo8888ResolveAlias(allow_depth_to_8888, texture_format,
+                                   resolve_base_format, format_8_8_8_8,
+                                   format_24_8, format_24_8_float);
+}
+
+// BUG-14: Deterministic candidate tie-breaking for
+// GetResolveDestStorageViewForCompute(). An exact format match ALWAYS takes
+// precedence over a depth -> k_8_8_8_8 alias so promoting k_8_8_8_8 (e.g. when
+// AC1 1D990000 or GTA IV 049E8000 holds both k_24_8_FLOAT and k_8_8_8_8 at the
+// same base, or an aliased k_8_8_8_8 at a strip base) never shadows or steals
+// stores from the exact-format promoted depth texture regardless of
+// unordered_multimap bucket order.
+constexpr bool ShouldPreferComputeResolveDestCandidate(
+    bool has_best, uint32_t best_base, bool best_exact_format,
+    uint32_t cand_base, bool cand_exact_format) {
+  if (!has_best) {
+    return true;
+  }
+  if (cand_exact_format != best_exact_format) {
+    return cand_exact_format;
+  }
+  return cand_base > best_base;
+}
+
 }  // namespace resolve_opts
 }  // namespace vulkan
 }  // namespace gpu
