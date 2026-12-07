@@ -782,6 +782,15 @@ class RenderTargetCache {
     return last_update_transfers_;
   }
 
+  // Returns true iff any EDRAM tile in [base_tiles, base_tiles + length_tiles)
+  // (modulo kEdramTileCount) is currently owned by a depth render target whose
+  // format differs from kD24S8 (i.e. kD24FS8). Used before latching kD24S8's
+  // host Vulkan format so titles aliasing kD24FS8 -> kD24S8 fall back cleanly
+  // to D32_SFLOAT_S8_UINT without false positives on pure-kD24S8 titles
+  // (BUG-13 / P1-7).
+  bool HasDepthFormatCrossAliasingOwnershipOverlap(uint32_t base_tiles,
+                                                   uint32_t length_tiles) const;
+
   // Sets up the needed render targets and transfers to perform a clear in a
   // resolve operation via a host render target clear. resolve_info is expected
   // to be obtained via draw_util::GetResolveInfo. Returns whether any clears

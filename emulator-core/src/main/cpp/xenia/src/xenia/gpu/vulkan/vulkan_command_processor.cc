@@ -8265,7 +8265,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   {
     bool expected = false;
     if (depth_path_logged.compare_exchange_strong(expected, true)) {
-      bool unorm24 = render_target_cache_->depth_unorm24_vulkan_format_supported();
+      bool unorm24 =
+          render_target_cache_->PeekDepthUnorm24VulkanFormatSupported();
       XELOGI(
           "Depth path: vulkan_depth_unorm24(effective)={} "
           "(passed_unorm24_24bit={}, passed_bit_exact_aliasing={}) -> "

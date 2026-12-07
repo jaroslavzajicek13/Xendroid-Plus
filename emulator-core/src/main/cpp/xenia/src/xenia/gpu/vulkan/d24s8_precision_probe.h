@@ -10,6 +10,7 @@
 #ifndef XENIA_GPU_VULKAN_D24S8_PRECISION_PROBE_H_
 #define XENIA_GPU_VULKAN_D24S8_PRECISION_PROBE_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -220,6 +221,66 @@ inline constexpr bool IsDepthFormatCrossAliasingTransfer(
   return source_is_depth && dest_is_depth &&
          source_depth_format != dest_depth_format;
 }
+
+// BUG-13 / P1-7: Returns true iff an EDRAM ownership transfer aliases kD24S8
+// (depth_format == d24s8_format_value) with ANY non-kD24S8 representation
+// (either kD24FS8 OR any color target, in either direction). Both
+// kD24FS8 <-> kD24S8 and color <-> kD24S8 require bit-exact 24-bit round-trip
+// across [0x800000, 0x8FFFFE] and suffer +1 ULP corruption when
+// passed_bit_exact_aliasing is false.
+inline constexpr bool IsDepthUnorm24AliasingTransfer(
+    bool source_is_depth, uint32_t source_depth_format, bool dest_is_depth,
+    uint32_t dest_depth_format, uint32_t d24s8_format_value = 0u) {
+  const bool src_is_d24s8 =
+      source_is_depth && source_depth_format == d24s8_format_value;
+  const bool dst_is_d24s8 =
+      dest_is_depth && dest_depth_format == d24s8_format_value;
+  return src_is_d24s8 != dst_is_d24s8;
+}
+
+// BUG-13 / P1-6: Lock-free one-shot session latch unifying locked state and
+// kD24S8 Vulkan format selection into a single std::atomic<int8_t>
+// (-1 = unlocked, 0 = VK_FORMAT_D32_SFLOAT_S8_UINT,
+//  1 = VK_FORMAT_D24_UNORM_S8_UINT). Eliminates non-atomic bool data races and
+// ARM64 store reordering between the GPU thread and async pipeline compilation
+// workers, and commits on the very first format query (preventing VUID format
+// drift between prewarmed pipelines, render passes, and RT images).
+class D24S8FormatLatch {
+ public:
+  static constexpr int8_t kUnlocked = -1;
+  static constexpr int8_t kD32SfloatS8 = 0;
+  static constexpr int8_t kD24UnormS8 = 1;
+
+  static_assert(std::atomic<int8_t>::is_always_lock_free,
+                "D24S8FormatLatch must be lock-free");
+
+  bool LatchOrGet(bool candidate) const noexcept {
+    int8_t cur = state_.load(std::memory_order_acquire);
+    if (cur != kUnlocked) {
+      return cur == kD24UnormS8;
+    }
+    const int8_t desired = candidate ? kD24UnormS8 : kD32SfloatS8;
+    if (state_.compare_exchange_strong(cur, desired, std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+      return candidate;
+    }
+    return cur == kD24UnormS8;
+  }
+
+  bool PeekOrEvaluate(bool candidate) const noexcept {
+    const int8_t cur = state_.load(std::memory_order_acquire);
+    return cur != kUnlocked ? (cur == kD24UnormS8) : candidate;
+  }
+
+  bool IsLocked() const noexcept {
+    return state_.load(std::memory_order_acquire) != kUnlocked;
+  }
+
+  void Reset() noexcept { state_.store(kUnlocked, std::memory_order_release); }
+
+ private:
+  mutable std::atomic<int8_t> state_{kUnlocked};
+};
 
 // Executes the one-shot shader-less Vulkan 1.0 precision probe on the graphics
 // queue. Returns true iff all 8 24-bit UNORM values round-trip bit-exactly.

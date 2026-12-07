@@ -4,12 +4,15 @@
 
 #include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -120,16 +123,94 @@ void TestFormatPolicyAndAliasingGuard() {
   assert(ShouldUseDepthUnorm24VulkanFormat(true, true, true, true, true));
   assert(!ShouldUseDepthUnorm24VulkanFormat(true, true, false, false, false));
 
-  // Cross-aliasing transfer detection.
+  // Cross-aliasing transfer detection (kD24FS8 <-> kD24S8).
   assert(IsDepthFormatCrossAliasingTransfer(true, 1u, true, 0u));
   assert(IsDepthFormatCrossAliasingTransfer(true, 0u, true, 1u));
   assert(!IsDepthFormatCrossAliasingTransfer(true, 0u, true, 0u));
   assert(!IsDepthFormatCrossAliasingTransfer(true, 1u, true, 1u));
   assert(!IsDepthFormatCrossAliasingTransfer(false, 1u, true, 0u));
   assert(!IsDepthFormatCrossAliasingTransfer(true, 1u, false, 0u));
+
+  // P1-7: Full kD24S8 aliasing detection (covers BOTH kD24FS8 <-> kD24S8 AND
+  // color <-> kD24S8 in both directions, while ignoring non-kD24S8 transfers).
+  assert(IsDepthUnorm24AliasingTransfer(true, 1u, true, 0u));    // D24FS8->D24S8
+  assert(IsDepthUnorm24AliasingTransfer(true, 0u, true, 1u));    // D24S8->D24FS8
+  assert(IsDepthUnorm24AliasingTransfer(false, 0u, true, 0u));   // color->D24S8
+  assert(IsDepthUnorm24AliasingTransfer(false, 7u, true, 0u));   // color->D24S8
+  assert(IsDepthUnorm24AliasingTransfer(true, 0u, false, 0u));   // D24S8->color
+  assert(IsDepthUnorm24AliasingTransfer(true, 0u, false, 7u));   // D24S8->color
+  assert(!IsDepthUnorm24AliasingTransfer(true, 0u, true, 0u));   // D24S8->D24S8
+  assert(!IsDepthUnorm24AliasingTransfer(true, 1u, true, 1u));   // D24FS8->D24FS8
+  assert(!IsDepthUnorm24AliasingTransfer(false, 0u, false, 0u)); // color->color
+  assert(!IsDepthUnorm24AliasingTransfer(false, 0u, true, 1u));  // color->D24FS8
+  assert(!IsDepthUnorm24AliasingTransfer(true, 1u, false, 0u));  // D24FS8->color
+}
+
+void TestFormatLatchAndConcurrencyP16() {
+  D24S8FormatLatch latch;
+  assert(!latch.IsLocked());
+
+  // Non-latching peek reflects live candidate changes before commitment.
+  assert(latch.PeekOrEvaluate(true));
+  assert(!latch.PeekOrEvaluate(false));
+  assert(!latch.IsLocked());
+
+  // First LatchOrGet commits atomically; subsequent calls ignore candidate flips.
+  assert(latch.LatchOrGet(true));
+  assert(latch.IsLocked());
+  assert(latch.LatchOrGet(false));
+  assert(latch.PeekOrEvaluate(false));
+
+  // Reset unlocks cleanly and permits latching the opposite value.
+  latch.Reset();
+  assert(!latch.IsLocked());
+  assert(!latch.LatchOrGet(false));
+  assert(latch.IsLocked());
+  assert(!latch.LatchOrGet(true));
+  assert(!latch.PeekOrEvaluate(true));
+
+  // Multi-threaded TSan race test: 8 threads competing to commit opposite
+  // values must agree 100% on a single committed format with zero data races.
+  constexpr int kRounds = 1500;
+  constexpr int kThreads = 8;
+  for (int r = 0; r < kRounds; ++r) {
+    latch.Reset();
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<int> observed(kThreads, -1);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t]() {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        const bool cand = ((t + r) & 1) == 0;
+        const bool val = latch.LatchOrGet(cand);
+        assert(latch.IsLocked());
+        assert(latch.PeekOrEvaluate(!val) == val);
+        observed[t] = val ? 1 : 0;
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads) {
+      th.join();
+    }
+    for (int t = 1; t < kThreads; ++t) {
+      assert(observed[t] == observed[0]);
+    }
+  }
 }
 
 void TestSourceContracts(const std::string& cpp_root) {
+  const std::string rtc_h =
+      ReadFileText(cpp_root + "/xenia/src/xenia/gpu/render_target_cache.h");
+  const std::string rtc_cc =
+      ReadFileText(cpp_root + "/xenia/src/xenia/gpu/render_target_cache.cc");
   const std::string vrtc_h = ReadFileText(
       cpp_root + "/xenia/src/xenia/gpu/vulkan/vulkan_render_target_cache.h");
   const std::string vrtc_cc = ReadFileText(
@@ -139,13 +220,32 @@ void TestSourceContracts(const std::string& cpp_root) {
 
   assert(vrtc_h.find("depth_unorm24_bit_exact_aliasing_supported_") !=
          std::string::npos);
-  assert(vrtc_h.find("depth_unorm24_d24s8_format_locked_") !=
+  // P1-6: Single atomic latch + atomic aliasing flags (no non-atomic lock bools).
+  assert(vrtc_h.find("D24S8FormatLatch depth_unorm24_d24s8_format_latch_;") !=
+         std::string::npos);
+  assert(vrtc_h.find("std::atomic<bool> depth_unorm24_aliasing_detected_") !=
+         std::string::npos);
+  assert(vrtc_h.find("std::atomic<bool> depth_unorm24_aliasing_warned_") !=
+         std::string::npos);
+  assert(vrtc_h.find("depth_unorm24_d24s8_format_locked_") ==
+         std::string::npos);
+  assert(vrtc_h.find("depth_unorm24_d24s8_format_latch_.LatchOrGet(") !=
+         std::string::npos);
+  assert(vrtc_h.find("PeekDepthUnorm24VulkanFormatSupported()") !=
          std::string::npos);
   assert(vrtc_h.find("ShouldUseDepthUnorm24VulkanFormat(") !=
          std::string::npos);
+  // P1-7: Live pre-latch overlap detection + color<->kD24S8 aliasing transfer.
+  assert(rtc_h.find("HasDepthFormatCrossAliasingOwnershipOverlap(") !=
+         std::string::npos);
+  assert(rtc_cc.find("RenderTargetCache::HasDepthFormatCrossAliasingOwnershipOverlap(") !=
+         std::string::npos);
+  assert(vrtc_cc.find("HasDepthFormatCrossAliasingOwnershipOverlap(") !=
+         std::string::npos);
   assert(vrtc_cc.find("passed_unorm24_24bit=") != std::string::npos);
   assert(vrtc_cc.find("passed_bit_exact_aliasing=") != std::string::npos);
-  assert(vrtc_cc.find("IsDepthFormatCrossAliasingTransfer(") !=
+  assert(vrtc_cc.find("IsDepthUnorm24AliasingTransfer(") != std::string::npos);
+  assert(vcp_cc.find("PeekDepthUnorm24VulkanFormatSupported()") !=
          std::string::npos);
   assert(vcp_cc.find("passed_unorm24_24bit=") != std::string::npos);
   assert(vcp_cc.find("passed_bit_exact_aliasing=") != std::string::npos);
@@ -158,6 +258,7 @@ int main(int argc, char** argv) {
   TestD16Failure();
   TestAllExactPass();
   TestFormatPolicyAndAliasingGuard();
+  TestFormatLatchAndConcurrencyP16();
   if (argc > 1) {
     TestSourceContracts(argv[1]);
   }

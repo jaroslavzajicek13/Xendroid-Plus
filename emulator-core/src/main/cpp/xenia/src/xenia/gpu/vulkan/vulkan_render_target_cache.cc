@@ -1399,9 +1399,12 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
       (depth_unorm24_properties.optimalTilingFeatures &
        kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
   // Cache only the device-support half; per-game cvars are applied live in
-  // depth_unorm24_vulkan_format_supported() until first kD24S8 RT creation.
+  // depth_unorm24_vulkan_format_supported() until the first kD24S8 commitment.
   depth_unorm24_vulkan_format_supported_ = depth_unorm24_features_ok;
   depth_unorm24_bit_exact_aliasing_supported_ = depth_unorm24_features_ok;
+  depth_unorm24_aliasing_detected_.store(false, std::memory_order_relaxed);
+  depth_unorm24_aliasing_warned_.store(false, std::memory_order_relaxed);
+  depth_unorm24_d24s8_format_latch_.Reset();
   bool depth_unorm24_probe_enabled = cvars::vulkan_depth_unorm24_probe;
 #if defined(__ANDROID__)
   {
@@ -7469,11 +7472,30 @@ bool VulkanRenderTargetCache::CreateRenderTargetBackingResources(
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkFormat transfer_format;
   if (key.is_depth) {
+    // BUG-13 / P1-7: Check for pre-existing kD24FS8 EDRAM tile overlap BEFORE
+    // GetDepthVulkanFormat(kD24S8) atomically latches the session format so an
+    // un-quirked title aliasing kD24FS8 -> kD24S8 cleanly falls back to
+    // VK_FORMAT_D32_SFLOAT_S8_UINT on hardware with
+    // passed_bit_exact_aliasing=false.
     if (key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8 &&
-        !depth_unorm24_d24s8_format_locked_) {
-      depth_unorm24_d24s8_locked_value_ =
-          depth_unorm24_vulkan_format_supported();
-      depth_unorm24_d24s8_format_locked_ = true;
+        !depth_unorm24_bit_exact_aliasing_supported_ &&
+        !depth_unorm24_d24s8_format_latch_.IsLocked()) {
+      const uint32_t height_samples =
+          guest_height << uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
+      const uint32_t height_tiles =
+          (height_samples + (xenos::kEdramTileHeightSamples - 1)) /
+          xenos::kEdramTileHeightSamples;
+      const uint32_t length_tiles = std::min<uint32_t>(
+          height_tiles * key.pitch_tiles_at_32bpp, xenos::kEdramTileCount);
+      if (HasDepthFormatCrossAliasingOwnershipOverlap(key.base_tiles,
+                                                      length_tiles)) {
+        depth_unorm24_aliasing_detected_.store(true, std::memory_order_release);
+        XELOGI(
+            "VulkanRenderTargetCache: pre-latch kD24FS8 -> kD24S8 EDRAM "
+            "overlap detected for {} with passed_bit_exact_aliasing=false; "
+            "latching kD24S8 to VK_FORMAT_D32_SFLOAT_S8_UINT",
+            key.GetDebugName());
+      }
     }
     image_create_info.format = GetDepthVulkanFormat(key.GetDepthFormat());
     transfer_format = image_create_info.format;
@@ -11794,24 +11816,27 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     auto& dest_vulkan_rt = *static_cast<VulkanRenderTarget*>(dest_rt);
     RenderTargetKey dest_rt_key = dest_vulkan_rt.key();
 
-    if (dest_rt_key.is_depth && !depth_unorm24_bit_exact_aliasing_supported_) {
+    if (!depth_unorm24_bit_exact_aliasing_supported_) {
       for (const Transfer& transfer : current_transfers) {
-        if (!transfer.source || transfer.IsDepthSkipped()) {
+        if (!transfer.source ||
+            (dest_rt_key.is_depth && transfer.IsDepthSkipped())) {
           continue;
         }
         const RenderTargetKey src_key = transfer.source->key();
-        if (IsDepthFormatCrossAliasingTransfer(
-                src_key.is_depth, uint32_t(src_key.GetDepthFormat()), true,
-                uint32_t(dest_rt_key.GetDepthFormat()))) {
-          depth_unorm24_aliasing_detected_ = true;
-          if (!depth_unorm24_aliasing_warned_ &&
-              depth_unorm24_vulkan_format_supported()) {
-            depth_unorm24_aliasing_warned_ = true;
+        if (IsDepthUnorm24AliasingTransfer(
+                src_key.is_depth, uint32_t(src_key.GetDepthFormat()),
+                dest_rt_key.is_depth, uint32_t(dest_rt_key.GetDepthFormat()),
+                uint32_t(xenos::DepthRenderTargetFormat::kD24S8))) {
+          depth_unorm24_aliasing_detected_.store(true,
+                                                 std::memory_order_release);
+          if (PeekDepthUnorm24VulkanFormatSupported() &&
+              !depth_unorm24_aliasing_warned_.exchange(
+                  true, std::memory_order_acq_rel)) {
             XELOGW(
-                "VulkanRenderTargetCache: live kD24FS8 <-> kD24S8 EDRAM "
-                "aliasing transfer detected ({} -> {}) with "
-                "passed_bit_exact_aliasing=false; consider setting "
-                "vulkan_depth_unorm24=false for this title if artifacts appear",
+                "VulkanRenderTargetCache: live kD24S8 EDRAM aliasing transfer "
+                "detected ({} -> {}) with passed_bit_exact_aliasing=false; "
+                "consider setting vulkan_depth_unorm24=false for this title "
+                "if artifacts appear",
                 src_key.GetDebugName(), dest_rt_key.GetDebugName());
           }
           break;

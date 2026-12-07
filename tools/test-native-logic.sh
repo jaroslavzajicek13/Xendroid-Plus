@@ -171,7 +171,7 @@ done
 "${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_resolve_dest_test.cc" -o "$build/v051_wave_d_resolve_dest_test"
 "$build/v051_wave_d_resolve_dest_test" "$cpp"
 # v0.5.1 Wave D (BUG-13 split D24S8 precision probe & aliasing guard).
-"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_d24s8_probe_test.cc" -o "$build/v051_wave_d_d24s8_probe_test"
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/v051_wave_d_d24s8_probe_test.cc" -o "$build/v051_wave_d_d24s8_probe_test"
 "$build/v051_wave_d_d24s8_probe_test" "$cpp"
 # v0.5.1 Wave D (BUG-21 VK_EXT_sample_locations & depth_bias auto-fallback).
 "${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_sample_locations_test.cc" -o "$build/v051_wave_d_sample_locations_test"

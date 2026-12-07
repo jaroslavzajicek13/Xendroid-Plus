@@ -453,7 +453,9 @@ void TestSourceContracts(const std::filesystem::path& cpp_root) {
   EXPECT_TRUE(vcp.find("Shader::IsHostVertexShaderTypeDomain(") !=
               std::string::npos);
 
-  // B8: VulkanPresenter::ReinitializeAcquireSemaphore + LogFaultInfo
+  // B8 / P1-11: VulkanPresenter::ReinitializeAcquireSemaphore + LogFaultInfo +
+  // vkDeviceWaitIdle sync before destroy + return-value check ->
+  // kGpuLostResponsible + VK_NULL_HANDLE guard before vkAcquireNextImageKHR.
   const std::string vp_h = ReadFile(xenia / "ui/vulkan/vulkan_presenter.h");
   const std::string vp_cc = ReadFile(xenia / "ui/vulkan/vulkan_presenter.cc");
   EXPECT_TRUE(vp_h.find("ReinitializeAcquireSemaphore()") != std::string::npos);
@@ -463,6 +465,43 @@ void TestSourceContracts(const std::filesystem::path& cpp_root) {
               std::string::npos);
   EXPECT_TRUE(vp_cc.find("vulkan_device()->LogFaultInfo();") !=
               std::string::npos);
+  {
+    const auto reinit_pos =
+        vp_cc.find("Submission::ReinitializeAcquireSemaphore()");
+    EXPECT_TRUE(reinit_pos != std::string::npos);
+    if (reinit_pos != std::string::npos) {
+      const std::string reinit_body = vp_cc.substr(reinit_pos, 1600);
+      const auto wait_pos = reinit_body.find("vkDeviceWaitIdle(device)");
+      const auto destroy_pos =
+          reinit_body.find("vkDestroySemaphore(device, acquire_semaphore_");
+      EXPECT_TRUE(wait_pos != std::string::npos);
+      EXPECT_TRUE(destroy_pos != std::string::npos);
+      EXPECT_TRUE(wait_pos < destroy_pos);
+    }
+    const auto acq_pos = vp_cc.find("dfn.vkAcquireNextImageKHR(");
+    EXPECT_TRUE(acq_pos != std::string::npos);
+    if (acq_pos != std::string::npos) {
+      const size_t window_start = acq_pos > 900 ? acq_pos - 900 : 0;
+      const std::string pre_acq =
+          vp_cc.substr(window_start, acq_pos - window_start);
+      EXPECT_TRUE(pre_acq.find("if (acquire_semaphore == VK_NULL_HANDLE)") !=
+                  std::string::npos);
+      EXPECT_TRUE(pre_acq.find("paint_submission.ReinitializeAcquireSemaphore()") !=
+                  std::string::npos);
+      EXPECT_TRUE(pre_acq.find("PaintResult::kGpuLostResponsible") !=
+                  std::string::npos);
+    }
+    const auto submit_reinit_pos =
+        vp_cc.find("->ReinitializeAcquireSemaphore();");
+    EXPECT_TRUE(submit_reinit_pos != std::string::npos);
+    if (submit_reinit_pos != std::string::npos) {
+      const std::string post_reinit = vp_cc.substr(submit_reinit_pos, 320);
+      EXPECT_TRUE(post_reinit.find("if (!acquire_semaphore_reinitialized)") !=
+                  std::string::npos);
+      EXPECT_TRUE(post_reinit.find("return PaintResult::kGpuLostResponsible;") !=
+                  std::string::npos);
+    }
+  }
 
   // B9: AwaitHeldSignalsWriting includes !signal.destination
   const std::string cp_cc = ReadFile(xenia / "gpu/command_processor.cc");
@@ -496,12 +535,89 @@ void TestSourceContracts(const std::filesystem::path& cpp_root) {
       std::string::npos);
 }
 
+// ============================================================================
+// P1-11 / B8: Acquire-semaphore recovery state-machine regression test
+// ============================================================================
+void TestAcquireSemaphoreRecoveryP111() {
+  enum class PaintResultSim { kOk, kConnectionOutdated, kGpuLostResponsible };
+  struct SubmissionSim {
+    uint64_t acquire_sem = 1u;
+    uint64_t next_id = 2u;
+    int wait_idle_calls = 0;
+    int destroy_calls = 0;
+    bool fail_create = false;
+
+    bool ReinitializeAcquireSemaphore() {
+      if (acquire_sem != 0u) {
+        ++wait_idle_calls;
+        EXPECT_TRUE(wait_idle_calls > destroy_calls);
+        ++destroy_calls;
+        acquire_sem = 0u;
+      }
+      if (fail_create) {
+        acquire_sem = 0u;
+        return false;
+      }
+      acquire_sem = next_id++;
+      return true;
+    }
+  };
+
+  auto on_submit_failure = [](SubmissionSim& sub) -> PaintResultSim {
+    if (!sub.ReinitializeAcquireSemaphore()) {
+      return PaintResultSim::kGpuLostResponsible;
+    }
+    return PaintResultSim::kConnectionOutdated;
+  };
+  auto prepare_acquire = [](SubmissionSim& sub,
+                            uint64_t& out_sem) -> PaintResultSim {
+    if (sub.acquire_sem == 0u) {
+      if (!sub.ReinitializeAcquireSemaphore()) {
+        out_sem = 0u;
+        return PaintResultSim::kGpuLostResponsible;
+      }
+    }
+    out_sem = sub.acquire_sem;
+    return PaintResultSim::kOk;
+  };
+
+  // Case 1: Submit failure + successful recreate -> waits idle before destroy,
+  // allocates fresh semaphore, returns kConnectionOutdated.
+  {
+    SubmissionSim sub;
+    EXPECT_TRUE(on_submit_failure(sub) == PaintResultSim::kConnectionOutdated);
+    EXPECT_TRUE(sub.wait_idle_calls == 1);
+    EXPECT_TRUE(sub.destroy_calls == 1);
+    EXPECT_TRUE(sub.acquire_sem == 2u);
+  }
+  // Case 2: Submit failure + vkCreateSemaphore failure -> MUST escalate to
+  // kGpuLostResponsible (never leave VK_NULL_HANDLE on kConnectionOutdated).
+  {
+    SubmissionSim sub;
+    sub.fail_create = true;
+    EXPECT_TRUE(on_submit_failure(sub) == PaintResultSim::kGpuLostResponsible);
+    EXPECT_TRUE(sub.wait_idle_calls == 1);
+    EXPECT_TRUE(sub.destroy_calls == 1);
+    EXPECT_TRUE(sub.acquire_sem == 0u);
+    // Even if reused later, pre-acquire guard refuses VK_NULL_HANDLE.
+    uint64_t sem = 99u;
+    EXPECT_TRUE(prepare_acquire(sub, sem) ==
+                PaintResultSim::kGpuLostResponsible);
+    EXPECT_TRUE(sem == 0u);
+    // Once device creation recovers, pre-acquire guard heals transparently.
+    sub.fail_create = false;
+    EXPECT_TRUE(prepare_acquire(sub, sem) == PaintResultSim::kOk);
+    EXPECT_TRUE(sem != 0u);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   TestDriverClassificationGuardD9();
   TestHeldSignalsInterruptInclusionB9();
   TestBoundedPauseAndStrictCheckpointB15();
+  TestAcquireSemaphoreRecoveryP111();
   if (argc > 1) {
     TestSourceContracts(std::filesystem::path(argv[1]));
   }

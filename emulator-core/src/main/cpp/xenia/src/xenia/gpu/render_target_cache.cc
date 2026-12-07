@@ -2663,6 +2663,40 @@ bool RenderTargetCache::IsHostDepthCurrent(RenderTargetKey depth_target,
          is_current_in_extent(0, end_tiles & (xenos::kEdramTileCount - 1));
 }
 
+bool RenderTargetCache::HasDepthFormatCrossAliasingOwnershipOverlap(
+    uint32_t base_tiles, uint32_t length_tiles) const {
+  if (!length_tiles || ownership_ranges_.empty()) {
+    return false;
+  }
+  length_tiles = std::min(length_tiles, xenos::kEdramTileCount);
+  auto has_overlap_in_extent = [&](uint32_t extent_start,
+                                   uint32_t extent_end) -> bool {
+    auto it = ownership_ranges_.lower_bound(extent_start);
+    if (it != ownership_ranges_.cbegin()) {
+      auto it_pre = std::prev(it);
+      if (it_pre->second.end_tiles > extent_start) {
+        it = it_pre;
+      }
+    }
+    for (; it != ownership_ranges_.cend() && it->first < extent_end; ++it) {
+      const RenderTargetKey owner = it->second.render_target;
+      if (!owner.IsEmpty() && owner.is_depth &&
+          owner.GetDepthFormat() != xenos::DepthRenderTargetFormat::kD24S8) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const uint32_t start_tiles = base_tiles & (xenos::kEdramTileCount - 1);
+  const uint32_t end_tiles = start_tiles + length_tiles;
+  if (has_overlap_in_extent(start_tiles,
+                            std::min(end_tiles, xenos::kEdramTileCount))) {
+    return true;
+  }
+  return end_tiles > xenos::kEdramTileCount &&
+         has_overlap_in_extent(0, end_tiles & (xenos::kEdramTileCount - 1));
+}
+
 void RenderTargetCache::ChangeOwnership(
     RenderTargetKey dest, uint32_t start_tiles_base_relative,
     uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,

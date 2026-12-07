@@ -643,6 +643,18 @@ bool VulkanPresenter::PaintContext::Submission::ReinitializeAcquireSemaphore() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   if (acquire_semaphore_ != VK_NULL_HANDLE) {
+    // P1-11: Synchronize before destroying the semaphore so no in-flight queue
+    // or swapchain operation still references it. Acquire the graphics/compute
+    // queue lock to serialize with concurrent submits while idling the device;
+    // on VK_ERROR_DEVICE_LOST, vkDeviceWaitIdle may return DEVICE_LOST while
+    // still guaranteeing idle state per Vulkan spec.
+    {
+      const VulkanDevice::Queue::Acquisition queue_acquisition =
+          vulkan_device_->AcquireQueue(
+              vulkan_device_->queue_family_graphics_compute(), 0);
+      (void)queue_acquisition;
+      (void)dfn.vkDeviceWaitIdle(device);
+    }
     dfn.vkDestroySemaphore(device, acquire_semaphore_, nullptr);
     acquire_semaphore_ = VK_NULL_HANDLE;
   }
@@ -655,7 +667,7 @@ bool VulkanPresenter::PaintContext::Submission::ReinitializeAcquireSemaphore() {
     acquire_semaphore_ = VK_NULL_HANDLE;
     XELOGE(
         "VulkanPresenter: Failed to recreate the swapchain image acquisition "
-        "semaphore after a lost device");
+        "semaphore after a failed submission");
     return false;
   }
   return true;
@@ -3000,7 +3012,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
         native_present_host_telemetry_.completion,
         GetZeroFGMonotonicTimeNs() - completion_begin_ns);
   }
-  const PaintContext::Submission& paint_submission =
+  PaintContext::Submission& paint_submission =
       *paint_context_.submissions[current_paint_submission_index %
                                   paint_submission_count];
 
@@ -3032,6 +3044,15 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   // safe to return early from this function in case of an error.
 
   VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+  if (acquire_semaphore == VK_NULL_HANDLE) {
+    // P1-11: Guard VUID-vkAcquireNextImageKHR-semaphore-01780 if a previous
+    // failure left this connection-independent Submission without an acquire
+    // semaphore.
+    if (!paint_submission.ReinitializeAcquireSemaphore()) {
+      return PaintResult::kGpuLostResponsible;
+    }
+    acquire_semaphore = paint_submission.acquire_semaphore();
+  }
 
   uint32_t swapchain_image_index;
   // Finite timeout: an infinite acquire holds paint_mode_mutex_ against the
@@ -3838,17 +3859,27 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     if (submit_result == VK_ERROR_DEVICE_LOST) {
       XELOGE("VulkanPresenter: VK_ERROR_DEVICE_LOST - GPU crashed or hung");
       // dfdx047/Xenolith d823399f0 (kiequoo/Xendroid-Plus e97496bc0,
-      // d67f28a25): log the fault details and replace the acquire semaphore
-      // this submission waited on (its state is undefined now) before the
-      // swapchain is recreated.
+      // d67f28a25): log the fault details before replacing the acquire
+      // semaphore.
       vulkan_device()->LogFaultInfo();
-      paint_context_
-          .submissions[current_paint_submission_index % paint_submission_count]
-          ->ReinitializeAcquireSemaphore();
     } else if (submit_result == VK_ERROR_OUT_OF_HOST_MEMORY) {
       XELOGE("VulkanPresenter: VK_ERROR_OUT_OF_HOST_MEMORY");
     } else if (submit_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
       XELOGE("VulkanPresenter: VK_ERROR_OUT_OF_DEVICE_MEMORY");
+    }
+    // P1-11: After ANY failed vkQueueSubmit, the acquire semaphore signaled by
+    // vkAcquireNextImageKHR was not consumed (or has undefined state on
+    // DEVICE_LOST). Replace it before recreating the swapchain; if recreation
+    // fails, return kGpuLostResponsible so the reused connection-independent
+    // Submission never passes VK_NULL_HANDLE to vkAcquireNextImageKHR
+    // (VUID-01780).
+    const bool acquire_semaphore_reinitialized =
+        paint_context_
+            .submissions[current_paint_submission_index %
+                         paint_submission_count]
+            ->ReinitializeAcquireSemaphore();
+    if (!acquire_semaphore_reinitialized) {
+      return PaintResult::kGpuLostResponsible;
     }
     // The image is in an acquired state - but now, it will be in it forever.
     // To avoid that, recreate the swapchain - don't return just kNotPresented.

@@ -543,6 +543,7 @@ inline GrowBarrierPlan ResolveGrowBarrierStates(
 #ifndef XENIA_GPU_VULKAN_RESOLVE_OPTS_PURE_LOGIC_ONLY
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -866,25 +867,34 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   bool SupportsPartialDepthStencilTransferSkip() const override { return true; }
 
-  bool depth_unorm24_vulkan_format_supported() const {
-    // BUG-13: Once the first kD24S8 VulkanRenderTarget image is created, keep
-    // its host format locked for the session so render passes, pipelines, and
-    // transfer shaders never disagree on attachment format (zero VUID drift).
-    // Before first creation, read per-game cvars live (they load after
-    // Initialize() and before frame 0) so titles using in-PS float24 conversion
-    // (e.g. Fable II 0x4D5307F1) or bit-exact kD24FS8 <-> kD24S8 aliasing fall
-    // back to VK_FORMAT_D32_SFLOAT_S8_UINT whenever passed_bit_exact_aliasing
-    // is false, while pure kD24S8 keeps 32-bit VK_FORMAT_D24_UNORM_S8_UINT.
-    if (depth_unorm24_d24s8_format_locked_) {
-      return depth_unorm24_d24s8_locked_value_;
-    }
+  bool EvaluateDepthUnorm24VulkanFormatCandidate() const {
     return ShouldUseDepthUnorm24VulkanFormat(
         depth_unorm24_vulkan_format_supported_,
         depth_unorm24_bit_exact_aliasing_supported_,
         cvars::vulkan_depth_unorm24,
         depth_float24_convert_in_pixel_shader_ ||
             cvars::depth_float24_convert_in_pixel_shader,
-        depth_unorm24_aliasing_detected_);
+        depth_unorm24_aliasing_detected_.load(std::memory_order_acquire));
+  }
+
+  // Non-latching query for diagnostic logs / post-latch warning checks so a
+  // draw-0 log line never commits the session format before the first kD24S8
+  // attachment, render pass, transfer shader, or pipeline is created.
+  bool PeekDepthUnorm24VulkanFormatSupported() const {
+    return depth_unorm24_d24s8_format_latch_.PeekOrEvaluate(
+        EvaluateDepthUnorm24VulkanFormatCandidate());
+  }
+
+  bool depth_unorm24_vulkan_format_supported() const {
+    // BUG-13 / P1-6: Atomically latch the session-wide kD24S8 host format on
+    // the very first format commitment (RT creation, render pass, transfer
+    // shader, or async pipeline compile) via a single atomic<int8_t> CAS so
+    // the GPU thread and async pipeline workers never disagree or suffer ARM64
+    // store reordering (zero VUID drift). Before first commitment, per-game
+    // cvars (loaded after Initialize() and before frame 0) and pre-latch EDRAM
+    // overlap detection are evaluated live.
+    return depth_unorm24_d24s8_format_latch_.LatchOrGet(
+        EvaluateDepthUnorm24VulkanFormatCandidate());
   }
   bool IsDepthUnorm24Supported() const {
     return depth_unorm24_vulkan_format_supported();
@@ -2015,10 +2025,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // bit-exact aliasing (index 5 = 0x800000).
   bool depth_unorm24_vulkan_format_supported_ = false;
   bool depth_unorm24_bit_exact_aliasing_supported_ = false;
-  bool depth_unorm24_aliasing_detected_ = false;
-  bool depth_unorm24_aliasing_warned_ = false;
-  bool depth_unorm24_d24s8_format_locked_ = false;
-  bool depth_unorm24_d24s8_locked_value_ = false;
+  std::atomic<bool> depth_unorm24_aliasing_detected_{false};
+  std::atomic<bool> depth_unorm24_aliasing_warned_{false};
+  D24S8FormatLatch depth_unorm24_d24s8_format_latch_;
   bool depth_float24_round_ = false;
   bool depth_float24_convert_in_pixel_shader_ = false;
 
