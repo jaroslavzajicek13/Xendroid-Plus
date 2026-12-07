@@ -23,6 +23,9 @@ object PatchCatalog {
     fun enabledKeys(text: String): Set<String> =
         keyed(entriesOf(text).orEmpty()).filter { it.second.isEnabled }.mapTo(LinkedHashSet()) { it.first }
 
+    /** Keys of every patch in [text], on or off. */
+    fun keys(text: String): Set<String> = keyed(entriesOf(text).orEmpty()).mapTo(LinkedHashSet()) { it.first }
+
     /** [text] with every patch switched off. */
     fun allOff(text: String): String =
         entriesOf(text).orEmpty().fold(text) { current, entry -> PatchTomlEditor.setEnabled(current, entry.index, false) }

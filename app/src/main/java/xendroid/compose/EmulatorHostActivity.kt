@@ -821,6 +821,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             keyMap =
                 withContext(Dispatchers.IO) {
                     EmulatorRuntime.ensureLoaded()
+                    // A game opened straight from a shortcut or a frontend, before the library
+                    // ever ran, had no profile: Forza Horizon stops at "No Gamer Profiles".
+                    runCatching { xendroid.compose.core.ProfileBootstrap.ensureDefaultProfile(applicationContext) }
 
                     store.androidToGameKey.firstOrNull()
                         ?: GameButtons.DEFAULT_LOOKUP
@@ -973,6 +976,31 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 recordEvent("boot guard", notice, flush = true)
             }
 
+            // Prevent unbounded shader/pipeline cache growth across many titles (4 GiB LRU cap;
+            // never touches guest cache0/cache1/vfs_cache partitions or saves). Guard D2: refresh
+            // the launching title's shader cache mtime and pass its titleId as keepTitleId so a
+            // warm cache is never evicted during launch.
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val configuredCache = ConfigStore(applicationContext).openLiveSnapshot().let { handle ->
+                        try { handle.getString("Storage", "cache_root") } finally { handle.closeDiscard() }
+                    }
+                    val cacheRoot = xendroid.compose.core.ShaderCaches.cacheRoot(
+                        java.io.File(Utils.get_storage_root_path()),
+                        configuredCache,
+                    )
+                    val launchTitleId = bootGuardTitleId
+                    xendroid.compose.core.ShaderCaches.touchTitle(cacheRoot, launchTitleId)
+                    val trimmed = xendroid.compose.core.ShaderCaches.trimToBudget(
+                        cacheRoot,
+                        keepTitleId = launchTitleId,
+                    )
+                    if (trimmed.files > 0) {
+                        Log.i(TAG, "Trimmed ${trimmed.files} old shader cache files (${trimmed.bytes / (1024 * 1024)} MB)")
+                    }
+                }.onFailure { Log.w(TAG, "Trimming shader cache failed", it) }
+            }
+
             prepareNativeRealPath(gameUri)
 
             // Re-apply the saved display setting immediately before the
@@ -981,6 +1009,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 persistFullscreenStretchConfig(
                     fullscreenStretchEnabled.value
                 )
+            }
+            // The core reads game patches only from disk: the catalog files that switch a
+            // patch on by default are copied there (a copy the user changed is kept).
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    xendroid.compose.patches.PatchStore(
+                        xendroid.compose.patches.AssetPatchAssets(applicationContext),
+                        xendroid.compose.patches.PatchPaths.patchesDir(),
+                    ).prepareForLaunch()
+                }.onFailure { Log.w(TAG, "Preparing game patches failed", it) }
             }
 
             if (bootCancelled) {

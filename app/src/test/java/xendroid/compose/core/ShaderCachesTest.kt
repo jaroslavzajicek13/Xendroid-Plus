@@ -54,4 +54,55 @@ class ShaderCachesTest {
     fun aTitleIdThatCouldEscapeIsRefused() {
         ShaderCaches.files(folder.root, "../../x")
     }
+
+    @Test fun trimToBudgetEvictsOldestTitlesAndKeepsActiveAndPartitions() {
+        val cache = folder.newFolder("cache_trim")
+        val old1 = file(cache, "shaders/local/11111111.vk.bin", 400).apply { setLastModified(1_000L) }
+        val old2 = file(cache, "shaders/shareable/11111111.xsh", 100).apply { setLastModified(1_000L) }
+        val active = file(cache, "shaders/local/22222222.vk.bin", 400).apply { setLastModified(500L) }
+        val recent = file(cache, "shaders/local/33333333.vk.bin", 300).apply { setLastModified(3_000L) }
+        val guestPartition = file(cache, "cache0/11111111/data.bin", 500)
+        val vfsCachePartition = file(cache, "vfs_cache/11111111/cache0/data.bin", 500)
+
+        // Total shader cache = 1200 bytes; budget = 800 bytes -> must evict 11111111 (500 bytes),
+        // keeping 22222222 (active keepTitleId even though oldest) and 33333333 (recent).
+        val trimmed = ShaderCaches.trimToBudget(cache, budgetBytes = 800L, keepTitleId = "22222222")
+        assertEquals(ShaderCaches.Cleared(files = 2, bytes = 500, failed = 0), trimmed)
+        assertFalse(old1.exists())
+        assertFalse(old2.exists())
+        assertTrue(active.exists())
+        assertTrue(recent.exists())
+        assertTrue(guestPartition.exists())
+        assertTrue(vfsCachePartition.exists())
+
+        // Already under budget -> no-op.
+        assertEquals(ShaderCaches.Cleared(0, 0, 0), ShaderCaches.trimToBudget(cache, budgetBytes = 800L, keepTitleId = "22222222"))
+    }
+
+    @Test fun touchTitleRefreshesMtimeSoWarmTitleSurvivesLaterTrim() {
+        val cache = folder.newFolder("cache_touch")
+        val warm1 = file(cache, "shaders/local/AAAAAAAA.vk.bin", 300).apply { setLastModified(1_000L) }
+        val warm2 = file(cache, "shaders/shareable/AAAAAAAA.xsh", 100).apply { setLastModified(1_000L) }
+        val colder = file(cache, "shaders/local/BBBBBBBB.vk.bin", 400).apply { setLastModified(2_000L) }
+        val launching = file(cache, "shaders/local/CCCCCCCC.vk.bin", 400).apply { setLastModified(3_000L) }
+
+        // Guard D2: launching AAAAAAAA refreshes its mtime (even though it only reads shaders),
+        // making it more recent than BBBBBBBB.
+        assertEquals(2, ShaderCaches.touchTitle(cache, "aaaaaaaa", nowMs = 5_000L))
+        assertEquals(5_000L, warm1.lastModified())
+        assertEquals(5_000L, warm2.lastModified())
+
+        // Later launch of CCCCCCCC with budget = 800 bytes (total = 1200) must evict BBBBBBBB
+        // (mtime 2_000) instead of the warm AAAAAAAA (mtime 5_000).
+        val trimmed = ShaderCaches.trimToBudget(cache, budgetBytes = 800L, keepTitleId = "CCCCCCCC")
+        assertEquals(ShaderCaches.Cleared(files = 1, bytes = 400, failed = 0), trimmed)
+        assertFalse(colder.exists())
+        assertTrue(warm1.exists())
+        assertTrue(warm2.exists())
+        assertTrue(launching.exists())
+
+        // Null / malformed / traversal title IDs are ignored safely.
+        assertEquals(0, ShaderCaches.touchTitle(cache, null, nowMs = 6_000L))
+        assertEquals(0, ShaderCaches.touchTitle(cache, "../../etc", nowMs = 6_000L))
+    }
 }

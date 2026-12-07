@@ -5,9 +5,10 @@ import xendroid.compose.archive.ArchiveFiles
 
 /**
  * Reads effective patch state and writes per-patch toggles. Effective state = the on-disk file
- * in [patchesDir] if present, else the bundled asset (which ships all-disabled). A toggle copies
- * the asset to disk on first edit, then flips one `is_enabled` line; the emulator reads
- * [patchesDir] on the next launch.
+ * in [patchesDir] if present, else the bundled asset. A toggle copies the asset to disk on first
+ * edit, then flips one `is_enabled` line. The emulator reads only [patchesDir], so before each
+ * launch [prepareForLaunch] also copies every catalog file that switches a patch on by default
+ * (most ship all-disabled) and has no copy yet.
  *
  * L10: every write is atomic (a killed process never leaves a half-written file the emulator
  * would fail to parse), and an on-disk copy follows the catalog of newer app versions instead
@@ -18,6 +19,10 @@ import xendroid.compose.archive.ArchiveFiles
  *    the same patches on (matched by name; see [PatchCatalog]).
  *  - Changed by hand (or toggled by a version that kept no base): the update waits for the
  *    user, with a preview; "keep mine" stops asking until the catalog changes again.
+ *  - Not changed at all (the same text as its base, like a default copy): it becomes the new
+ *    catalog as it is, default switches included.
+ * A patch the new catalog adds keeps the catalog's switch; the user's choices only cover the
+ * patches the copy already had.
  */
 class PatchStore(
     private val assets: PatchAssets,
@@ -88,6 +93,28 @@ class PatchStore(
             .count { f -> runCatching { val before = f.readText(); sync(f.name) != before }.getOrDefault(false) }
     }
 
+    /**
+     * Run before every launch: copies each catalog file that switches a patch on by default and
+     * has no copy yet (with its base, so it follows later catalogs like a toggled copy), then
+     * brings every copy to the catalog ([syncAll]). A copy the user already has wins: a default
+     * switched off stays off. Returns how many files were copied.
+     */
+    fun prepareForLaunch(): Int {
+        var copied = 0
+        for (name in assets.list()) {
+            if (file(name).exists()) continue
+            val catalog = runCatching { assets.read(name) }.getOrNull() ?: continue
+            // Cheap text check first: almost every catalog file has every patch off.
+            if (!DEFAULT_ON.containsMatchIn(catalog) || PatchCatalog.enabledKeys(catalog).isEmpty()) continue
+            patchesDir.mkdirs()
+            ArchiveFiles.atomicText(base(name), catalog)       // base first: a kill leaves no orphan copy
+            ArchiveFiles.atomicText(file(name), catalog)
+            copied++
+        }
+        syncAll()
+        return copied
+    }
+
     /** Toggle a single `[[patch]]` entry by its 0-based ordinal. */
     fun setEnabled(fileName: String, patchIndex: Int, enabled: Boolean) {
         patchesDir.mkdirs()
@@ -128,6 +155,7 @@ class PatchStore(
         /** Marks the user's own files; the bundled catalog never uses it. */
         const val MINE = " - mine - "
         const val MAX_USER_PATCH_CHARS = 1024 * 1024
+        val DEFAULT_ON = Regex("""(?m)^\s*is_enabled\s*=\s*true\b""")
     }
 
     private fun file(name: String) = File(patchesDir, name)
@@ -142,6 +170,12 @@ class PatchStore(
         val current = onDisk.readText()
         val baseText = base(name).takeIf { it.isFile }?.readText()
         if (baseText == catalog) return current
+        if (current == baseText) {
+            // Never changed (a default copy, or switches put back): it is the catalog.
+            ArchiveFiles.atomicText(file(name), catalog)
+            ArchiveFiles.atomicText(base(name), catalog)
+            return catalog
+        }
         if (PatchCatalog.onlySwitchesDiffer(current, catalog)) {
             // Already the current catalog with switches (an older copy without base, or a write
             // interrupted before the base): only the base is missing.
@@ -154,11 +188,18 @@ class PatchStore(
 
     /** Old copy first, then the new file, then its base: a kill in between is settled by [sync]. */
     private fun apply(name: String, current: String, catalog: String): String {
-        val rebased = PatchCatalog.rebase(catalog, PatchCatalog.enabledKeys(current)).text
+        val rebased = PatchCatalog.rebase(catalog, carried(name, current, catalog)).text
         ArchiveFiles.atomicText(prev(name), current)
         ArchiveFiles.atomicText(file(name), rebased)
         ArchiveFiles.atomicText(base(name), catalog)
         return rebased
+    }
+
+    /** The patches on after moving [current] to [catalog]: the user's, plus the catalog's
+     *  defaults for patches the copy did not have (its base tells which ones are new). */
+    private fun carried(name: String, current: String, catalog: String): Set<String> {
+        val known = PatchCatalog.keys(base(name).takeIf { it.isFile }?.readText() ?: current)
+        return PatchCatalog.enabledKeys(current) + PatchCatalog.enabledKeys(catalog).filter { it !in known }
     }
 
     private fun updateOf(name: String, text: String): PatchUpdate? {
@@ -172,7 +213,7 @@ class PatchStore(
         }
         val baseText = base(name).takeIf { it.isFile }?.readText()
         if (baseText == catalog || PatchCatalog.onlySwitchesDiffer(text, catalog)) return null
-        val preview = PatchCatalog.rebase(catalog, PatchCatalog.enabledKeys(text))
+        val preview = PatchCatalog.rebase(catalog, carried(name, text, catalog))
         return PatchUpdate(pending = true, keptOn = preview.keptOn, dropped = preview.dropped, canUndo = false)
     }
 }
