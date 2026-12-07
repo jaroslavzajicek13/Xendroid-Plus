@@ -1,7 +1,9 @@
 package xendroid.compose.ui
 
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -114,7 +116,8 @@ fun AppNavHost(container: AppContainer) {
         object : XdNavigator {
             /** A top-level area: one entry above the library, never a stack of them. */
             private fun top(route: String) {
-                if (nav.currentDestination?.route == route) return
+                val currentBase = nav.currentDestination?.route?.substringBefore('?')
+                if (currentBase == route.substringBefore('?')) return
                 nav.navigate(route) {
                     popUpTo(Routes.LIBRARY) { saveState = true }
                     launchSingleTop = true
@@ -145,7 +148,19 @@ fun AppNavHost(container: AppContainer) {
                 if (mode == InputMode.CONTROLLER) InputModePref.TOUCH else InputModePref.CONTROLLER)
         }
     }
-    ProvideXdNavigation(navigator, remember { xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(context) }) {
+    var swapConfirm by remember { mutableStateOf(xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(context)) }
+    DisposableEffect(context) {
+        val prefs = xendroid.compose.gamepad.MenuButtonPrefs.prefs(context)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == xendroid.compose.gamepad.MenuButtonPrefs.KEY_SWAP) {
+                swapConfirm = xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(context)
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        swapConfirm = xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(context)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    ProvideXdNavigation(navigator, swapConfirm) {
     // Round 2: back from a session, what it suggests changing (when there is something).
     xendroid.compose.ui.advice.SessionAdviceHost { titleId, path ->
         val games = runCatching { container.repository.cachedGames() }.getOrDefault(emptyList())
