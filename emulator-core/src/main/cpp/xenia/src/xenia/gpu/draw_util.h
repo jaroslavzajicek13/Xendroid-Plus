@@ -123,6 +123,10 @@ bool IsRasterizationPotentiallyDone(const RegisterFile& regs,
 // calculations related to host MSAA, in 1/16th of a pixel.
 extern const int8_t kD3D10StandardSamplePositions2x[2][2];
 extern const int8_t kD3D10StandardSamplePositions4x[4][2];
+// Xenos hardware sample positions (in 1/16th of a pixel from pixel center,
+// guest sample order) used with VK_EXT_sample_locations (BUG-21 / #1271).
+extern const int8_t kXenosSamplePositions2x[2][2];
+extern const int8_t kXenosSamplePositions4x[4][2];
 
 reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs);
 
@@ -249,7 +253,8 @@ struct HostDepthPolygonOffset {
 bool GetHostDepthPolygonOffsetIfNeeded(
     const RegisterFile& regs, bool primitive_polygonal,
     reg::RB_DEPTHCONTROL normalized_depth_control,
-    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out);
+    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out,
+    bool force_unorm_fallback = false);
 
 // For hosts not supporting separate front and back polygon offsets, returns the
 // polygon offset for the face which likely needs the offset the most (and that

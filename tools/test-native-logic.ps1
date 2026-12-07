@@ -250,6 +250,17 @@ if (Test-Path $WaveDD24Src) {
   $Passed++
 }
 
+# v0.5.1 Wave D (BUG-21 VK_EXT_sample_locations & depth_bias auto-fallback).
+$WaveDSlSrc = Join-Path $TestDir "v051_wave_d_sample_locations_test.cc"
+if (Test-Path $WaveDSlSrc) {
+  $WaveDSlExe = Join-Path $BuildDir "v051_wave_d_sample_locations_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDSlSrc -o $WaveDSlExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_sample_locations_test" }
+  & $WaveDSlExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_sample_locations_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"

@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
+#include "xenia/gpu/vulkan/sample_locations_logic.h"
 
 #include <algorithm>
 #include <cctype>
@@ -3654,6 +3655,58 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     // Direct3D, it's completely ignored in this case).
     multisample_state.pSampleMask = &sample_mask;
   }
+  // BUG-21 (#1271): Static Xenos MSAA 2x/4x hardware sample locations via
+  // VK_EXT_sample_locations. Gated on variableSampleLocations == VK_TRUE so
+  // internal pipelines (in-pass resolve, clears, transfers with
+  // sampleLocationsEnable = VK_FALSE) safely share dynamic rendering passes.
+  VkPipelineSampleLocationsStateCreateInfoEXT sample_locations_state = {};
+  VkSampleLocationEXT xenos_sample_locations_vk[4] = {};
+  uint8_t sample_locations_enabled = 0;
+  {
+    const auto& dev_props = vulkan_device->properties();
+    sample_locations::SampleLocationsCapabilities sl_caps{};
+    sl_caps.extension_enabled =
+        vulkan_device->extensions().ext_EXT_sample_locations;
+    sl_caps.variable_sample_locations = dev_props.variableSampleLocations;
+    sl_caps.sample_location_sample_counts =
+        uint32_t(dev_props.sampleLocationSampleCounts);
+    sl_caps.max_grid_width = dev_props.maxSampleLocationGridSize.width;
+    sl_caps.max_grid_height = dev_props.maxSampleLocationGridSize.height;
+    sl_caps.coordinate_range_min = dev_props.sampleLocationCoordinateRange[0];
+    sl_caps.coordinate_range_max = dev_props.sampleLocationCoordinateRange[1];
+    sl_caps.sub_pixel_bits = dev_props.sampleLocationSubPixelBits;
+    if (sample_locations::CanUseCustomSampleLocationsForSamples(
+            sl_caps, msaa_cfg.rasterization_samples,
+            edram_fragment_shader_interlock,
+            render_target_cache_.msaa_single_sample_rasterization())) {
+      sample_locations::SampleLocation2D mapped[4] = {};
+      const uint32_t mapped_count =
+          sample_locations::BuildXenosHostSampleLocations(
+              msaa_cfg.rasterization_samples, msaa_cfg.use_sample_mask,
+              sl_caps.coordinate_range_min, sl_caps.coordinate_range_max,
+              mapped);
+      if (mapped_count == msaa_cfg.rasterization_samples) {
+        for (uint32_t i = 0; i < mapped_count; ++i) {
+          xenos_sample_locations_vk[i] = {mapped[i].x, mapped[i].y};
+        }
+        sample_locations_state.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+        sample_locations_state.sampleLocationsEnable = VK_TRUE;
+        sample_locations_state.sampleLocationsInfo.sType =
+            VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+        sample_locations_state.sampleLocationsInfo.sampleLocationsPerPixel =
+            multisample_state.rasterizationSamples;
+        sample_locations_state.sampleLocationsInfo.sampleLocationGridSize = {1,
+                                                                             1};
+        sample_locations_state.sampleLocationsInfo.sampleLocationsCount =
+            mapped_count;
+        sample_locations_state.sampleLocationsInfo.pSampleLocations =
+            xenos_sample_locations_vk;
+        multisample_state.pNext = &sample_locations_state;
+        sample_locations_enabled = 1;
+      }
+    }
+  }
   // Only with the option on: otherwise the pixel shaders emulate it, and a
   // stored description with the bit must not add the host's on top.
   multisample_state.alphaToCoverageEnable =
@@ -4170,6 +4223,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &description.render_pass_key,
                        sizeof(description.render_pass_key));
     const uint64_t fs_key = XXH3_64bits_digest(&hstate);
@@ -4210,6 +4265,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, &multisample_state.alphaToCoverageEnable,
                        sizeof(multisample_state.alphaToCoverageEnable));
     XXH3_64bits_update(&hstate, &sample_mask, sizeof(sample_mask));
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     const uint64_t fo_key = XXH3_64bits_digest(&hstate);
     VkGraphicsPipelineCreateInfo fo_ci = {};
     fo_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;

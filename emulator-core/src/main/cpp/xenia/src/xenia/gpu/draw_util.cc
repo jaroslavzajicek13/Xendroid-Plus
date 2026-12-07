@@ -153,10 +153,10 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
 bool GetHostDepthPolygonOffsetIfNeeded(
     const RegisterFile& regs, bool primitive_polygonal,
     reg::RB_DEPTHCONTROL normalized_depth_control,
-    uint32_t normalized_color_mask,
-    HostDepthPolygonOffset& polygon_offset_out) {
+    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out,
+    bool force_unorm_fallback) {
   polygon_offset_out = {};
-  if (!cvars::depth_bias_shader_offset) {
+  if (!cvars::depth_bias_shader_offset && !force_unorm_fallback) {
     return false;
   }
 
@@ -205,6 +205,9 @@ bool GetHostDepthPolygonOffsetIfNeeded(
 constexpr int8_t kD3D10StandardSamplePositions2x[2][2] = {{4, 4}, {-4, -4}};
 constexpr int8_t kD3D10StandardSamplePositions4x[4][2] = {
     {-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
+constexpr int8_t kXenosSamplePositions2x[2][2] = {{0, -4}, {0, 4}};
+constexpr int8_t kXenosSamplePositions4x[4][2] = {
+    {-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
 
 void GetPreferredFacePolygonOffset(const RegisterFile& regs,
                                    bool primitive_polygonal, float& scale_out,

@@ -954,6 +954,27 @@ void DeferredCommandBuffer::ExecuteStream(
         }
       } break;
 
+      case Command::kVkSetSampleLocationsEnableEXT: {
+        auto& args = *reinterpret_cast<const ArgsVkSetBool*>(stream);
+        if (dfn.vkCmdSetSampleLocationsEnableEXT) {
+          dfn.vkCmdSetSampleLocationsEnableEXT(command_buffer, args.value);
+        }
+      } break;
+
+      case Command::kVkSetSampleLocationsEXT: {
+        auto& args =
+            *reinterpret_cast<const ArgsVkSetSampleLocationsEXT*>(stream);
+        if (dfn.vkCmdSetSampleLocationsEXT) {
+          VkSampleLocationsInfoEXT info = {};
+          info.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+          info.sampleLocationsPerPixel = args.samples_per_pixel;
+          info.sampleLocationGridSize = {1, 1};
+          info.sampleLocationsCount = args.sample_count;
+          info.pSampleLocations = args.locations;
+          dfn.vkCmdSetSampleLocationsEXT(command_buffer, &info);
+        }
+      } break;
+
       default:
         assert_unhandled_case(header.command);
         break;
@@ -1205,6 +1226,8 @@ void DeferredCommandBuffer::CountReplayedCommand(uint32_t command,
     case Command::kVkPushDescriptorSetKHR:
     case Command::kVkBindDescriptorBuffersEXT:
     case Command::kVkSetDescriptorBufferOffsetsEXT:
+    case Command::kVkSetSampleLocationsEnableEXT:
+    case Command::kVkSetSampleLocationsEXT:
       break;
     default:
       return;
@@ -1254,7 +1277,8 @@ const char* DeferredCommandBuffer::GetReplayStatCommandName(size_t index) {
       "SetAlphaToCoverageEnableEXT", "SetAlphaToOneEnableEXT",
       "SetLogicOpEnableEXT", "SetDepthBoundsTestEnable",
       "PushDescriptorSetKHR", "BindDescriptorBuffersEXT",
-      "SetDescriptorBufferOffsetsEXT",
+      "SetDescriptorBufferOffsetsEXT", "SetSampleLocationsEnableEXT",
+      "SetSampleLocationsEXT",
   };
   static_assert(xe::countof(kNames) == kReplayStatCommandCount);
   return index < kReplayStatCommandCount ? kNames[index] : "?";

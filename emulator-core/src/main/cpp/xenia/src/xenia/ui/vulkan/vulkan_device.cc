@@ -570,6 +570,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
           EXT_shader_demote_to_helper_invocation, 1, 3)
       // #284. Exact float24 constant depth bias units.
       XE_UI_VULKAN_STRUCT_EXTENSION(EXT_depth_bias_control)
+      // #144. Xenos MSAA 2x/4x hardware sample locations (BUG-21 / #1271).
+      // Requires Vulkan 1.1+ vkGetPhysicalDeviceProperties2 to validate
+      // VkPhysicalDeviceSampleLocationsPropertiesEXT before enabling.
+      if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+        XE_UI_VULKAN_STRUCT_EXTENSION(EXT_sample_locations)
+      }
       // #291 + #321. Graphics pipeline libraries for fast partial linking.
       XE_UI_VULKAN_STRUCT_EXTENSION(KHR_pipeline_library)
       XE_UI_VULKAN_STRUCT_EXTENSION(EXT_graphics_pipeline_library)
@@ -950,6 +956,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       VkPhysicalDeviceDepthBiasControlFeaturesEXT,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT>
       features_EXT_depth_bias_control;
+  VkPhysicalDeviceSampleLocationsPropertiesEXT properties_EXT_sample_locations =
+      {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT};
   VulkanFeatures<VkPhysicalDeviceShaderObjectFeaturesEXT,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT>
       features_EXT_shader_object;
@@ -1164,6 +1172,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       features_EXT_depth_bias_control.Link(supported_features_2,
                                            device_create_info);
     }
+    if (device->extensions_.ext_EXT_sample_locations) {
+      properties_EXT_sample_locations.pNext = properties_2.pNext;
+      properties_2.pNext = &properties_EXT_sample_locations;
+    }
     if (device->extensions_.ext_EXT_shader_object) {
       features_EXT_shader_object.Link(supported_features_2, device_create_info);
     }
@@ -1215,6 +1227,58 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #endif
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
+    if (device->extensions_.ext_EXT_sample_locations) {
+      const auto& sl = properties_EXT_sample_locations;
+      device->properties_.sampleLocationSampleCounts =
+          sl.sampleLocationSampleCounts;
+      device->properties_.maxSampleLocationGridSize =
+          sl.maxSampleLocationGridSize;
+      device->properties_.sampleLocationCoordinateRange[0] =
+          sl.sampleLocationCoordinateRange[0];
+      device->properties_.sampleLocationCoordinateRange[1] =
+          sl.sampleLocationCoordinateRange[1];
+      device->properties_.sampleLocationSubPixelBits =
+          sl.sampleLocationSubPixelBits;
+      device->properties_.variableSampleLocations =
+          sl.variableSampleLocations != VK_FALSE;
+      const bool usable =
+          device->properties_.variableSampleLocations &&
+          (sl.sampleLocationSampleCounts &
+           (VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT)) != 0 &&
+          sl.maxSampleLocationGridSize.width >= 1 &&
+          sl.maxSampleLocationGridSize.height >= 1 &&
+          sl.sampleLocationSubPixelBits >= 2 &&
+          sl.sampleLocationCoordinateRange[0] <=
+              sl.sampleLocationCoordinateRange[1] &&
+          sl.sampleLocationCoordinateRange[0] <= 0.25f &&
+          sl.sampleLocationCoordinateRange[1] >= 0.75f;
+      if (usable) {
+        XELOGI(
+            "Vulkan sample locations (VK_EXT_sample_locations): counts=0x{:X} "
+            "maxGrid={}x{} range=[{:.4f}, {:.4f}] subPixelBits={} variable=true",
+            uint32_t(sl.sampleLocationSampleCounts),
+            sl.maxSampleLocationGridSize.width,
+            sl.maxSampleLocationGridSize.height,
+            sl.sampleLocationCoordinateRange[0],
+            sl.sampleLocationCoordinateRange[1],
+            sl.sampleLocationSubPixelBits);
+      } else {
+        XELOGI(
+            "Vulkan sample locations (VK_EXT_sample_locations) pruned: "
+            "counts=0x{:X} maxGrid={}x{} range=[{:.4f}, {:.4f}] "
+            "subPixelBits={} variable={}",
+            uint32_t(sl.sampleLocationSampleCounts),
+            sl.maxSampleLocationGridSize.width,
+            sl.maxSampleLocationGridSize.height,
+            sl.sampleLocationCoordinateRange[0],
+            sl.sampleLocationCoordinateRange[1], sl.sampleLocationSubPixelBits,
+            device->properties_.variableSampleLocations);
+        device->extensions_.ext_EXT_sample_locations = false;
+        device->properties_.variableSampleLocations = false;
+        device->properties_.sampleLocationSampleCounts = 0;
+        erase_enabled_extension(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+      }
+    }
     if (device->extensions_.ext_KHR_fragment_shading_rate) {
       // Only the rate of the pipeline - not per primitive or from an
       // attachment.
@@ -2641,6 +2705,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
   }
 
+  // Optional VK_EXT_sample_locations (#144, BUG-21 / #1271).
+  if (device->extensions_.ext_EXT_sample_locations) {
+    dfn.vkCmdSetSampleLocationsEXT = PFN_vkCmdSetSampleLocationsEXT(
+        ifn.vkGetDeviceProcAddr(device->device_, "vkCmdSetSampleLocationsEXT"));
+    if (!dfn.vkCmdSetSampleLocationsEXT) {
+      device->extensions_.ext_EXT_sample_locations = false;
+      device->properties_.variableSampleLocations = false;
+      device->properties_.sampleLocationSampleCounts = 0;
+    }
+  }
+
   // Optional VK_KHR_push_descriptor (#81) entry point (non-fatal).
   if (device->extensions_.ext_KHR_push_descriptor) {
     bool push_descriptor_loaded = true;
@@ -2744,6 +2819,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     dfn.vkCmdSetDepthBoundsTestEnable = PFN_vkCmdSetDepthBoundsTestEnable(
         load_proc("vkCmdSetDepthBoundsTestEnable",
                   "vkCmdSetDepthBoundsTestEnableEXT"));
+    if (device->extensions_.ext_EXT_sample_locations) {
+      dfn.vkCmdSetSampleLocationsEnableEXT =
+          PFN_vkCmdSetSampleLocationsEnableEXT(
+              load_proc("vkCmdSetSampleLocationsEnableEXT", nullptr));
+    }
     // Ensure EDS1/2/3 setters required while binding VkShaderEXT are populated
     // even if VK_EXT_extended_dynamic_state3 itself was not advertised.
     if (!dfn.vkCmdSetDepthClampEnableEXT) {

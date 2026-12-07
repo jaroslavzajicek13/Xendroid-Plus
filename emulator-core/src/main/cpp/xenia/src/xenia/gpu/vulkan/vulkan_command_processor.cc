@@ -12,6 +12,7 @@
 #include <set>
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/sample_locations_logic.h"
 
 #include "../../../../../xe_live_bench_logic.h"
 
@@ -8464,13 +8465,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         return true;
       }
     }
-    apply_host_depth_polygon_offset =
-        pixel_shader && !pixel_shader->writes_depth() &&
-        render_target_cache_->GetPath() ==
-            RenderTargetCache::Path::kHostRenderTargets &&
-        draw_util::GetHostDepthPolygonOffsetIfNeeded(
-            regs, primitive_polygonal, normalized_depth_control,
-            normalized_color_mask, host_depth_polygon_offset);
+    {
+      const bool is_host_rt_path =
+          render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kHostRenderTargets;
+      const bool depth_host_is_unorm24 =
+          is_host_rt_path &&
+          render_target_cache_->GetDepthVulkanFormat(
+              regs.Get<reg::RB_DEPTH_INFO>().depth_format) ==
+              VK_FORMAT_D24_UNORM_S8_UINT;
+      const bool force_depth_bias_unorm_fallback =
+          sample_locations::ShouldForceDepthBiasShaderOffsetFallback(
+              GetVulkanDevice()->properties().depthBiasControl,
+              depth_host_is_unorm24);
+      apply_host_depth_polygon_offset =
+          pixel_shader && !pixel_shader->writes_depth() && is_host_rt_path &&
+          draw_util::GetHostDepthPolygonOffsetIfNeeded(
+              regs, primitive_polygonal, normalized_depth_control,
+              normalized_color_mask, host_depth_polygon_offset,
+              force_depth_bias_unorm_fallback);
+    }
 
     // Shader modifications.
     vertex_shader_modification =
@@ -9300,6 +9314,49 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       deferred_command_buffer().CmdVkSetAlphaToOneEnableEXT(VK_FALSE);
       deferred_command_buffer().CmdVkSetLogicOpEnableEXT(VK_FALSE);
       deferred_command_buffer().CmdVkSetDepthBoundsTestEnable(VK_FALSE);
+      if (GetVulkanDevice()->extensions().ext_EXT_sample_locations) {
+        sample_locations::SampleLocationsCapabilities sl_caps{};
+        sl_caps.extension_enabled = true;
+        sl_caps.variable_sample_locations =
+            device_properties.variableSampleLocations;
+        sl_caps.sample_location_sample_counts =
+            uint32_t(device_properties.sampleLocationSampleCounts);
+        sl_caps.max_grid_width =
+            device_properties.maxSampleLocationGridSize.width;
+        sl_caps.max_grid_height =
+            device_properties.maxSampleLocationGridSize.height;
+        sl_caps.coordinate_range_min =
+            device_properties.sampleLocationCoordinateRange[0];
+        sl_caps.coordinate_range_max =
+            device_properties.sampleLocationCoordinateRange[1];
+        sl_caps.sub_pixel_bits = device_properties.sampleLocationSubPixelBits;
+        const bool is_fsi =
+            render_target_cache_->GetPath() ==
+            RenderTargetCache::Path::kPixelShaderInterlock;
+        const uint32_t ras_samples =
+            uint32_t(shader_object_config.rasterization_samples);
+        const bool emulated_2x =
+            (ras_samples == 4u && shader_object_config.sample_mask == 0b1001u);
+        if (sample_locations::CanUseCustomSampleLocationsForSamples(
+                sl_caps, ras_samples, is_fsi,
+                render_target_cache_->msaa_single_sample_rasterization())) {
+          sample_locations::SampleLocation2D mapped[4] = {};
+          const uint32_t mapped_count =
+              sample_locations::BuildXenosHostSampleLocations(
+                  ras_samples, emulated_2x, sl_caps.coordinate_range_min,
+                  sl_caps.coordinate_range_max, mapped);
+          VkSampleLocationEXT vk_locs[4] = {};
+          for (uint32_t i = 0; i < mapped_count; ++i) {
+            vk_locs[i] = {mapped[i].x, mapped[i].y};
+          }
+          deferred_command_buffer().CmdVkSetSampleLocationsEnableEXT(VK_TRUE);
+          deferred_command_buffer().CmdVkSetSampleLocationsEXT(
+              shader_object_config.rasterization_samples, mapped_count,
+              vk_locs);
+        } else {
+          deferred_command_buffer().CmdVkSetSampleLocationsEnableEXT(VK_FALSE);
+        }
+      }
       current_guest_graphics_pipeline_ = nullptr;
       current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
       current_guest_graphics_pipeline_replay_wait_ms_ = 0;

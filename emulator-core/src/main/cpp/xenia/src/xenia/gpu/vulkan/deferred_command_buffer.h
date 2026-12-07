@@ -861,6 +861,27 @@ class DeferredCommandBuffer {
     args.value = enable;
   }
 
+  void CmdVkSetSampleLocationsEnableEXT(VkBool32 enable) {
+    auto& args = *reinterpret_cast<ArgsVkSetBool*>(WriteCommand(
+        Command::kVkSetSampleLocationsEnableEXT, sizeof(ArgsVkSetBool)));
+    args.value = enable;
+  }
+
+  void CmdVkSetSampleLocationsEXT(VkSampleCountFlagBits samples_per_pixel,
+                                  uint32_t sample_count,
+                                  const VkSampleLocationEXT* locations) {
+    assert_true(sample_count <= 4);
+    auto& args = *reinterpret_cast<ArgsVkSetSampleLocationsEXT*>(WriteCommand(
+        Command::kVkSetSampleLocationsEXT,
+        sizeof(ArgsVkSetSampleLocationsEXT)));
+    args.samples_per_pixel = samples_per_pixel;
+    args.sample_count = sample_count;
+    for (uint32_t i = 0; i < 4; ++i) {
+      args.locations[i] =
+          (i < sample_count && locations) ? locations[i] : VkSampleLocationEXT{};
+    }
+  }
+
   // VK_KHR_push_descriptor: inline uniform-buffer descriptor push (avoids
   // descriptor set allocation + vkUpdateDescriptorSets for set 1 constants).
   void CmdVkPushDescriptorSetKHR(VkPipelineBindPoint pipeline_bind_point,
@@ -1012,6 +1033,8 @@ class DeferredCommandBuffer {
     kVkPushDescriptorSetKHR,
     kVkBindDescriptorBuffersEXT,
     kVkSetDescriptorBufferOffsetsEXT,
+    kVkSetSampleLocationsEnableEXT,
+    kVkSetSampleLocationsEXT,
     kCount,
   };
 
@@ -1401,6 +1424,12 @@ class DeferredCommandBuffer {
     static_assert(alignof(VkDeviceSize) <= alignof(uintmax_t));
   };
 
+  struct ArgsVkSetSampleLocationsEXT {
+    VkSampleCountFlagBits samples_per_pixel;
+    uint32_t sample_count;
+    VkSampleLocationEXT locations[4];
+  };
+
   void* WriteCommand(Command command, size_t arguments_size_bytes);
   void ExecuteStream(VkCommandBuffer command_buffer, const uintmax_t* stream,
                      size_t stream_remaining,
@@ -1424,7 +1453,7 @@ class DeferredCommandBuffer {
   // vulkan_replay_stats: what the replays sent to the driver, and how much of
   // it repeated the state already set in the same command buffer (the same
   // pipeline, descriptor sets, push constant bytes or dynamic state value).
-  static constexpr size_t kReplayStatCommandCount = 69;
+  static constexpr size_t kReplayStatCommandCount = 71;
   struct ReplayStats {
     uint64_t commands[kReplayStatCommandCount] = {};
     uint64_t redundant[kReplayStatCommandCount] = {};

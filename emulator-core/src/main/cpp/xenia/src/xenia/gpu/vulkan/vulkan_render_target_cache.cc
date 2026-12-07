@@ -41,6 +41,7 @@
 #include "xenia/gpu/texture_cache.h"
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/vulkan/d24s8_precision_probe.h"
+#include "xenia/gpu/vulkan/sample_locations_logic.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/rt_height_policy.h"
 #include "xenia/gpu/vulkan/spirv_single_sample_patch.h"
@@ -7353,6 +7354,28 @@ bool VulkanRenderTargetCache::CreateRenderTargetBackingResources(
     image_create_info.format = GetDepthVulkanFormat(key.GetDepthFormat());
     transfer_format = image_create_info.format;
     image_create_info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    // BUG-21: VUID safety for VK_EXT_sample_locations on MSAA depth images.
+    if (image_create_info.samples > VK_SAMPLE_COUNT_1_BIT) {
+      const auto& dev_props = vulkan_device->properties();
+      sample_locations::SampleLocationsCapabilities sl_caps{};
+      sl_caps.extension_enabled =
+          vulkan_device->extensions().ext_EXT_sample_locations;
+      sl_caps.variable_sample_locations = dev_props.variableSampleLocations;
+      sl_caps.sample_location_sample_counts =
+          uint32_t(dev_props.sampleLocationSampleCounts);
+      sl_caps.max_grid_width = dev_props.maxSampleLocationGridSize.width;
+      sl_caps.max_grid_height = dev_props.maxSampleLocationGridSize.height;
+      sl_caps.coordinate_range_min =
+          dev_props.sampleLocationCoordinateRange[0];
+      sl_caps.coordinate_range_max =
+          dev_props.sampleLocationCoordinateRange[1];
+      sl_caps.sub_pixel_bits = dev_props.sampleLocationSubPixelBits;
+      if (sample_locations::ShouldSetSampleLocationsCompatibleDepthFlag(
+              sl_caps, true, uint32_t(image_create_info.samples))) {
+        image_create_info.flags |=
+            VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+      }
+    }
   } else {
     xenos::ColorRenderTargetFormat color_format = key.GetColorFormat();
     image_create_info.format = GetColorVulkanFormat(color_format);
