@@ -1349,6 +1349,19 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   bool submission_open() const { return submission_open_; }
   bool in_render_pass() const { return in_render_pass_; }
+  // Checks whether the currently open render pass is the active guest dynamic
+  // rendering pass for `expected_framebuffer` (not a standalone transfer or
+  // resolve-clear pass, legacy VkRenderPass, mismatched framebuffer, or 1x1
+  // minimal rasterizer-discard pass).
+  resolve_opts::InPassRenderPassState GetInPassRenderPassState(
+      const VulkanRenderTargetCache::Framebuffer* expected_framebuffer) const {
+    return resolve_opts::EvaluateInPassActiveRenderPass(
+        in_render_pass_, current_render_pass_ == VK_NULL_HANDLE,
+        current_transfer_dest_view_ != VK_NULL_HANDLE,
+        expected_framebuffer != nullptr &&
+            current_framebuffer_ == expected_framebuffer,
+        current_render_pass_minimal_rasterizer_discard_);
+  }
   // GPU timing of work outside render passes and resolves
   // (log_gpu_frame_time_breakdown_passes), in the per-pass timestamp ring and
   // logged as VkMiscTime lines. A region must not begin a render pass;

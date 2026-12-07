@@ -454,6 +454,46 @@ constexpr MultisampleRasterizationConfig ResolveMultisampleRasterizationConfig(
   return cfg;
 }
 
+// Post-HW IP-gta4 fix: TryInPassResolveCopy reads from the active dynamic
+// rendering pass's color attachments using last_update_render_pass_key() and
+// last_update_accumulated_render_targets(). It is ONLY valid when the currently
+// open pass is that guest dynamic rendering pass — never inside a standalone
+// 1-attachment transfer/resolve-clear pass (left open by
+// PerformTransfersAndResolveClears() / FlushDeferredResolveClearForTarget()
+// after a prior resolve with color_clear_enable=1, e.g. GTA IV R13->R14 /
+// R18->R19 / R23->R24), a legacy VkRenderPass, a different framebuffer, or a
+// 1x1 minimal rasterizer-discard pass.
+enum class InPassRenderPassState {
+  kReady,
+  kNoPassOpen,
+  kNotDynamicRendering,
+  kTransferPassOpen,
+  kFramebufferMismatch,
+  kMinimalRasterizerDiscardPass,
+};
+
+constexpr InPassRenderPassState EvaluateInPassActiveRenderPass(
+    bool in_render_pass, bool is_dynamic_rendering_pass,
+    bool is_transfer_pass, bool framebuffer_matches_guest_pass,
+    bool is_minimal_rasterizer_discard_pass) {
+  if (!in_render_pass) {
+    return InPassRenderPassState::kNoPassOpen;
+  }
+  if (!is_dynamic_rendering_pass) {
+    return InPassRenderPassState::kNotDynamicRendering;
+  }
+  if (is_transfer_pass) {
+    return InPassRenderPassState::kTransferPassOpen;
+  }
+  if (!framebuffer_matches_guest_pass) {
+    return InPassRenderPassState::kFramebufferMismatch;
+  }
+  if (is_minimal_rasterizer_discard_pass) {
+    return InPassRenderPassState::kMinimalRasterizerDiscardPass;
+  }
+  return InPassRenderPassState::kReady;
+}
+
 }  // namespace resolve_opts
 }  // namespace vulkan
 }  // namespace gpu

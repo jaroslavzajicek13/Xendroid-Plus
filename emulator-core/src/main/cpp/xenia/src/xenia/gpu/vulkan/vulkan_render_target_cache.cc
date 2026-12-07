@@ -3176,8 +3176,20 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
       IsDrawResolutionScaled() || resolve_info.IsCopyingDepth()) {
     return false;
   }
-  if (!command_processor_.in_render_pass()) {
-    return reject("no pass open");
+  switch (command_processor_.GetInPassRenderPassState(
+      last_update_framebuffer())) {
+    case resolve_opts::InPassRenderPassState::kReady:
+      break;
+    case resolve_opts::InPassRenderPassState::kNoPassOpen:
+      return reject("no pass open");
+    case resolve_opts::InPassRenderPassState::kNotDynamicRendering:
+      return reject("not dynamic rendering pass");
+    case resolve_opts::InPassRenderPassState::kTransferPassOpen:
+      return reject("transfer pass open");
+    case resolve_opts::InPassRenderPassState::kFramebufferMismatch:
+      return reject("pass framebuffer mismatch");
+    case resolve_opts::InPassRenderPassState::kMinimalRasterizerDiscardPass:
+      return reject("minimal rasterizer discard pass");
   }
   const RenderPassKey render_pass_key = last_update_render_pass_key();
   const xenos::MsaaSamples resolve_msaa =
@@ -3396,7 +3408,9 @@ bool VulkanRenderTargetCache::TryInPassResolveCopy(
                                   resolve_info.copy_dest_extent_length)) {
     return reject("dest range not committed");
   }
-  if (!command_processor_.in_render_pass()) {
+  if (command_processor_.GetInPassRenderPassState(
+          last_update_framebuffer()) !=
+      resolve_opts::InPassRenderPassState::kReady) {
     return reject("pass ended by commit");
   }
 

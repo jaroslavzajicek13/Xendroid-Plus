@@ -549,8 +549,81 @@ void TestBug12SingleSampleMsaaRasterization() {
   }
 }
 
+void TestPostHwGta4ActiveGuestPassGuard() {
+  // Valid guest dynamic rendering pass (e.g. GTA IV D4190 -> R13 color1@1024,
+  // IP-ac1, IP-gow1): ready for in-pass resolve.
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/false,
+             /*framebuffer_matches_guest_pass=*/true,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kReady);
+
+  // Exact IP-gta4 crushed-blacks reproduction (R13 -> R14, R18 -> R19,
+  // R23 -> R24):
+  // 1) D4190 opens 4-attachment guest dynamic rendering pass (depth@0 +
+  //    color0@512 + color1@1024 + color2@1536) and samples 03F20000.
+  // 2) R13 (color1@1024 -> 042B8000, clrC=1) runs in-pass; its immediate clear
+  //    calls PerformTransfersAndResolveClears(), which ends D4190's pass (so
+  //    OnRenderPassEnded clears 03F20000's hazard!) and opens a 1-attachment
+  //    transfer pass for color1@1024 (current_transfer_dest_view_ != null,
+  //    current_framebuffer_ != last_update_framebuffer_), leaving
+  //    in_render_pass_ == true.
+  // 3) R14 (color2@1536 -> 03F20000) arrives immediately after R13 while UMA
+  //    readback skipped (unread) and MUST be rejected with kTransferPassOpen
+  //    instead of binding a 3-color-attachment pipeline (color_slot=2) inside
+  //    R13's 1-attachment transfer pass and zeroing GTA IV's color2 G-buffer!
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/true,
+             /*framebuffer_matches_guest_pass=*/false,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kTransferPassOpen);
+  // Even if framebuffer pointers happened to alias, transfer pass is rejected.
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/true,
+             /*framebuffer_matches_guest_pass=*/true,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kTransferPassOpen);
+
+  // Closed pass -> kNoPassOpen.
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/false, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/false,
+             /*framebuffer_matches_guest_pass=*/true,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kNoPassOpen);
+
+  // Legacy VkRenderPass (not dynamic rendering) -> kNotDynamicRendering.
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/false,
+             /*is_transfer_pass=*/false,
+             /*framebuffer_matches_guest_pass=*/true,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kNotDynamicRendering);
+
+  // Mismatched framebuffer -> kFramebufferMismatch.
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/false,
+             /*framebuffer_matches_guest_pass=*/false,
+             /*is_minimal_rasterizer_discard_pass=*/false) ==
+         InPassRenderPassState::kFramebufferMismatch);
+
+  // 1x1 minimal rasterizer-discard pass -> kMinimalRasterizerDiscardPass
+  // (preventing resolve draws from exceeding the 1x1 renderArea).
+  assert(EvaluateInPassActiveRenderPass(
+             /*in_render_pass=*/true, /*is_dynamic_rendering_pass=*/true,
+             /*is_transfer_pass=*/false,
+             /*framebuffer_matches_guest_pass=*/true,
+             /*is_minimal_rasterizer_discard_pass=*/true) ==
+         InPassRenderPassState::kMinimalRasterizerDiscardPass);
+}
+
 void TestSourceContracts(const std::string& cpp_root) {
   const std::string vk_dir = cpp_root + "/xenia/src/xenia/gpu/vulkan";
+  const std::string vcp_h = ReadFileText(vk_dir + "/vulkan_command_processor.h");
   const std::string vrtc_cc = ReadFileText(vk_dir + "/vulkan_render_target_cache.cc");
   const std::string vtc_h = ReadFileText(vk_dir + "/vulkan_texture_cache.h");
   const std::string vtc_cc = ReadFileText(vk_dir + "/vulkan_texture_cache.cc");
@@ -617,6 +690,22 @@ void TestSourceContracts(const std::string& cpp_root) {
   assert(second_msaa != std::string::npos);
   assert(vpc_cc.find("vk_pipeline_cache_name += \".msaa1x\";") !=
          std::string::npos);
+
+  // Post-HW IP-gta4 fix: TryInPassResolveCopy verifies the active guest
+  // dynamic rendering pass (not a standalone transfer/resolve-clear pass or
+  // minimal rasterizer-discard pass) both at entry and after RequestRange.
+  assert(vcp_h.find("EvaluateInPassActiveRenderPass(") != std::string::npos);
+  assert(vcp_h.find("current_transfer_dest_view_ != VK_NULL_HANDLE") !=
+         std::string::npos);
+  const size_t first_pass_check =
+      inpass_body.find("GetInPassRenderPassState(");
+  assert(first_pass_check != std::string::npos);
+  const size_t second_pass_check = inpass_body.find(
+      "GetInPassRenderPassState(", first_pass_check + 1);
+  assert(second_pass_check != std::string::npos);
+  assert(inpass_body.find("kTransferPassOpen") != std::string::npos);
+  assert(inpass_body.find("command_processor_.in_render_pass()") ==
+         std::string::npos);
 }
 
 }  // namespace
@@ -627,6 +716,7 @@ int main(int argc, char** argv) {
   TestBug03ResolveDestsCoverSurface();
   TestBug04StrictPitchFormatEndianMatching();
   TestBug12SingleSampleMsaaRasterization();
+  TestPostHwGta4ActiveGuestPassGuard();
   if (argc >= 2) {
     TestSourceContracts(argv[1]);
   }
