@@ -286,6 +286,22 @@ class InterruptibleIdleWaiter {
 
 #include "xenia/kernel/guest_scheduler_wave_c_logic.h"
 
+// #187: Returns the target dispatch CPU for a fiber during migration or
+// wake/repoll. While host_cpu_pin_depth > 0, the fiber stays pinned on
+// current_cpu so its host TLS pointer (tpidr_el0) cannot change across a
+// blocking call.
+inline constexpr int SelectPinnedTargetCpu(uint32_t host_cpu_pin_depth,
+                                           int current_cpu,
+                                           int affinity_cpu) noexcept {
+  return (host_cpu_pin_depth > 0 && current_cpu >= 0) ? current_cpu
+                                                      : affinity_cpu;
+}
+
+inline constexpr bool ShouldDeferCpuMigration(
+    uint32_t host_cpu_pin_depth) noexcept {
+  return host_cpu_pin_depth > 0;
+}
+
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 // Cooperative, in-kernel scheduler for guest threads.
@@ -340,6 +356,12 @@ class GuestScheduler {
   // dispatch loop only does once the old CPU dequeues it.
   void MigrateForAffinity(XThread* thread);
 
+  // Pins/unpins a fiber to its current dispatch CPU across blocking/wait
+  // scopes (#187). On unpin to depth 0, schedules or performs pending migration
+  // if guest affinity moved while pinned.
+  void PushHostCpuPin(XThread* thread);
+  void PopHostCpuPin(XThread* thread);
+
   // Yields from a spin loop. On a fiber this hands the dispatch thread to the
   // next ready fiber, since a co-resident holder can only run if we yield.
   // Off the fiber path it yields (or briefly sleeps) the host thread.
@@ -387,7 +409,7 @@ class GuestScheduler {
 
   // True inside a call posted by PostHostCall, so on a shared I/O worker
   // rather than a guest thread.
-  static bool CurrentThreadIsBlockingCallWorker();
+  XE_NOINLINE static bool CurrentThreadIsBlockingCallWorker();
 
   // Dispatch thread index a guest CPU maps to, for co-residency checks.
   int DispatchCpuOf(uint8_t guest_cpu) const;

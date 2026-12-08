@@ -138,11 +138,15 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
     HOTFIX_CHECK(cp_cc.find("TilingBandDrawSet::InsertResult::kEarlierBand") !=
                  std::string::npos);
   }
+  // #65: spirv_ps_relaxed_math and host_alpha_to_coverage were removed for
+  // Forza Horizon (0x4D5309C9) due to ground/under-car flicker on Adreno
+  // 740/750, while preserving Forza Horizon 2 (0x4D530AA4) and remaining
+  // 0x4D5309C9 quirks.
   HOTFIX_CHECK(
-      content.find("{0x4D5309C9, \"spirv_ps_relaxed_math\", int64_t(1),") !=
+      content.find("{0x4D5309C9, \"spirv_ps_relaxed_math\",") ==
       std::string::npos);
   HOTFIX_CHECK(
-      content.find("{0x4D5309C9, \"host_alpha_to_coverage\", true,") !=
+      content.find("{0x4D5309C9, \"host_alpha_to_coverage\",") ==
       std::string::npos);
   HOTFIX_CHECK(
       content.find("{0x4D5309C9, \"spirv_vs_relaxed_math\", int64_t(1),") !=
@@ -156,6 +160,15 @@ void TestGameQuirksFixes(const std::filesystem::path& cpp_dir) {
       std::string::npos);
   HOTFIX_CHECK(
       content.find("{0x4D530AA4, \"host_alpha_to_coverage\", true,") !=
+      std::string::npos);
+
+  // #186: FIFA Street (2012) (0x4541097B) uses readback_resolve="fast"
+  // instead of "all" so indoor pitch readbacks avoid full-frame stalls.
+  HOTFIX_CHECK(
+      content.find("{0x4541097B, \"readback_resolve\", \"fast\",") !=
+      std::string::npos);
+  HOTFIX_CHECK(
+      content.find("{0x4541097B, \"readback_resolve\", \"all\",") ==
       std::string::npos);
 
   // #174: WWE 2K15 (0x545408B6) ranged allocation offset quirk below WWE 2K14.

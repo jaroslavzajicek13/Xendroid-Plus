@@ -920,33 +920,35 @@ void EmulatorApp::emu_thr_main() {
 
     if (cvars::force_mount_devkit) {
         auto devkit_device =
-                std::make_unique<xe::vfs::HostPathDevice>("\\DEVKIT", "devkit", false);
+                std::make_unique<xe::vfs::HostPathDevice>(
+                        "\\DEVKIT", emu->storage_root() / "devkit", false);
 
         if (!devkit_device->Initialize()) {
             XELOGE("Unable to scan devkit path");
+        } else {
+            if (!fs->RegisterDevice(std::move(devkit_device))) {
+                XELOGE("Unable to register devkit path");
+            } else {
+                fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
+                fs->RegisterSymbolicLink("e:", "\\DEVKIT");
+            }
         }
-
-        if (!fs->RegisterDevice(std::move(devkit_device))) {
-            XELOGE("Unable to register devkit path");
-        }
-
-        fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
-        fs->RegisterSymbolicLink("e:", "\\DEVKIT");
     }
 
     if (cvars::mount_memory_unit) {
         auto mu_device =
-                std::make_unique<xe::vfs::HostPathDevice>("\\MU", "MU", false);
+                std::make_unique<xe::vfs::HostPathDevice>(
+                        "\\MU", emu->storage_root() / "mu", false);
 
         if (!mu_device->Initialize()) {
             XELOGE("Unable to scan MU path");
+        } else {
+            if (!fs->RegisterDevice(std::move(mu_device))) {
+                XELOGE("Unable to register MU path");
+            } else {
+                fs->RegisterSymbolicLink("MU:", "\\MU");
+            }
         }
-
-        if (!fs->RegisterDevice(std::move(mu_device))) {
-            XELOGE("Unable to register MU path");
-        }
-
-        fs->RegisterSymbolicLink("MU:", "\\MU");
     }
 
 // Set a debug handler.

@@ -35,14 +35,36 @@ HostPathDevice::HostPathDevice(const std::string_view mount_path,
 HostPathDevice::~HostPathDevice() = default;
 
 bool HostPathDevice::Initialize() {
-  if (!std::filesystem::exists(host_path_)) {
+  std::error_code ec;
+  const bool path_exists = std::filesystem::exists(host_path_, ec);
+  if (ec) {
+    XELOGE("Host path '{}' check failed: {}", xe::path_to_utf8(host_path_),
+           ec.message());
+    return false;
+  }
+  if (!path_exists) {
     if (!read_only_) {
       // Create the path.
-      std::filesystem::create_directories(host_path_);
+      std::filesystem::create_directories(host_path_, ec);
+      if (ec) {
+        XELOGE("Failed to create host path '{}': {}",
+               xe::path_to_utf8(host_path_), ec.message());
+        return false;
+      }
+      if (!std::filesystem::exists(host_path_, ec) || ec) {
+        XELOGE("Host path '{}' does not exist after creation{}",
+               xe::path_to_utf8(host_path_),
+               ec ? fmt::format(": {}", ec.message()) : "");
+        return false;
+      }
     } else {
       XELOGE("Host path does not exist");
       return false;
     }
+  } else if (!std::filesystem::is_directory(host_path_, ec) || ec) {
+    XELOGE("Host path '{}' is not a directory{}", xe::path_to_utf8(host_path_),
+           ec ? fmt::format(": {}", ec.message()) : "");
+    return false;
   }
 
   auto root_entry = new HostPathEntry(this, nullptr, "", host_path_);

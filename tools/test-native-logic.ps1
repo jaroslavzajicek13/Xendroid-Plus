@@ -419,4 +419,15 @@ foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   }
 }
 
+# RC 0.5.1 #187: fiber TLS pin across RunBlockingIo/BlockCurrentThread & xe_global_mutex multi-thread stress.
+$FiberTlsSrc = Join-Path $TestDir "fiber_tls_migration_test.cc"
+if (Test-Path $FiberTlsSrc) {
+  $FiberTlsExe = Join-Path $BuildDir "fiber_tls_migration_test.exe"
+  & $Compiler @CommonFlags "-Wno-unused-function" "-Wno-sign-compare" "-Werror" "-pthread" $FiberTlsSrc (Join-Path $XeniaSrc "xenia\base\mutex.cc") -o $FiberTlsExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for fiber_tls_migration_test" }
+  & $FiberTlsExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: fiber_tls_migration_test" }
+  $Passed++
+}
+
 Write-Output "test-native-logic.ps1: PASS ($Passed suite(s) passed on Windows host via $Compiler)"

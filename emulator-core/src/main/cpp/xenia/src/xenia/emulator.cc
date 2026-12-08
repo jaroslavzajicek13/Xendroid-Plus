@@ -3321,19 +3321,19 @@ void Emulator::MountStandardDrives(uint32_t cache_title_id) {
   }
 
   if (cvars::force_mount_devkit) {
-    auto devkit_device =
-        std::make_unique<xe::vfs::HostPathDevice>("\\DEVKIT", "devkit", false);
+    auto devkit_device = std::make_unique<xe::vfs::HostPathDevice>(
+        "\\DEVKIT", storage_root_ / "devkit", false);
 
     if (!devkit_device->Initialize()) {
       XELOGE("Unable to scan devkit path");
+    } else {
+      if (!fs->RegisterDevice(std::move(devkit_device))) {
+        XELOGE("Unable to register devkit path");
+      } else {
+        fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
+        fs->RegisterSymbolicLink("e:", "\\DEVKIT");
+      }
     }
-
-    if (!fs->RegisterDevice(std::move(devkit_device))) {
-      XELOGE("Unable to register devkit path");
-    }
-
-    fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
-    fs->RegisterSymbolicLink("e:", "\\DEVKIT");
   }
 }
 
@@ -4106,6 +4106,7 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
     file_system_->RegisterDevice(std::move(cache_device));
     file_system_->RegisterSymbolicLink("\\Device\\cache0", "\\CACHE");
     file_system_->RegisterSymbolicLink("\\Device\\cache1", "\\CACHE");
+    file_system_->RegisterSymbolicLink("cache:", "\\Device\\cache0");
   } else {
     XELOGE("Unable to scan the title's cache path");
   }

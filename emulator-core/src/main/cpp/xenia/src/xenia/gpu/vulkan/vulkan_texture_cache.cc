@@ -4238,8 +4238,25 @@ bool VulkanTextureCache::Initialize() {
       device_properties.deviceName);
   const bool force_xclipse_transcode =
       is_samsung_xclipse && cvars::vulkan_xclipse_bc_transcode;
-  const bool allow_bcn_astc_transcode =
-      cvars::vulkan_texture_bcn_astc_transcode || force_xclipse_transcode;
+  auto is_cvar_explicit = [](const char* name) {
+    if (!cvar::ConfigVars) {
+      return false;
+    }
+    const auto it = cvar::ConfigVars->find(name);
+    return it != cvar::ConfigVars->end() && it->second &&
+           it->second->has_explicit_value();
+  };
+  const bool bcn_astc_explicit =
+      is_cvar_explicit("vulkan_texture_bcn_astc_transcode");
+  const bool ctx1_eac_explicit =
+      is_cvar_explicit("vulkan_texture_ctx1_eac_transcode");
+  const bool is_powervr = IsImaginationPowerVr(device_properties.vendorID);
+  const bool allow_bcn_astc_transcode = ShouldAllowBcnAstcTranscode(
+      cvars::vulkan_texture_bcn_astc_transcode, bcn_astc_explicit,
+      force_xclipse_transcode, device_properties.vendorID);
+  const bool allow_ctx1_eac_transcode = ShouldAllowCtx1EacTranscode(
+      cvars::vulkan_texture_ctx1_eac_transcode, ctx1_eac_explicit,
+      device_properties.vendorID);
   bool decompressed_bcn_fallback = false;
 
   HostFormatPair& host_format_dxt1 =
@@ -4349,8 +4366,9 @@ bool VulkanTextureCache::Initialize() {
     host_format_dxt5a.format_unsigned.format = VK_FORMAT_R8_UNORM;
     host_format_dxt5a.format_unsigned.block_compressed = false;
   }
-  // CTX1 -> EAC_R11G11_UNORM_BLOCK on all GPUs with ETC2/EAC support.
-  if (cvars::vulkan_texture_ctx1_eac_transcode && eac_rg11_supported) {
+  // CTX1 -> EAC_R11G11_UNORM_BLOCK on all GPUs with ETC2/EAC support (except
+  // PowerVR by default, #189).
+  if (allow_ctx1_eac_transcode && eac_rg11_supported) {
     HostFormatPair& host_format_ctx1 =
         host_formats_[uint32_t(xenos::TextureFormat::k_CTX1)];
     host_format_ctx1.format_unsigned.load_shader =
@@ -4393,6 +4411,14 @@ bool VulkanTextureCache::Initialize() {
     }
   }
   SetDecompressedBCnFallbackActive(decompressed_bcn_fallback);
+  if (is_powervr && (!allow_bcn_astc_transcode || !allow_ctx1_eac_transcode)) {
+    XELOGI(
+        "VulkanTextureCache: Imagination PowerVR (vendorID=0x{:04X}) using "
+        "RGBA8/RG8 fallback by default (#189; bcn_astc_transcode={}, "
+        "ctx1_eac_transcode={})",
+        device_properties.vendorID, allow_bcn_astc_transcode,
+        allow_ctx1_eac_transcode);
+  }
   if (force_xclipse_transcode) {
     XELOGI("VulkanTextureCache: Samsung Xclipse BC->ASTC/EAC/R8 transcode "
            "active (ASTC_4x4={}, EAC_RG11={})",

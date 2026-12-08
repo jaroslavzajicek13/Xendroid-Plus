@@ -1535,6 +1535,18 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
 uint32_t XThread::GetNextThreadId() { return next_xthread_id_; }
 void XThread::SetNextThreadId(uint32_t next_id) { next_xthread_id_ = next_id; }
 
+void XThread::PushHostCpuPin() {
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    kernel_state_->guest_scheduler()->PushHostCpuPin(this);
+  }
+}
+
+void XThread::PopHostCpuPin() {
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    kernel_state_->guest_scheduler()->PopHostCpuPin(this);
+  }
+}
+
 bool XThread::IsCheckpointable() const {
   if (uncheckpointable_depth_.load(std::memory_order_acquire) > 0) {
     return false;

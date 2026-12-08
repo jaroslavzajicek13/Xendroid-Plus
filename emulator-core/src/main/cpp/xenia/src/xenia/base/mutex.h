@@ -92,16 +92,19 @@ class alignas(4096) xe_global_mutex {
   std::atomic<pid_t> owner_{0};
   uint32_t recursion_count_{0};
 
-  void lock_slow();
+  // Prevent Clang/LTO from inlining TLS-using mutex methods across fiber yield/
+  // RunBlockingIo points (#187: hoisted mrs tpidr_el0 across host-thread
+  // migration causes TLSDESC crash).
+  XE_NOINLINE void lock_slow();
 
  public:
   xe_global_mutex() = default;
   ~xe_global_mutex() = default;
 
-  void lock();
+  XE_NOINLINE void lock();
   void unlock();
-  bool try_lock();
-  bool is_held_by_current_thread() const;
+  XE_NOINLINE bool try_lock();
+  XE_NOINLINE bool is_held_by_current_thread() const;
 };
 using global_mutex_type = xe_global_mutex;
 

@@ -414,7 +414,25 @@ dword_result_t ObCreateSymbolicLink_entry(pointer_t<X_ANSI_STRING> path_ptr,
   }
 
   // 4D5307DC expects success.
-  if (kernel_state()->file_system()->FindSymbolicLink(path, target)) {
+  auto global_lock = xe::global_critical_region::Acquire();
+  std::string existing_target;
+  if (kernel_state()->file_system()->FindSymbolicLink(path, existing_target)) {
+    const auto is_cache_target = [](const std::string_view t) {
+      return xe::utf8::equal_case(t, "\\Device\\cache0") ||
+             xe::utf8::equal_case(t, "\\Device\\cache1") ||
+             xe::utf8::equal_case(t, "\\CACHE");
+    };
+    if (xe::utf8::equal_case(path, "cache:") &&
+        is_cache_target(existing_target) && is_cache_target(target)) {
+      if (!xe::utf8::equal_case(existing_target, target)) {
+        kernel_state()->file_system()->UnregisterSymbolicLink(path);
+        if (!kernel_state()->file_system()->RegisterSymbolicLink(path,
+                                                                 target)) {
+          return X_STATUS_UNSUCCESSFUL;
+        }
+      }
+      return X_STATUS_SUCCESS;
+    }
     return X_STATUS_SUCCESS;
   }
 

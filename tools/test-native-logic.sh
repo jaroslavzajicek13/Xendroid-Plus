@@ -228,6 +228,10 @@ for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
         "$build/$xsav_name" "$cpp"
     fi
 done
+# RC 0.5.1 #187: fiber TLS pin across RunBlockingIo/BlockCurrentThread & xe_global_mutex multi-thread stress.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -Wno-unused-function -Wno-sign-compare -Werror -pthread "$test/fiber_tls_migration_test.cc" \
+    "$cpp/xenia/src/xenia/base/mutex.cc" -o "$build/fiber_tls_migration_test"
+"$build/fiber_tls_migration_test" "$cpp"
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

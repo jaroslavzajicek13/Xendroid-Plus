@@ -95,6 +95,10 @@ namespace kernel {
 // non-dispatch thread. Set by each CPU's RunLoop.
 static thread_local int t_current_cpu = -1;
 
+// Kept out-of-line so Clang/LTO never hoists mrs tpidr_el0 across a fiber
+// switch (YieldToScheduler / BlockCurrentThread) inside GuestScheduler (#187).
+static XE_NOINLINE int CurrentDispatchCpu() { return t_current_cpu; }
+
 // Set while a shared I/O worker is inside a queued call, so code reached from
 // it can tell it is not on a guest thread.
 static thread_local bool t_in_blocking_call = false;
@@ -198,8 +202,8 @@ static void AccumulateMax(std::atomic<uint64_t>& target, uint64_t value) {
 }
 
 // Off a dispatch thread there is no CPU to index, so the caller must bail.
-static bool OnDispatchThread(const char* what) {
-  if (t_current_cpu >= 0) {
+static XE_NOINLINE bool OnDispatchThread(const char* what) {
+  if (CurrentDispatchCpu() >= 0) {
     return true;
   }
   XELOGW("GuestScheduler: {} called off a dispatch thread, ignoring", what);
@@ -413,6 +417,7 @@ void GuestScheduler::DispatchDeferredPreempt(void* /*raw_context*/) {
   // Uncheckpointable because xeKfLowerIrql may be reached from C++ kernel
   // helpers (e.g. xeKeKfReleaseSpinLock) with live host stack frames.
   XThread::ScopedUncheckpointableYield unckpt(self);
+  XThread::ScopedHostCpuPin cpu_pin(self);
   self->kernel_state()->guest_scheduler()->YieldCurrentThread(true, false);
 }
 
@@ -774,11 +779,14 @@ void GuestScheduler::EnqueueReady(XThread* thread, int cpu_index,
     }
     // A running fiber's context is not saved until it yields, so only the
     // dispatch thread that owns it, links.cpu, may re-queue it.
-    if (links.running && links.cpu != t_current_cpu) {
+    if (links.running && links.cpu != CurrentDispatchCpu()) {
       return;
     }
     if (links.queued) {
       return;
+    }
+    if (ShouldDeferCpuMigration(links.host_cpu_pin_depth) && links.cpu >= 0) {
+      cpu_index = links.cpu;
     }
     links.queued = true;
     links.cpu = cpu_index;
@@ -1090,7 +1098,10 @@ void GuestScheduler::MigrateForAffinity(XThread* thread) {
     auto& links = thread->scheduler_links();
     // A running fiber's context is not saved yet, so only its own dispatch
     // thread may move it. Parked ones re-home when they are made ready.
-    if (!links.queued || links.running || links.cpu < 0) {
+    // A fiber pinned to its host dispatch CPU (#187) defers migration until
+    // its host_cpu_pin_depth drops to 0.
+    if (!links.queued || links.running || links.cpu < 0 ||
+        ShouldDeferCpuMigration(links.host_cpu_pin_depth)) {
       return;
     }
     target = CpuOf(thread);
@@ -1111,6 +1122,46 @@ void GuestScheduler::MigrateForAffinity(XThread* thread) {
   }
   if (cpus_[target].parked.load()) {
     WakeCpu(target);
+  }
+}
+
+void GuestScheduler::PushHostCpuPin(XThread* thread) {
+  if (!thread) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lock_);
+  ++thread->scheduler_links().host_cpu_pin_depth;
+}
+
+void GuestScheduler::PopHostCpuPin(XThread* thread) {
+  if (!thread) {
+    return;
+  }
+  bool need_migrate = false;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    auto& links = thread->scheduler_links();
+    assert_true(links.host_cpu_pin_depth > 0);
+    if (links.host_cpu_pin_depth > 0) {
+      --links.host_cpu_pin_depth;
+    }
+    if (!ShouldDeferCpuMigration(links.host_cpu_pin_depth) &&
+        links.cpu >= 0 &&
+        !links.terminate_pending.load(std::memory_order_relaxed)) {
+      const int target = CpuOf(thread);
+      if (target != links.cpu) {
+        if (links.queued && !links.running) {
+          need_migrate = true;
+        } else if (links.running && thread->thread_state() &&
+                   thread->thread_state()->context()) {
+          // Defer the host-thread switch to the next safe guest safepoint.
+          thread->thread_state()->context()->preempt_requested = 1;
+        }
+      }
+    }
+  }
+  if (need_migrate) {
+    MigrateForAffinity(thread);
   }
 }
 
@@ -1227,18 +1278,19 @@ void GuestScheduler::SwitchTo(XThread* next) {
     XELOGI("GuestScheduler: first run tid={:08X} '{}'", next->thread_id(),
            next->thread_name());
   }
+  const int cpu_index = CurrentDispatchCpu();
   {
     std::lock_guard<std::mutex> lock(lock_);
     assert_true(links.running);
-    cpus_[t_current_cpu].switch_seq.fetch_add(1, std::memory_order_relaxed);
-    cpus_[t_current_cpu].current_thread = next;
+    cpus_[cpu_index].switch_seq.fetch_add(1, std::memory_order_relaxed);
+    cpus_[cpu_index].current_thread = next;
     // Grant a fresh slice only if the previous one was consumed. A preempted
     // thread resumes with its remainder, so its quantum end still arrives.
     if (!links.quantum_deadline_tick) {
       links.quantum_deadline_tick =
           Clock::host_tick_count_raw() + quantum_ticks_;
     }
-    cpus_[t_current_cpu].quantum_deadline_tick = links.quantum_deadline_tick;
+    cpus_[cpu_index].quantum_deadline_tick = links.quantum_deadline_tick;
   }
   stats_.switches.fetch_add(1, std::memory_order_relaxed);
   XThread::SetCurrentThread(next);
@@ -1255,7 +1307,7 @@ void GuestScheduler::SwitchTo(XThread* next) {
   static_assert(sizeof(std::atomic<uint8_t>) == 1);
   ctx->yield_fast_state =
       (cvars::guest_yield_sleep_us == 0)
-          ? static_cast<const void*>(&cpus_[t_current_cpu].yield_fast)
+          ? static_cast<const void*>(&cpus_[cpu_index].yield_fast)
           : nullptr;
   next->dispatch_fiber()->SwitchTo();
   ctx->yield_fast_state = nullptr;
@@ -1263,7 +1315,7 @@ void GuestScheduler::SwitchTo(XThread* next) {
   {
     std::lock_guard<std::mutex> lock(lock_);
     links.running = false;
-    cpus_[t_current_cpu].current_thread = nullptr;
+    cpus_[cpu_index].current_thread = nullptr;
     // A bump that reached it while parking is moot but would head-queue it
     // when its wait ends.
     if (links.blocked) {
@@ -1342,7 +1394,7 @@ void GuestScheduler::YieldToScheduler() {
       xe::global_critical_region::is_held_by_current_thread()) {
     ReportGlobalLockHazard();
   }
-  cpus_[t_current_cpu].idle_fiber->SwitchTo();
+  cpus_[CurrentDispatchCpu()].idle_fiber->SwitchTo();
 }
 
 void GuestScheduler::ExitIfTerminated() {
@@ -1395,12 +1447,12 @@ bool GuestScheduler::YieldCurrentThread(bool quantum_end, bool to_lower) {
   if (!keep_slice) {
     links.quantum_deadline_tick = 0;
   }
-  int cpu_index = t_current_cpu;
+  int cpu_index = CurrentDispatchCpu();
   uint64_t seq_before =
       cpus_[cpu_index].switch_seq.load(std::memory_order_relaxed);
   // Re-queue on the current CPU, not the affinity CPU, because our context is
   // not saved until the yield below and another CPU must not grab it yet.
-  EnqueueReady(self, t_current_cpu, to_lower);
+  EnqueueReady(self, cpu_index, to_lower);
   YieldToScheduler();
   // Terminated while queued.
   ExitIfTerminated();
@@ -1453,18 +1505,19 @@ bool GuestScheduler::NothingElseToRun(XThread* self) const {
       self->thread_state()->context()->preempt_requested) {
     return false;
   }
-  const Cpu& cpu = cpus_[t_current_cpu];
+  const Cpu& cpu = cpus_[CurrentDispatchCpu()];
   return cpu.yield_fast.ready_summary.load(std::memory_order_relaxed) == 0 &&
          cpu.yield_fast.repoll_now.load(std::memory_order_relaxed) == 0;
 }
 
 bool GuestScheduler::TryFastNoYieldExecution(
     XThread* self, bool kernel_apc_deliverable) const {
-  if (!self || t_current_cpu < 0) {
+  const int cpu_index = CurrentDispatchCpu();
+  if (!self || cpu_index < 0) {
     return false;
   }
   const auto& links = self->scheduler_links();
-  const Cpu& cpu = cpus_[t_current_cpu];
+  const Cpu& cpu = cpus_[cpu_index];
   return CanFastNoYieldExecution(
       /*scheduler_enabled=*/true, /*on_dispatch_fiber=*/true,
       cvars::guest_yield_sleep_us,
@@ -1484,7 +1537,7 @@ bool GuestScheduler::IdleWaitOnFiber(uint32_t sleep_us) {
   if (!self) {
     return false;
   }
-  const int cpu_index = t_current_cpu;
+  const int cpu_index = CurrentDispatchCpu();
   Cpu& cpu = cpus_[cpu_index];
   if (!NothingElseToRun(self) ||
       stop_world_requested_.load(std::memory_order_acquire) ||
@@ -1540,6 +1593,7 @@ void GuestScheduler::SpinYield(std::chrono::milliseconds host_sleep) {
   XThread* self = XThread::GetCurrentFiberThread();
   if (self) {
     XThread::ScopedUncheckpointableYield unckpt(self);
+    XThread::ScopedHostCpuPin cpu_pin(self);
     // The holder we spin on may be a fiber queued behind us on this same
     // dispatch thread, so yielding the host thread would never let it run.
     auto* scheduler = self->kernel_state()->guest_scheduler();
@@ -1918,7 +1972,8 @@ void GuestScheduler::WakeForSignal(const XObject* object) {
         links.queued = true;
         links.ready_next = nullptr;
         stats_.rereadied.fetch_add(1, std::memory_order_relaxed);
-        const int target = CpuOf(t);
+        const int target =
+            SelectPinnedTargetCpu(links.host_cpu_pin_depth, src_cpu, CpuOf(t));
         links.cpu = target;
         LinkReadyLocked(cpus_[target], t, TakeHeadRequeue(links));
         wake[target] = true;
@@ -1969,7 +2024,7 @@ void GuestScheduler::NotifyThreadExited(XThread* thread) {
          thread->thread_name());
   // This CPU's dispatch loop reclaims it, since we can't drop the last handle
   // while running on its fiber.
-  cpus_[t_current_cpu].exited_thread = thread;
+  cpus_[CurrentDispatchCpu()].exited_thread = thread;
 }
 
 void GuestScheduler::BlockCurrentThread(uint64_t deadline_ms,
@@ -1982,7 +2037,8 @@ void GuestScheduler::BlockCurrentThread(uint64_t deadline_ms,
     ExitIfTerminated();
   }
   XThread* self = XThread::GetCurrentThread();
-  int cpu_index = t_current_cpu;
+  XThread::ScopedHostCpuPin cpu_pin(self);
+  int cpu_index = CurrentDispatchCpu();
   // Gate only types whose every satisfying transition calls
   // WakeCooperativeWaiters, anything else polls every pass.
   XObject* wait_object = self->cooperative_wait_object();
@@ -2117,8 +2173,10 @@ void GuestScheduler::RereadyBlocked(int cpu_index, bool poked) {
       links.queued = true;
       stats_.rereadied.fetch_add(1, std::memory_order_relaxed);
       // Its current guest CPU, not the one it blocked on, since
-      // KeSetAffinityThread may have moved it while blocked.
-      int target = CpuOf(t);
+      // KeSetAffinityThread may have moved it while blocked (unless pinned
+      // to its current host CPU by host_cpu_pin_depth > 0, #187).
+      int target =
+          SelectPinnedTargetCpu(links.host_cpu_pin_depth, cpu_index, CpuOf(t));
       links.cpu = target;
       LinkReadyLocked(cpus_[target], t, TakeHeadRequeue(links));
       if (target != cpu_index) {
@@ -2311,6 +2369,7 @@ void GuestScheduler::RunLoop(int cpu_index) {
       int home = CpuOf(next);
       auto& links = next->scheduler_links();
       if (home != cpu_index &&
+          !ShouldDeferCpuMigration(links.host_cpu_pin_depth) &&
           !links.terminate_pending.load(std::memory_order_relaxed)) {
         {
           std::lock_guard<std::mutex> lock(lock_);
@@ -3069,6 +3128,7 @@ void GuestScheduler::PrepareForRestore() {
         links.blocked = false;
         links.suspended = false;
         links.running = false;
+        links.host_cpu_pin_depth = 0;
         links.ready_next = nullptr;
         detached.push_back(t);
         t = next;
@@ -3131,6 +3191,7 @@ void GuestScheduler::EnqueueRestoredThread(XThread* thread) {
     links.blocked = false;
     links.suspended = false;
     links.running = false;
+    links.host_cpu_pin_depth = 0;
     links.ready_next = nullptr;
     return;
   }
@@ -3142,6 +3203,7 @@ void GuestScheduler::EnqueueRestoredThread(XThread* thread) {
   links.ready_next = nullptr;
   links.running = false;
   links.blocked = false;
+  links.host_cpu_pin_depth = 0;
   links.quantum_deadline_tick = 0;
   if (links.suspended || thread->suspend_count() > 0) {
     links.queued = false;

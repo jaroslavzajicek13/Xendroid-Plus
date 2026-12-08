@@ -391,14 +391,14 @@ class XThread : public XObject, public cpu::Thread {
           bool main_thread = false, uint32_t guest_process = 0);
   ~XThread() override;
 
-  static bool IsInThread(XThread* other);
+  XE_NOINLINE static bool IsInThread(XThread* other);
   static bool IsInThread();
-  static XThread* GetCurrentThread();
+  XE_NOINLINE static XThread* GetCurrentThread();
   // Returns the currently-running thread iff it is a scheduler-managed fiber
   // (guest code on the dispatch host thread), otherwise nullptr. Use this to
   // decide whether a blocking call yields cooperatively or blocks the host
   // thread.
-  static XThread* GetCurrentFiberThread();
+  XE_NOINLINE static XThread* GetCurrentFiberThread();
   static uint32_t GetCurrentThreadHandle();
   static uint32_t GetCurrentThreadId();
 
@@ -742,6 +742,12 @@ class XThread : public XObject, public cpu::Thread {
     // run, each soon after the last, and the raw tick of the latest.
     uint32_t empty_yield_streak = 0;
     uint64_t empty_yield_tick = 0;
+
+    // Depth of active blocking-I/O / cooperative-wait scopes pinning this
+    // fiber to its current dispatch CPU (links.cpu) so its host TLS pointer
+    // (tpidr_el0) cannot change across RunBlockingIo / BlockCurrentThread (#187).
+    // Guarded by GuestScheduler::lock_; not serialized by XSAV (starts at 0).
+    uint32_t host_cpu_pin_depth = 0;
   };
   SchedulerLinks& scheduler_links() { return scheduler_links_; }
 
@@ -850,6 +856,31 @@ class XThread : public XObject, public cpu::Thread {
     XThread* thread_;
   };
 
+  void PushHostCpuPin();
+  void PopHostCpuPin();
+
+  // Pins a scheduler-managed fiber to its current host dispatch CPU across
+  // host-blocking / cooperative-wait scopes so tpidr_el0 never changes mid-call
+  // (#187).
+  class ScopedHostCpuPin {
+   public:
+    explicit ScopedHostCpuPin(XThread* thread) : thread_(thread) {
+      if (thread_) {
+        thread_->PushHostCpuPin();
+      }
+    }
+    ~ScopedHostCpuPin() {
+      if (thread_) {
+        thread_->PopHostCpuPin();
+      }
+    }
+    ScopedHostCpuPin(const ScopedHostCpuPin&) = delete;
+    ScopedHostCpuPin& operator=(const ScopedHostCpuPin&) = delete;
+
+   private:
+    XThread* thread_;
+  };
+
   static uint32_t GetNextThreadId();
   static void SetNextThreadId(uint32_t next_id);
 
@@ -874,7 +905,7 @@ class XThread : public XObject, public cpu::Thread {
   // Rebinds the per-host-thread TLS (XThread / cpu::Thread / ThreadState) so
   // |thread| becomes the current guest thread on the calling host thread. Used
   // on each fiber switch by the guest scheduler. Pass nullptr to clear.
-  static void SetCurrentThread(XThread* thread);
+  XE_NOINLINE static void SetCurrentThread(XThread* thread);
   void OnHostThreadExitCleanup();
 
  protected:

@@ -92,10 +92,12 @@ inline int futex_wake(std::atomic<uint32_t>* addr, int count) {
                  0);
 }
 
-inline pid_t gettid() {
+XE_NOINLINE pid_t gettid() {
   // Cached per thread: this is on the xe_global_mutex lock/unlock fast path
   // (taken per kernel call and per GPU packet), and the raw syscall showed up
   // as ~2% of the GPU command processor thread in profiles.
+  // Kept out-of-line so thread_local TLS descriptor access is never hoisted
+  // across cooperative fiber yields / blocking I/O (#187).
   static thread_local const pid_t tid =
       static_cast<pid_t>(syscall(SYS_gettid));
   return tid;

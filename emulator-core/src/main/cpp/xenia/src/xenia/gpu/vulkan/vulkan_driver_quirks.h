@@ -28,6 +28,7 @@ inline constexpr uint32_t kVkDriverIdMesaTurnip = 18;
 inline constexpr uint32_t kVkDriverIdMesaPanvk = 20;
 inline constexpr uint32_t kVkDriverIdSamsungProprietary = 21;
 
+inline constexpr uint32_t kVendorIdImagination = 0x1010;
 inline constexpr uint32_t kVendorIdArm = 0x13B5;
 inline constexpr uint32_t kVendorIdSamsung = 0x144D;
 inline constexpr uint32_t kVendorIdQualcomm = 0x5143;
@@ -250,6 +251,40 @@ inline bool IsSamsungXclipseProprietary(uint32_t driver_id, uint32_t vendor_id,
   }
   return vendor_id == kVendorIdSamsung ||
          (device_name != nullptr && std::strstr(device_name, "Xclipse") != nullptr);
+}
+
+// Imagination PowerVR GPU detection (vendorID 0x1010) and texture-transcode
+// fallback policy (#189): PowerVR drivers exhibit corruption / hangs with
+// BCn->ASTC/EAC and CTX1->EAC transcoding, so default to RGBA8/RG8 unless the
+// corresponding cvar was explicitly configured by the user or game config.
+inline constexpr bool IsImaginationPowerVr(uint32_t vendor_id) {
+  return vendor_id == kVendorIdImagination;
+}
+
+inline constexpr bool ShouldAllowBcnAstcTranscode(
+    bool cvar_enabled, bool cvar_explicit, bool force_xclipse_transcode,
+    uint32_t vendor_id) {
+  if (force_xclipse_transcode) {
+    return true;
+  }
+  if (!cvar_enabled) {
+    return false;
+  }
+  if (IsImaginationPowerVr(vendor_id) && !cvar_explicit) {
+    return false;
+  }
+  return true;
+}
+
+inline constexpr bool ShouldAllowCtx1EacTranscode(
+    bool cvar_enabled, bool cvar_explicit, uint32_t vendor_id) {
+  if (!cvar_enabled) {
+    return false;
+  }
+  if (IsImaginationPowerVr(vendor_id) && !cvar_explicit) {
+    return false;
+  }
+  return true;
 }
 
 // Non-Turnip mobile tiler drivers (proprietary Mali/Xclipse and PanVK) that

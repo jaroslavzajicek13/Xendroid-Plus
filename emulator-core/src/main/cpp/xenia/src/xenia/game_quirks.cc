@@ -167,16 +167,9 @@ static const Quirk kQuirks[] = {
     // fps with the POCO F7 cool; 2026-09-30).
     {0x4D5309C9, "vulkan_direct_host_resolve_to_texture", true,
      "resolves store straight into their textures"},
-    // Main pass -7% (AB5), measured with 3: also without the 21-bit rounding,
-    // gone for every title since 2026-10-30. No visible difference parked,
-    // over a 45 s drive and in the pause menu (2026-09-30); night, rain and
-    // tunnels unchecked.
-    {0x4D5309C9, "spirv_ps_relaxed_math", int64_t(1),
-     "no SM3 zero-multiply emulation in pixel shaders"},
-    // 55% of the main pass draws use alpha to coverage: main pass -7.5%, the
-    // same foliage parked and driving (only the dither pattern differs).
-    {0x4D5309C9, "host_alpha_to_coverage", true,
-     "alpha to coverage by the host's fixed function"},
+    // #65: spirv_ps_relaxed_math and host_alpha_to_coverage removed for Forza
+    // Horizon (0x4D5309C9) because they caused ground/under-car flicker on
+    // Adreno 740/750.
     // The shadow atlas is cleared by 4x depth-only quads read back as 1x: no
     // more 1x <-> 4x transfers of it, GPU time -1.1 ms (-3.4%), the same
     // shadows (depth at the double-resolution pixel centers instead of the 4x
@@ -595,9 +588,9 @@ static const Quirk kQuirks[] = {
     // FIFA 16: stadium shadow mask readback requires fast resolve copy to RAM.
     {0x454109EE, "readback_resolve", "fast", "half of the pitch black"},
     // FIFA Street (2012): indoor pitch surfaces render with green/black colors
-    // unless all resolves are copied back to guest RAM (#114).
-    {0x4541097B, "readback_resolve", "all",
-     "indoor pitch surface renders with green/black colors without full readback"},
+    // unless fast resolves are copied back to guest RAM (#114, #186).
+    {0x4541097B, "readback_resolve", "fast",
+     "indoor pitch surface requires fast resolve copy to RAM (#114, #186)"},
     // Halo 3: software round-toward-zero in vertex shaders causes tree foliage
     // and leaves to flicker between lit and dark shading every frame (#147).
     {0x4D5307E6, "alu_round_toward_zero", false,
