@@ -91,6 +91,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import xendroid.compose.ui.design.XdFonts
+import xendroid.compose.ui.design.horizontalScrollFade
 import xendroid.compose.ui.ingame.HudTone
 import xendroid.compose.ui.ingame.PanelSection
 import xendroid.compose.ui.ingame.performancePanelSections
@@ -803,11 +804,13 @@ internal fun HudBar(
 ) {
     val text = hudTextStyle(look, baseFontSizeSp, scale)
     val lines = if (detail == HudDetail.COMPACT) hudLines(sample, emptySet()).take(1) else hudLines(sample, metrics)
+    val barScroll = rememberScrollState()
     val bar: @Composable () -> Unit = {
         Row(
             Modifier.padding(top = if (style.edge == HudEdge.TOP) (4 * scale).dp else 0.dp, bottom = if (style.edge == HudEdge.BOTTOM) (4 * scale).dp else 0.dp)
                 .hudBackground(look, style, scale)
-                .horizontalScroll(rememberScrollState())
+                .horizontalScrollFade(barScroll)
+                .horizontalScroll(barScroll)
                 .padding(horizontal = (10 * scale).dp, vertical = (4 * scale).dp),
             horizontalArrangement = Arrangement.spacedBy((12 * scale).dp),
             verticalAlignment = Alignment.CenterVertically,

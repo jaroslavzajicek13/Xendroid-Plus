@@ -431,7 +431,7 @@ private fun StatusLine(status: List<MenuStat>) {
                 s.label?.let { append(it); append(' ') }
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = c.fg)) { append(s.value) }
                 s.unit?.let { append(' '); append(it) }
-            }, style = XdText.smallNum, color = c.fg2, maxLines = 1)
+            }, style = XdText.smallNum, color = c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -447,6 +447,13 @@ private fun PageRail(
 ) {
     val c = Xd.colors
     val scroll = rememberScrollState()
+    val rbInView = remember { BringIntoViewRequester() }
+    LaunchedEffect(controller, state.page) {
+        if (controller && state.page == InGamePage.entries.last()) {
+            withFrameNanos { }
+            rbInView.bringIntoView()
+        }
+    }
     BoxWithConstraints(modifier.width(if (short) 80.dp else 88.dp).fillMaxHeight()) {
         val compact = short || maxHeight < 330.dp
         val iconSize = if (compact) 18.dp else 20.dp
@@ -493,7 +500,9 @@ private fun PageRail(
                     )
                 }
             }
-            if (controller) ButtonGlyph("RB", size = if (compact) 20.dp else 22.dp)
+            if (controller) Box(Modifier.bringIntoViewRequester(rbInView)) {
+                ButtonGlyph("RB", size = if (compact) 20.dp else 22.dp)
+            }
         }
     }
 }
@@ -601,7 +610,6 @@ private fun HudPreviewBox(preview: HudPreview) {
     }
     val graph = remember { List(60) { i -> 57f + 3f * kotlin.math.sin(i / 3f) - if (i in 40..42) 18f else 0f } }
     val scale = preview.scale.coerceIn(0.6f, 1.1f)
-    val previewScroll = rememberScrollState()
     Box(
         Modifier
             .fillMaxWidth()
@@ -610,14 +618,14 @@ private fun HudPreviewBox(preview: HudPreview) {
             .background(androidx.compose.ui.graphics.Brush.linearGradient(listOf(Color(0xFF1C2A33), Color(0xFF3B3022))))
             .border(1.dp, c.line, shape)
             .padding(6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         if (preview.style.layout == xendroid.compose.core.HudLayout.HORIZONTAL) {
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .align(if (preview.style.edge == xendroid.compose.core.HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter)
-                    .horizontalScrollFade(previewScroll)
-                    .horizontalScroll(previewScroll),
+                    .align(if (preview.style.edge == xendroid.compose.core.HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter),
+                contentAlignment = Alignment.Center,
             ) {
                 xendroid.compose.HudBar(
                     sample, preview.detail, preview.metrics, preview.look, preview.style, scale,
@@ -910,3 +918,24 @@ internal fun InGameAction.title(): String = stringResource(
         InGameAction.MORE_OPTIONS -> R.string.menu_fewer_options
     },
 )
+
+internal fun formatMenuDriverStat(
+    driverName: String,
+    driverInfo: String,
+    label: String,
+    maxChars: Int = 36,
+): String {
+    val cleanName = driverName.trim()
+    val cleanInfo = driverInfo.trim()
+    val combined = when {
+        cleanName.isEmpty() -> cleanInfo
+        cleanInfo.isEmpty() -> cleanName
+        cleanInfo.startsWith(cleanName, ignoreCase = true) -> cleanInfo
+        else -> "$cleanName $cleanInfo"
+    }.replace(Regex("\\s+"), " ").ifBlank { label.trim() }
+    if (maxChars <= 0) return ""
+    if (combined.length <= maxChars) return combined
+    if (maxChars == 1) return "…"
+    val trimmed = combined.take(maxChars - 1).trimEnd(' ', '(', '[', '-', '/', ',', ':', ';')
+    return (if (trimmed.isNotEmpty()) trimmed else combined.take(maxChars - 1)) + "…"
+}

@@ -99,6 +99,7 @@ import xendroid.compose.ui.ingame.RowKind
 import xendroid.compose.ui.ingame.InGameMenuState
 import xendroid.compose.ui.ingame.InGamePage
 import xendroid.compose.ui.ingame.SaveStatesOverlay
+import xendroid.compose.ui.ingame.formatMenuDriverStat
 import xendroid.compose.savestate.MetadataReader
 import xendroid.compose.savestate.SaveStateBanner
 import xendroid.compose.savestate.SaveStateBusyKind
@@ -1440,8 +1441,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }.getOrNull()?.takeIf { it in 0..100 }
         level?.let { add(xendroid.compose.ui.ingame.MenuStat("$it%", label = getString(R.string.xd_menu_battery))) }
         runCatching { session.activeDriverIdentity() }.getOrNull()?.let { d ->
-            add(xendroid.compose.ui.ingame.MenuStat(listOf(d.driverName, d.driverInfo).filter { it.isNotBlank() }.joinToString(" ")
-                .ifBlank { d.label }.take(40)))
+            val text = formatMenuDriverStat(d.driverName, d.driverInfo, d.label)
+            if (text.isNotEmpty()) add(xendroid.compose.ui.ingame.MenuStat(text))
         }
     }
 
@@ -3875,11 +3876,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 note = if (style.layout == xendroid.compose.core.HudLayout.VERTICAL) stringResource(R.string.menu_hud_position_note) else null),
             InGameAction.HUD_LOOK to MenuValue(options = listOf(stringResource(R.string.menu_opt_box), stringResource(R.string.menu_opt_outline),
                 stringResource(R.string.menu_opt_text)), selected = hudLook.value.ordinal),
-            InGameAction.HUD_SIZE to MenuValue(fraction = (hudScaleNow - xendroid.compose.core.HudPlacements.MIN_SCALE) / HUD_SCALE_SPAN, steps = 0,
+            InGameAction.HUD_SIZE to MenuValue(fraction = ((hudScaleNow - xendroid.compose.core.HudPlacements.MIN_SCALE) / HUD_SCALE_SPAN).coerceIn(0f, 1f), steps = 0,
                 text = percent.format(hudScaleNow.toDouble())),
-            InGameAction.HUD_OPACITY to MenuValue(fraction = style.opacity, steps = 0, text = percent.format(style.opacity.toDouble()),
+            InGameAction.HUD_OPACITY to MenuValue(fraction = style.opacity.coerceIn(0f, 1f), steps = 0, text = percent.format(style.opacity.toDouble()),
                 enabled = hudLook.value == xendroid.compose.core.HudLook.BOX),
-            InGameAction.HUD_COLORS to MenuValue(fraction = style.colors, steps = 0, text = percent.format(style.colors.toDouble())),
+            InGameAction.HUD_COLORS to MenuValue(fraction = style.colors.coerceIn(0f, 1f), steps = 0, text = percent.format(style.colors.toDouble())),
             // Controls
             InGameAction.TOUCH_CONTROLS to MenuValue(on = showTouchOverlay.value == true && !overlayHiddenByController.value, own = TOUCH_KEY in own),
             InGameAction.CONTROL_STYLE to MenuValue(options = listOf(stringResource(R.string.menu_opt_modern), stringResource(R.string.menu_opt_classic)),
@@ -3914,7 +3915,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 text = stringResource(R.string.menu_save_states_note),
                 enabled = bootedState.value,
             ),
-            InGameAction.VOLUME to MenuValue(fraction = audioVolume.intValue / 100f, steps = 0, text = "${audioVolume.intValue}%", own = VOLUME_KEY in own),
+            InGameAction.VOLUME to MenuValue(fraction = (audioVolume.intValue / 100f).coerceIn(0f, 1f), steps = 0, text = "${audioVolume.intValue}%", own = VOLUME_KEY in own),
             InGameAction.MUTE to MenuValue(on = audioVolume.intValue == 0),
             InGameAction.AUTO_SAVE to MenuValue(on = autoSave.value, text = if (autoSave.value)
                 stringResource(R.string.menu_t_autosave_on, loadingName ?: activeTitleState.value ?: stringResource(R.string.app_name)) else stringResource(R.string.menu_t_autosave_off)),

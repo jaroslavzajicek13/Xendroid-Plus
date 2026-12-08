@@ -203,4 +203,40 @@ class InGameMenuStateTest {
         assertEquals(0, logs.move(1).selected)
         assertEquals(1, logs.move(1).move(-1).selected)
     }
+
+    @Test fun formatMenuDriverStatDedupsAndTruncatesWithEllipsis() {
+        assertEquals("System Adreno 825", formatMenuDriverStat("System", "Adreno 825", "sys"))
+        assertEquals("turnip Mesa 25.0", formatMenuDriverStat("turnip", "turnip Mesa 25.0", "turnip"))
+        assertEquals("Turnip Adreno", formatMenuDriverStat("", "  ", "  Turnip Adreno  "))
+
+        val formatted = formatMenuDriverStat(
+            "turnip",
+            "Mesa driver Mesa 27.0.0-devel (git-0123456)",
+            "turnip",
+            maxChars = 36,
+        )
+        assertTrue(formatted.endsWith("…"))
+        assertTrue(formatted.length <= 36)
+        assertFalse(formatted.endsWith("(…"))
+    }
+
+    @Test fun hudPreviewDoesNotNestHorizontalScrollAroundHudBar() {
+        val root = java.nio.file.Paths.get("src/main/java").let {
+            if (java.nio.file.Files.isDirectory(it)) it else java.nio.file.Paths.get("app/src/main/java")
+        }
+        val menuSrc = root.resolve("xendroid/compose/ui/ingame/InGameMenu.kt").toFile().readText()
+        val hudPreviewStart = menuSrc.indexOf("private fun HudPreviewBox")
+        assertTrue(hudPreviewStart >= 0)
+        val hudPreviewEnd = menuSrc.indexOf("\n@Composable", hudPreviewStart + 1).let { if (it > 0) it else menuSrc.length }
+        val hudPreviewBody = menuSrc.substring(hudPreviewStart, hudPreviewEnd)
+        assertFalse("HudPreviewBox must not wrap HudBar in another horizontalScroll", hudPreviewBody.contains(".horizontalScroll("))
+
+        val overlaySrc = root.resolve("xendroid/compose/FpsOverlay.kt").toFile().readText()
+        val hudBarStart = overlaySrc.indexOf("internal fun HudBar(")
+        assertTrue(hudBarStart >= 0)
+        val hudBarBody = overlaySrc.substring(hudBarStart, overlaySrc.indexOf("\n@Composable", hudBarStart + 1).let { if (it > 0) it else overlaySrc.length })
+        val fadeIdx = hudBarBody.indexOf(".horizontalScrollFade(barScroll)")
+        val scrollIdx = hudBarBody.indexOf(".horizontalScroll(barScroll)")
+        assertTrue(fadeIdx >= 0 && scrollIdx > fadeIdx)
+    }
 }
