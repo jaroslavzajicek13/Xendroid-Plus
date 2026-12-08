@@ -235,6 +235,67 @@ inline const char* DescribeDenseSharedMemoryReason(
   }
 }
 
+inline bool FindFirstMemoryTypeBit(uint32_t mask, uint32_t& out_index) {
+  if (!mask) {
+    return false;
+  }
+  uint32_t idx = 0;
+  while ((mask & 1u) == 0u) {
+    mask >>= 1u;
+    ++idx;
+  }
+  out_index = idx;
+  return true;
+}
+
+struct SharedMemoryHostMapSelection {
+  bool host_visible = false;
+  bool host_coherent = false;
+  bool uncached_fallback = false;
+  uint32_t memory_type_index = UINT32_MAX;
+};
+
+// Selects a host-mappable device-local memory type for the dense 512 MiB
+// VulkanSharedMemory buffer:
+// 1. Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED | HOST_COHERENT.
+// 2. Accept DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED (requires flush/inval).
+// 3. Only when the device exposes NO host_cached types at all (e.g., Arm Mali
+//    and Mesa PanVK after enforce_host_coherent_readback masks non-coherent
+//    types, #192/#167/#168), fall back to DEVICE_LOCAL | HOST_VISIBLE |
+//    HOST_COHERENT: ChooseHostMemoryType staging readback already falls back
+//    to that exact same uncached type when host_cached == 0, so direct mapping
+//    eliminates redundant vkCmdCopyBuffer + pass breaks without worsening CPU
+//    read caching.
+// Discrete ReBAR GPUs still expose host_cached != 0 (system RAM), so they
+// never take branch (3) and keep cached staging readback + sparse memory.
+inline SharedMemoryHostMapSelection SelectSharedMemoryHostMapType(
+    bool allow_host_visible, uint32_t buffer_memory_type_bits,
+    uint32_t device_local, uint32_t host_visible, uint32_t host_cached,
+    uint32_t host_coherent) {
+  SharedMemoryHostMapSelection out;
+  if (!allow_host_visible) {
+    return out;
+  }
+  const uint32_t dl_hv = buffer_memory_type_bits & device_local & host_visible;
+  uint32_t idx = UINT32_MAX;
+  if (FindFirstMemoryTypeBit(dl_hv & host_cached & host_coherent, idx)) {
+    out.host_visible = true;
+    out.host_coherent = true;
+    out.memory_type_index = idx;
+  } else if (FindFirstMemoryTypeBit(dl_hv & host_cached, idx)) {
+    out.host_visible = true;
+    out.host_coherent = false;
+    out.memory_type_index = idx;
+  } else if (host_cached == 0u &&
+             FindFirstMemoryTypeBit(dl_hv & host_coherent, idx)) {
+    out.host_visible = true;
+    out.host_coherent = true;
+    out.uncached_fallback = true;
+    out.memory_type_index = idx;
+  }
+  return out;
+}
+
 }  // namespace vulkan
 }  // namespace gpu
 }  // namespace xe

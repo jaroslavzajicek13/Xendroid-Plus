@@ -233,14 +233,32 @@ bool VulkanSharedMemory::Initialize() {
       host_buffer_ == VK_NULL_HANDLE &&
       (readback_mode != ReadbackResolveMode::kDisabled ||
        cvars::memexport_enable);
-  const bool needs_host_mapping = uma_readback || zero_copy_upload_enabled ||
+  const bool wants_host_mapping = uma_readback || zero_copy_upload_enabled ||
                                   readback_or_memexport_no_host_buf;
+  const ui::vulkan::VulkanDevice::MemoryTypes& pre_memory_types =
+      vulkan_device->memory_types();
+  const bool device_can_host_map =
+      SelectSharedMemoryHostMapType(
+          cvars::vulkan_shared_memory_host_visible, UINT32_MAX,
+          pre_memory_types.device_local, pre_memory_types.host_visible,
+          pre_memory_types.host_cached, pre_memory_types.host_coherent)
+          .host_visible;
+  const bool needs_host_mapping = wants_host_mapping && device_can_host_map;
   if (needs_host_mapping && cvars::vulkan_sparse_shared_memory) {
     XELOGI(
         "Shared memory: sparse binding bypassed for dense host-mapped 512 MB "
         "buffer (reason: {})",
         DescribeDenseSharedMemoryReason(uma_readback, zero_copy_upload_enabled,
                                         readback_or_memexport_no_host_buf));
+  } else if (wants_host_mapping && !device_can_host_map &&
+             cvars::vulkan_sparse_shared_memory) {
+    XELOGI(
+        "Shared memory: keeping sparse binding (no eligible host-mappable "
+        "device-local memory type; cvar={} device_local={:#x} "
+        "host_visible={:#x} host_cached={:#x} host_coherent={:#x})",
+        cvars::vulkan_shared_memory_host_visible,
+        pre_memory_types.device_local, pre_memory_types.host_visible,
+        pre_memory_types.host_cached, pre_memory_types.host_coherent);
   }
   buffer_device_address_ = 0;
   bool buffer_has_bda = false;
@@ -360,35 +378,26 @@ bool VulkanSharedMemory::Initialize() {
           memory_types.device_local &&
           (memory_types.device_local & memory_types.host_visible) ==
               memory_types.device_local;
-      buffer_host_visible = false;
-      buffer_host_coherent = false;
-      if (cvars::vulkan_shared_memory_host_visible) {
-        const uint32_t cached_coherent = buffer_memory_type_bits &
-                                         memory_types.device_local &
-                                         memory_types.host_visible &
-                                         memory_types.host_cached &
-                                         memory_types.host_coherent;
-        const uint32_t cached = buffer_memory_type_bits &
-                                memory_types.device_local &
-                                memory_types.host_visible &
-                                memory_types.host_cached;
-        if (xe::bit_scan_forward(cached_coherent, &buffer_memory_type_)) {
-          buffer_host_visible = true;
-          buffer_host_coherent = true;
-        } else if (xe::bit_scan_forward(cached, &buffer_memory_type_)) {
-          buffer_host_visible = true;
-        }
+      const SharedMemoryHostMapSelection host_map_sel =
+          SelectSharedMemoryHostMapType(
+              cvars::vulkan_shared_memory_host_visible, buffer_memory_type_bits,
+              memory_types.device_local, memory_types.host_visible,
+              memory_types.host_cached, memory_types.host_coherent);
+      buffer_host_visible = host_map_sel.host_visible;
+      buffer_host_coherent = host_map_sel.host_coherent;
+      if (buffer_host_visible) {
+        buffer_memory_type_ = host_map_sel.memory_type_index;
       }
       XELOGI(
           "Shared memory: host-map decision: cvar={} is_uma={} bda={} "
           "type_bits={:#x} device_local={:#x} host_visible={:#x} "
           "host_cached={:#x} host_coherent={:#x} -> host_visible={} "
-          "coherent={}",
+          "coherent={} uncached_fallback={}",
           cvars::vulkan_shared_memory_host_visible, is_uma, try_bda,
           buffer_memory_type_bits, memory_types.device_local,
           memory_types.host_visible, memory_types.host_cached,
           memory_types.host_coherent, buffer_host_visible,
-          buffer_host_coherent);
+          buffer_host_coherent, host_map_sel.uncached_fallback);
 
       if (!buffer_host_visible &&
           !xe::bit_scan_forward(

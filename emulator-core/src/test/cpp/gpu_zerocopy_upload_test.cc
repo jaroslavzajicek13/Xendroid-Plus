@@ -485,6 +485,81 @@ void TestSourceContracts(const fs::path& cpp_root) {
            std::string::npos);
   ZC_CHECK(cp_cc.find("debug.xendroid.gpu_thread_nice") != std::string::npos);
   ZC_CHECK(cp_cc.find("setpriority(PRIO_PROCESS, 0,") != std::string::npos);
+
+  // 4. SharedMemory host-map helper contracts (#192/#167/#168 Mali/PanVK).
+  const size_t first_sel =
+      vk_shmem_cc.find("SelectSharedMemoryHostMapType(");
+  ZC_CHECK(first_sel != std::string::npos);
+  const size_t second_sel =
+      vk_shmem_cc.find("SelectSharedMemoryHostMapType(", first_sel + 1);
+  ZC_CHECK(second_sel != std::string::npos);
+  ZC_CHECK(vk_shmem_cc.find("uncached_fallback={}") != std::string::npos);
+}
+
+void TestSharedMemoryHostMapSelection() {
+  using xe::gpu::vulkan::SelectSharedMemoryHostMapType;
+
+  // 1. Adreno cached-coherent (DL=0x1, HV=0x1, HC=0x1, HCoh=0x1).
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x1u, 0x1u, 0x1u, 0x1u);
+    ZC_CHECK(s.host_visible && s.host_coherent && !s.uncached_fallback &&
+             s.memory_type_index == 0u);
+  }
+  // 2. Cached non-coherent (DL=0x3, HV=0x2, HC=0x2, HCoh=0x0).
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x3u, 0x2u, 0x2u, 0x0u);
+    ZC_CHECK(s.host_visible && !s.host_coherent && !s.uncached_fallback &&
+             s.memory_type_index == 1u);
+  }
+  // 3. Mali-G615/G77 after enforce_host_coherent_readback (DL=0xB, HV=0x1, HC=0x0, HCoh=0x1).
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0xBu, 0x1u, 0x0u, 0x1u);
+    ZC_CHECK(s.host_visible && s.host_coherent && s.uncached_fallback &&
+             s.memory_type_index == 0u);
+  }
+  // 4. PanVK after enforce_host_coherent_readback (DL=0x7, HV=0x2, HC=0x0, HCoh=0x2).
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x7u, 0x2u, 0x0u, 0x2u);
+    ZC_CHECK(s.host_visible && s.host_coherent && s.uncached_fallback &&
+             s.memory_type_index == 1u);
+  }
+  // 5. Coherent outside device_local (DL=0x1, HV=0x2, HC=0x0, HCoh=0x2) -> sparse preserved.
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x1u, 0x2u, 0x0u, 0x2u);
+    ZC_CHECK(!s.host_visible && s.memory_type_index == UINT32_MAX);
+  }
+  // 6. Discrete ReBAR GPU (DL=0x3, HV=0x6, HC=0x4, HCoh=0x6) -> never map uncached ReBAR.
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x3u, 0x6u, 0x4u, 0x6u);
+    ZC_CHECK(!s.host_visible && s.memory_type_index == UINT32_MAX);
+  }
+  // 7. allow_host_visible=false on Adreno & Mali -> sparse preserved.
+  {
+    const auto sa =
+        SelectSharedMemoryHostMapType(false, 0xFFFFFFFFu, 0x1u, 0x1u, 0x1u, 0x1u);
+    const auto sm =
+        SelectSharedMemoryHostMapType(false, 0xFFFFFFFFu, 0xBu, 0x1u, 0x0u, 0x1u);
+    ZC_CHECK(!sa.host_visible && sa.memory_type_index == UINT32_MAX);
+    ZC_CHECK(!sm.host_visible && sm.memory_type_index == UINT32_MAX);
+  }
+  // 8. buffer_memory_type_bits excludes Type 0 on Mali -> fallback disabled.
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0x8u, 0x9u, 0x1u, 0x0u, 0x1u);
+    ZC_CHECK(!s.host_visible && s.memory_type_index == UINT32_MAX);
+  }
+  // 9. Uncached non-coherent only (DL=0x1, HV=0x1, HC=0x0, HCoh=0x0) -> rejected.
+  {
+    const auto s =
+        SelectSharedMemoryHostMapType(true, 0xFFFFFFFFu, 0x1u, 0x1u, 0x0u, 0x0u);
+    ZC_CHECK(!s.host_visible && s.memory_type_index == UINT32_MAX);
+  }
 }
 
 }  // namespace
@@ -494,6 +569,7 @@ int main(int argc, char** argv) {
   TestZeroCopySubmissionHazardTracking();
   TestCoalesceAlignedFlushRanges();
   TestSubpage4KBTracker();
+  TestSharedMemoryHostMapSelection();
   if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
     TestSourceContracts(fs::path(argv[1]));
   } else {
