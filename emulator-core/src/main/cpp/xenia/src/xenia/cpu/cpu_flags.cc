@@ -25,6 +25,12 @@ DEFINE_string(dump_functions_at, "",
               "<log dir>/fndump_<function address>.txt when first "
               "translated. Any address in a function selects it.",
               "CPU");
+DEFINE_bool(fcmp_ordered_compares, true,
+            "Where the backend's float compares are false for a NaN operand, "
+            "build the CR bits of fcmpu and fcmpo from them directly, with one "
+            "host compare shared by the bits, instead of masking each with a "
+            "NaN test of both operands. Same results.",
+            "CPU");
 DEFINE_bool(disassemble_functions, false,
             "Disassemble functions during generation.", "CPU");
 
@@ -101,10 +107,13 @@ DEFINE_bool(break_condition_truncate, true, "truncate value to 32-bits", "CPU");
 DEFINE_bool(break_on_debugbreak, true, "int3 on JITed __debugbreak requests.",
             "CPU");
 DEFINE_bool(
-    adpf_cpu_performance_hint, false,
-    "Android: register live guest CPU worker threads with an ADPF performance "
-    "hint session to stabilize CPU clocks under heavy load.",
+    adpf_cpu_performance_hint, true,
+    "Android: register active guest CPU worker threads (load >= 35%) and "
+    "GPU Commands with an ADPF performance hint session targeting the real "
+    "frame-cap deadline (<= 33.3 ms) so big/prime cores stay engaged under "
+    "heavy load.",
     "CPU");
+UPDATE_from_bool(adpf_cpu_performance_hint, 2026, 12, 6, 12, false);
 DEFINE_bool(
     jit_warmup_jprof, true,
     "Persist discovered guest function addresses in a per-title .jprof cache "

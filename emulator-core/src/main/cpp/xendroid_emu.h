@@ -82,6 +82,7 @@ public:
 
     std::atomic<bool> emu_thr_quit_requested;
     std::thread emu_thr;
+    uint32_t boot_title_id_ = 0;
 
     template <typename T, typename... Args>
     class Factory {

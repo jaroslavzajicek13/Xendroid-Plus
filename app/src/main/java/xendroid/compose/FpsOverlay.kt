@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.hardware.BatteryState
 import android.os.BatteryManager
 import android.os.Build
@@ -13,9 +14,14 @@ import android.view.InputDevice
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,6 +36,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -84,6 +91,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import xendroid.compose.ui.design.XdFonts
+import xendroid.compose.ui.design.horizontalScrollFade
 import xendroid.compose.ui.ingame.HudTone
 import xendroid.compose.ui.ingame.PanelSection
 import xendroid.compose.ui.ingame.performancePanelSections
@@ -397,20 +405,7 @@ fun FpsOverlay(
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     val currentContainerSize by rememberUpdatedState(containerSize)
 
-    var fps by remember { mutableStateOf(0.0) }
-    var frameMs by remember { mutableStateOf(0.0) }
-    var presentSubmissionsPerSecond by remember { mutableStateOf<Double?>(null) }
-    var cpu by remember { mutableStateOf(0f) }
-    var gpu by remember { mutableStateOf<Int?>(null) }
-    var ramUsed by remember { mutableStateOf(0L) }
-    var ramTotal by remember { mutableStateOf(0L) }
-    var batTemp by remember { mutableStateOf(0f) }
-    var socTemp by remember { mutableStateOf<Float?>(null) }
-    var power by remember { mutableStateOf<PowerReading?>(null) }
-    var gpuMemory by remember { mutableStateOf<Long?>(null) }
-    var controllerBattery by remember { mutableStateOf<Int?>(null) }
-    var fgFps by remember { mutableStateOf<Double?>(null) }
-    var zeroFg by remember { mutableStateOf<ZeroFgHudReadout?>(null) }
+    var sample by remember { mutableStateOf(HudSample()) }
     val batteryEstimate = remember { BatteryTimeEstimate() }
 
     LaunchedEffect(pollHz, compact, metrics) {
@@ -427,6 +422,12 @@ fun FpsOverlay(
         var tick = 0L
         var previousGenerated = -1L
         var previousGeneratedNs = 0L
+        var currentSubmissions = sample.submissionsPerSecond
+        var currentPower = sample.power
+        var currentGpuMemory = sample.gpuMemory
+        var currentControllerBattery = sample.controllerBattery
+        var currentFgFps = sample.fgFps
+        var currentZeroFg = sample.zeroFg
 
         while (true) {
             val currentFps = session.averageFps()
@@ -442,16 +443,20 @@ fun FpsOverlay(
                 val zeroFgOutputActive = session.zeroFgMainSurfaceActive()
                 val zeroFgSample = ZeroFgHudReadout(session.zeroFgMode(), zeroFgOutputActive,
                     if (zeroFgOutputActive) session.outputFps() else null)
-                zeroFg = zeroFgSample
-                fgFps = if (zeroFgOutputActive) zeroFgSample.measuredOutputFps
+                currentZeroFg = zeroFgSample
+                currentFgFps = if (zeroFgOutputActive) zeroFgSample.measuredOutputFps
                     else if (active && previousGenerated >= 0 && state!!.generated >= previousGenerated)
                         currentFps + (state.generated - previousGenerated) * 1e9 / (generatedNs - previousGeneratedNs) else null
                 previousGenerated = if (active) state!!.generated else -1L
                 previousGeneratedNs = generatedNs
             }
             if (compact) {
-                fps = currentFps
-                frameMs = currentFrameMs
+                sample = sample.copy(
+                    fps = currentFps,
+                    frameMs = currentFrameMs,
+                    fgFps = currentFgFps,
+                    zeroFg = currentZeroFg,
+                )
                 delay(periodMs)
                 continue
             }
@@ -459,16 +464,16 @@ fun FpsOverlay(
             if (HudMetric.HOST_SUBMISSIONS in metrics) {
                 val presentCount = session.hostPresentSubmissionCount()
                 val presentNs = SystemClock.elapsedRealtimeNanos()
-                presentSubmissionsPerSecond = presentSubmissionRate(
+                currentSubmissions = presentSubmissionRate(
                     previousPresentCount, presentCount, presentNs - previousPresentNs,
                 )
                 previousPresentCount = presentCount
                 previousPresentNs = presentNs
             }
 
-            var nextPower = power
-            var nextGpuMemory = gpuMemory
-            var nextControllerBattery = controllerBattery
+            var nextPower = currentPower
+            var nextGpuMemory = currentGpuMemory
+            var nextControllerBattery = currentControllerBattery
             val stats = withContext(Dispatchers.IO) {
                 if (HudMetric.GPU in metrics && !gpuSourceProbed) {
                     gpuSource = findGpuSource()
@@ -533,29 +538,44 @@ fun FpsOverlay(
                 Triple(cpuUsage, gpuUsage, ram) to (bTemp to sTemp)
             }
 
-            fps = currentFps
-            frameMs = currentFrameMs
-            cpu = stats.first.first
-            gpu = stats.first.second // an unreadable counter leaves the row out, never a stale percent
-            ramUsed = stats.first.third.first
-            ramTotal = stats.first.third.second
-            batTemp = stats.second.first
-            socTemp = stats.second.second
-            power = nextPower
-            gpuMemory = nextGpuMemory
-            controllerBattery = nextControllerBattery
+            currentPower = nextPower
+            currentGpuMemory = nextGpuMemory
+            currentControllerBattery = nextControllerBattery
+            sample = HudSample(
+                fps = currentFps,
+                frameMs = currentFrameMs,
+                submissionsPerSecond = currentSubmissions,
+                cpu = stats.first.first,
+                gpu = stats.first.second, // an unreadable counter leaves the row out, never a stale percent
+                ramUsed = stats.first.third.first,
+                ramTotal = stats.first.third.second,
+                batteryCelsius = stats.second.first,
+                socCelsius = stats.second.second,
+                power = currentPower,
+                gpuMemory = currentGpuMemory,
+                controllerBattery = currentControllerBattery,
+                fgFps = currentFgFps,
+                zeroFg = currentZeroFg,
+            )
 
             delay(periodMs)
         }
     }
 
-    val sample = HudSample(fps, frameMs, presentSubmissionsPerSecond, cpu, gpu, ramUsed, ramTotal, batTemp, socTemp, power, gpuMemory, controllerBattery, fgFps, zeroFg)
     val graph = if (style.graph) history else null
     if (style.layout == HudLayout.HORIZONTAL) {
         // Round 2: a bar along the top or the bottom; a pinch sizes it, kept for this game.
+        val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+        val cutoutSides = if (portrait && style.edge == HudEdge.TOP) {
+            WindowInsetsSides.Horizontal + WindowInsetsSides.Top
+        } else {
+            WindowInsetsSides.Horizontal
+        }
         Box(modifier.fillMaxSize()) {
             HudBar(sample, detail, metrics, look, style, scale, baseFontSizeSp, graph, panelSections,
-                Modifier.align(if (style.edge == HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter)
+                Modifier
+                    .align(if (style.edge == HudEdge.TOP) Alignment.TopCenter else Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(cutoutSides))
                     .pointerInput(titleId) {
                         detectTransformGestures { _, _, zoom, _ ->
                             scale = (scale * zoom).coerceIn(HudPlacements.MIN_SCALE, HudPlacements.MAX_SCALE)
@@ -784,11 +804,13 @@ internal fun HudBar(
 ) {
     val text = hudTextStyle(look, baseFontSizeSp, scale)
     val lines = if (detail == HudDetail.COMPACT) hudLines(sample, emptySet()).take(1) else hudLines(sample, metrics)
+    val barScroll = rememberScrollState()
     val bar: @Composable () -> Unit = {
         Row(
             Modifier.padding(top = if (style.edge == HudEdge.TOP) (4 * scale).dp else 0.dp, bottom = if (style.edge == HudEdge.BOTTOM) (4 * scale).dp else 0.dp)
                 .hudBackground(look, style, scale)
-                .horizontalScroll(rememberScrollState())
+                .horizontalScrollFade(barScroll)
+                .horizontalScroll(barScroll)
                 .padding(horizontal = (10 * scale).dp, vertical = (4 * scale).dp),
             horizontalArrangement = Arrangement.spacedBy((12 * scale).dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -822,6 +844,7 @@ internal fun HudBar(
 @Composable
 private fun FpsGraph(samples: List<Float>, colors: Float, modifier: Modifier) {
     val line = lerp(HudText, HudGood, colors)
+    val path = remember { Path() }
     Canvas(modifier) {
         if (samples.size < 2) return@Canvas
         val top = maxOf(60f, samples.max())
@@ -829,7 +852,7 @@ private fun FpsGraph(samples: List<Float>, colors: Float, modifier: Modifier) {
         drawLine(Color.White.copy(alpha = 0.16f), Offset(0f, guide), Offset(size.width, guide), strokeWidth = 1f)
         val step = size.width / (HISTORY - 1)
         val start = size.width - step * (samples.size - 1)
-        val path = Path()
+        path.reset()
         samples.forEachIndexed { i, fps ->
             val x = start + step * i
             val y = size.height * (1f - (fps / top).coerceIn(0f, 1f))

@@ -231,7 +231,7 @@ void COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(
         // PrepareTilingBandDraw() -> GuestReadPtrOffset() produces the exact
         // same key as the uncached PM4 decoder.
         reader_.set_read_offset(op.post_packet_byte_offset);
-        if (XE_UNLIKELY(tiling_band_ >= 0) &&
+        if (XE_UNLIKELY(tiling_band_ >= 0 || tiling_band_select_dirty_) &&
             !COMMAND_PROCESSOR::PrepareTilingBandDraw()) {
           ++guest_sync_count_;
           break;
@@ -277,6 +277,7 @@ void COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(
       case IbOpKind::kBinSelectHi:
         bin_select_ = (bin_select_ & 0xFFFFFFFFull) |
                       (static_cast<uint64_t>(op.arg0) << 32);
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         break;
       case IbOpKind::kBinMask:
         bin_mask_ = (static_cast<uint64_t>(op.arg0) << 32) | op.arg1;
@@ -980,6 +981,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         }
         bin_select_ = (bin_select_ & 0xFFFFFFFFull) |
                       (static_cast<uint64_t>(value) << 32);
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         if (XE_UNLIKELY(bin_trace_.frames_left)) {
           COMMAND_PROCESSOR::BinTraceSetBin(
               true, COMMAND_PROCESSOR::GuestReadPtrOffset(-8));
@@ -1190,6 +1192,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
     COMMAND_PROCESSOR::FrameStatsEndSwap(fs_swap_begin);
     COMMAND_PROCESSOR::FrameHintEndFrame();
   }
+  COMMAND_PROCESSOR::OnTilingBandEndFrame();
   COMMAND_PROCESSOR::BinTraceEndFrame();
   COMMAND_PROCESSOR::OnPm4IbCacheEndFrame();
 
@@ -1403,6 +1406,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
   } while (!matched);
 
+  if (probe_begin_ns) {
+    COMMAND_PROCESSOR::ResetStrictZpdIdleTimer();
+  }
   if (unmet_begin_ns) {
     COMMAND_PROCESSOR::FrameStatsEndWaitRegMem(unmet_begin_ns);
   }
@@ -1955,7 +1961,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3Draw(
   }
 
   // merge_tiling_bands: draws of an earlier band aren't repeated.
-  if (draw_succeeded && XE_UNLIKELY(tiling_band_ >= 0) &&
+  if (draw_succeeded &&
+      XE_UNLIKELY(tiling_band_ >= 0 || tiling_band_select_dirty_) &&
       !COMMAND_PROCESSOR::PrepareTilingBandDraw()) {
     ++guest_sync_count_;
     return true;

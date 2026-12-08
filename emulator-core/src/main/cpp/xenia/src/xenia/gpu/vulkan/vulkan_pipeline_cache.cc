@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
+#include "xenia/gpu/vulkan/sample_locations_logic.h"
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +40,7 @@
 #include "xenia/gpu/spirv_builtin_geometry_shader.h"
 #include "xenia/gpu/spirv_compatibility.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
@@ -2164,8 +2166,13 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
       return false;
     }
   } else if (depth_float24_convert_in_pixel_shader() &&
-             (description.depth_write_enable ||
-              description.depth_compare_op != xenos::CompareFunction::kAlways) &&
+             wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+                 description.depth_write_enable ||
+                     description.depth_compare_op !=
+                         xenos::CompareFunction::kAlways,
+                 description.depth_write_enable != 0,
+                 uint32_t(description.depth_compare_op),
+                 render_target_cache_.depth_float24_round()) &&
              (description.render_pass_key.depth_and_color_used & 0b1) &&
              description.render_pass_key.depth_format ==
                  xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -2185,18 +2192,17 @@ bool VulkanPipelineCache::ConfigureShaderObjects(
   config_out.vertex_shader = vs_obj;
   config_out.fragment_shader = fs_obj;
 
-  const xenos::MsaaSamples host_msaa_samples =
-      description.render_pass_key.GetHostMsaaSamples();
-  if (host_msaa_samples == xenos::MsaaSamples::k2X &&
-      !render_target_cache_.IsMsaa2xSupported(
-          description.render_pass_key.depth_and_color_used != 0)) {
-    config_out.rasterization_samples = VK_SAMPLE_COUNT_4_BIT;
-    config_out.sample_mask = 0b1001;
-  } else {
-    config_out.rasterization_samples =
-        VkSampleCountFlagBits(uint32_t(1) << uint32_t(host_msaa_samples));
-    config_out.sample_mask = UINT32_MAX;
-  }
+  // BUG-12: align VK_EXT_shader_object rasterization samples with single-sample
+  // MSAA render-target storage to avoid RenderPass 1x vs draw 2x/4x VUIDs.
+  const resolve_opts::MultisampleRasterizationConfig msaa_cfg =
+      resolve_opts::ResolveMultisampleRasterizationConfig(
+          uint32_t(description.render_pass_key.GetHostMsaaSamples()),
+          render_target_cache_.msaa_single_sample_rasterization(),
+          render_target_cache_.IsMsaa2xSupported(
+              description.render_pass_key.depth_and_color_used != 0));
+  config_out.rasterization_samples =
+      VkSampleCountFlagBits(msaa_cfg.rasterization_samples);
+  config_out.sample_mask = msaa_cfg.sample_mask;
   config_out.alpha_to_coverage_enable =
       (description.alpha_to_coverage && cvars::host_alpha_to_coverage)
           ? VK_TRUE
@@ -2710,6 +2716,18 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
         description_out.depth_compare_op = normalized_depth_control.zfunc;
       } else {
         description_out.depth_compare_op = xenos::CompareFunction::kAlways;
+      }
+      if (!pixel_shader && depth_float24_convert_in_pixel_shader() &&
+          render_pass_key.depth_format ==
+              xenos::DepthRenderTargetFormat::kD24FS8 &&
+          !wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+              description_out.depth_write_enable ||
+                  description_out.depth_compare_op !=
+                      xenos::CompareFunction::kAlways,
+              description_out.depth_write_enable != 0,
+              uint32_t(description_out.depth_compare_op),
+              render_target_cache_.depth_float24_round())) {
+        description_out.depth_only_skip_float24 = 1;
       }
       if (normalized_depth_control.stencil_enable) {
         description_out.stencil_test_enable = 1;
@@ -3446,9 +3464,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     if (edram_fragment_shader_interlock) {
       shader_stage_fragment.module = depth_only_fragment_shader_;
     } else if (depth_float24_convert_in_pixel_shader() &&
-               (description.depth_write_enable ||
-                description.depth_compare_op !=
-                    xenos::CompareFunction::kAlways) &&
+               wave7_spirv::ShouldUseFloat24DepthOnlySubstitute(
+                   dynamic_state_capabilities_.extended_dynamic_state,
+                   description.depth_only_skip_float24 != 0,
+                   description.depth_write_enable ||
+                       description.depth_compare_op !=
+                           xenos::CompareFunction::kAlways,
+                   description.depth_write_enable != 0,
+                   uint32_t(description.depth_compare_op),
+                   render_target_cache_.depth_float24_round()) &&
                (description.render_pass_key.depth_and_color_used & 0b1) &&
                description.render_pass_key.depth_format ==
                    xenos::DepthRenderTargetFormat::kD24FS8) {
@@ -3612,23 +3636,81 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   multisample_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   // 4x MSAA attachments stored at 2x (host_2x) rasterize with 2 samples.
-  const xenos::MsaaSamples host_msaa_samples =
-      description.render_pass_key.GetHostMsaaSamples();
-  if (host_msaa_samples == xenos::MsaaSamples::k2X &&
-      !render_target_cache_.IsMsaa2xSupported(
+  // BUG-12: when vulkan_msaa_single_sample_storage is active, host render
+  // passes and images are forced to VK_SAMPLE_COUNT_1_BIT, so pipeline
+  // rasterizationSamples (and sample_mask / sampleShadingEnable) must match.
+  const resolve_opts::MultisampleRasterizationConfig msaa_cfg =
+      resolve_opts::ResolveMultisampleRasterizationConfig(
+          uint32_t(description.render_pass_key.GetHostMsaaSamples()),
           !edram_fragment_shader_interlock &&
-          description.render_pass_key.depth_and_color_used != 0)) {
+              render_target_cache_.msaa_single_sample_rasterization(),
+          render_target_cache_.IsMsaa2xSupported(
+              !edram_fragment_shader_interlock &&
+              description.render_pass_key.depth_and_color_used != 0));
+  const xenos::MsaaSamples host_msaa_samples =
+      xenos::MsaaSamples(msaa_cfg.effective_host_msaa);
+  multisample_state.rasterizationSamples =
+      VkSampleCountFlagBits(msaa_cfg.rasterization_samples);
+  sample_mask = msaa_cfg.sample_mask;
+  if (msaa_cfg.use_sample_mask) {
     // Using sample 0 as 0 and 3 as 1 for 2x instead (not exactly the same
     // sample locations, but still top-left and bottom-right - however, this can
     // be adjusted with custom sample locations).
-    multisample_state.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
-    sample_mask = 0b1001;
     // TODO(Triang3l): Research sample mask behavior without attachments (in
     // Direct3D, it's completely ignored in this case).
     multisample_state.pSampleMask = &sample_mask;
-  } else {
-    multisample_state.rasterizationSamples =
-        VkSampleCountFlagBits(uint32_t(1) << uint32_t(host_msaa_samples));
+  }
+  // BUG-21 (#1271): Static Xenos MSAA 2x/4x hardware sample locations via
+  // VK_EXT_sample_locations. Gated on variableSampleLocations == VK_TRUE so
+  // internal pipelines (in-pass resolve, clears, transfers with
+  // sampleLocationsEnable = VK_FALSE) safely share dynamic rendering passes.
+  VkPipelineSampleLocationsStateCreateInfoEXT sample_locations_state = {};
+  VkSampleLocationEXT xenos_sample_locations_vk[4] = {};
+  uint8_t sample_locations_enabled = 0;
+  {
+    const auto& dev_props = vulkan_device->properties();
+    sample_locations::SampleLocationsCapabilities sl_caps{};
+    sl_caps.extension_enabled =
+        vulkan_device->extensions().ext_EXT_sample_locations;
+    sl_caps.variable_sample_locations = dev_props.variableSampleLocations;
+    sl_caps.sample_location_sample_counts =
+        uint32_t(dev_props.sampleLocationSampleCounts);
+    sl_caps.max_grid_width = dev_props.maxSampleLocationGridSize.width;
+    sl_caps.max_grid_height = dev_props.maxSampleLocationGridSize.height;
+    sl_caps.coordinate_range_min = dev_props.sampleLocationCoordinateRange[0];
+    sl_caps.coordinate_range_max = dev_props.sampleLocationCoordinateRange[1];
+    sl_caps.sub_pixel_bits = dev_props.sampleLocationSubPixelBits;
+    if (sample_locations::CanUseCustomSampleLocationsForSamples(
+            sl_caps, msaa_cfg.rasterization_samples,
+            edram_fragment_shader_interlock,
+            render_target_cache_.msaa_single_sample_rasterization())) {
+      sample_locations::SampleLocation2D mapped[4] = {};
+      const uint32_t mapped_count =
+          sample_locations::BuildXenosHostSampleLocations(
+              msaa_cfg.rasterization_samples, msaa_cfg.use_sample_mask,
+              sl_caps.coordinate_range_min, sl_caps.coordinate_range_max,
+              mapped);
+      if (mapped_count == msaa_cfg.rasterization_samples) {
+        for (uint32_t i = 0; i < mapped_count; ++i) {
+          xenos_sample_locations_vk[i] = {mapped[i].x, mapped[i].y};
+        }
+        sample_locations_state.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+        sample_locations_state.sampleLocationsEnable = VK_TRUE;
+        sample_locations_state.sampleLocationsInfo.sType =
+            VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+        sample_locations_state.sampleLocationsInfo.sampleLocationsPerPixel =
+            multisample_state.rasterizationSamples;
+        sample_locations_state.sampleLocationsInfo.sampleLocationGridSize = {1,
+                                                                             1};
+        sample_locations_state.sampleLocationsInfo.sampleLocationsCount =
+            mapped_count;
+        sample_locations_state.sampleLocationsInfo.pSampleLocations =
+            xenos_sample_locations_vk;
+        multisample_state.pNext = &sample_locations_state;
+        sample_locations_enabled = 1;
+      }
+    }
   }
   // Only with the option on: otherwise the pixel shaders emulate it, and a
   // stored description with the bit must not add the host's on top.
@@ -3658,14 +3740,25 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     const bool is_float24_substitute_fs =
         shader_stage_fragment.module == float24_truncate_fragment_shader_ ||
         shader_stage_fragment.module == float24_round_fragment_shader_;
+    const bool depth_state_needs_f24 =
+        dynamic_state_capabilities_.extended_dynamic_state
+            ? (creation_arguments.pixel_shader != nullptr ||
+               !description.depth_only_skip_float24)
+            : wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+                  description.depth_write_enable ||
+                      description.depth_compare_op !=
+                          xenos::CompareFunction::kAlways,
+                  description.depth_write_enable != 0,
+                  uint32_t(description.depth_compare_op),
+                  render_target_cache_.depth_float24_round());
     if (wave7_spirv::ShouldEnableSampleRateShading(
             edram_fragment_shader_interlock,
             host_msaa_samples != xenos::MsaaSamples::k1X,
             vulkan_device->properties().sampleRateShading,
             fragment_shader_override != VK_NULL_HANDLE,
             creation_arguments.pixel_shader != nullptr, ps_writes_f24,
-            draw_samples_as_pixels, ps_writes_depth,
-            is_float24_substitute_fs)) {
+            draw_samples_as_pixels, ps_writes_depth, is_float24_substitute_fs,
+            depth_state_needs_f24)) {
       multisample_state.sampleShadingEnable = VK_TRUE;
       multisample_state.minSampleShading = 1.0f;
     }
@@ -3711,6 +3804,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       depth_stencil_state.back.compareOp =
           VkCompareOp(uint32_t(VK_COMPARE_OP_NEVER) +
                       uint32_t(description.stencil_back_compare_op));
+      // The masks are always dynamic here (outside fragment shader interlock),
+      // so the spec ignores these values, but Arm drivers before r43 break the
+      // dynamic write mask with discard / alpha to coverage when the static
+      // one is 0 (ANGLE useNonZeroStencilWriteMaskStaticState). Ported from
+      // dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 742e314.
+      depth_stencil_state.front.compareMask = 0xFF;
+      depth_stencil_state.front.writeMask = 0xFF;
+      depth_stencil_state.back.compareMask = 0xFF;
+      depth_stencil_state.back.writeMask = 0xFF;
     }
   }
 
@@ -4127,6 +4229,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
                        sizeof(pipeline_create_info.layout));
     XXH3_64bits_update(&hstate, &depth_stencil_state,
                        sizeof(depth_stencil_state));
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
     XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
@@ -4167,6 +4271,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     XXH3_64bits_update(&hstate, color_blend_attachments,
                        sizeof(VkPipelineColorBlendAttachmentState) *
                            color_blend_state.attachmentCount);
+    XXH3_64bits_update(&hstate, &sample_locations_enabled,
+                       sizeof(sample_locations_enabled));
     XXH3_64bits_update(&hstate, &multisample_state.rasterizationSamples,
                        sizeof(multisample_state.rasterizationSamples));
     XXH3_64bits_update(&hstate, &multisample_state.sampleShadingEnable,
@@ -4496,6 +4602,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
   }
   if (command_processor_.use_descriptor_buffer()) {
     vk_pipeline_cache_name += ".dbuf";
+  }
+  if (render_target_cache_.msaa_single_sample_rasterization()) {
+    vk_pipeline_cache_name += ".msaa1x";
   }
   vk_pipeline_cache_path_ =
       shader_storage_local_root / (vk_pipeline_cache_name + ".vk.bin");

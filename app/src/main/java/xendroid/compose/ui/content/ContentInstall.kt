@@ -29,6 +29,21 @@ sealed interface ContentInstallState {
     data class Failed(val message: String) : ContentInstallState
 }
 
+/** XUID (hex) of the profile signed in to slot 0, else the first profile, else "".
+ *  Imported saved-game packages are installed under it: a game only looks for its saves
+ *  under the signed-in profile (DEGROUCHO/xendroid-mali a741b69). Blocking: off-main. */
+fun saveOwnerXuid(context: Context): String = runCatching {
+    val handle = xendroid.compose.settings.ConfigStore(context).openLiveSnapshot()
+    val active = try {
+        handle.getString(xendroid.compose.data.ProfileSlots.SECTION, xendroid.compose.data.ProfileSlots.key(0))
+            ?.trim().orEmpty()
+    } finally { handle.closeDiscard() }
+    val profiles = xendroid.compose.core.EmulatorRuntime.emulator
+        ?.list_profiles(ContentPaths.contentRoot().absolutePath).orEmpty()
+    ((profiles.firstOrNull { it.xuid.equals(active, ignoreCase = true) } ?: profiles.firstOrNull())
+        ?.xuid).orEmpty().uppercase()
+}.getOrDefault("")
+
 /** Native install_content status -> human message. Shared by both VMs. */
 fun installReasonFor(context: Context, status: Int): String = when (status) {
     -1 -> context.getString(R.string.pf_no_emulator)

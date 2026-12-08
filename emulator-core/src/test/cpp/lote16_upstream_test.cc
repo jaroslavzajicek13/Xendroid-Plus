@@ -194,8 +194,13 @@ void test_a64_lse_source_guard(const char* a64_dir_path) {
         }
       }
 
-      if (!std::regex_search(lines[i], lse_call)) continue;
+      std::smatch lse_match;
+      if (!std::regex_search(lines[i], lse_match, lse_call)) continue;
       ++lse_sites;
+      // LDAPR is ARMv8.3 FEAT_LRCPC, gated on kA64EmitLRCPC (HWCAP_LRCPC).
+      const char* guard_flag = lse_match[1].str().rfind("ldapr", 0) == 0
+                                   ? "kA64EmitLRCPC"
+                                   : "kA64EmitLSE";
       bool guarded = false;
       const size_t lookback = (i > 48) ? (i - 48) : 0;
       bool has_guard = false;
@@ -204,9 +209,9 @@ void test_a64_lse_source_guard(const char* a64_dir_path) {
       for (size_t j = lookback; j <= i; ++j) {
         const bool is_guard =
             (lines[j].find("if (") != std::string::npos &&
-             (lines[j].find("kA64EmitLSE") != std::string::npos ||
+             (lines[j].find(guard_flag) != std::string::npos ||
               lines[j].find("if (lse)") != std::string::npos)) ||
-            lines[j].find("kA64EmitLSE") != std::string::npos;
+            lines[j].find(guard_flag) != std::string::npos;
         if (is_guard && !has_guard) {
           has_guard = true;
           guard_depth = depth;
@@ -224,11 +229,13 @@ void test_a64_lse_source_guard(const char* a64_dir_path) {
       }
       guarded = has_guard;
       if (!guarded) {
-        std::fprintf(stderr, "Unguarded LSE call at %s:%zu: %s\n",
+        std::fprintf(stderr, "Unguarded LSE/RCPC call at %s:%zu: %s\n",
                      entry.path().filename().string().c_str(), i + 1,
                      lines[i].c_str());
       }
-      expect(guarded, "ARMv8.1 LSE instruction emitted without kA64EmitLSE guard");
+      expect(guarded,
+             "ARMv8.1 LSE / v8.3 RCPC instruction emitted without its "
+             "runtime feature guard");
     }
   }
   expect(found_sc_fn && files_checked > 0 && lse_sites >= 4,

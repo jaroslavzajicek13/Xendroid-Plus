@@ -530,7 +530,10 @@ uint32_t xeMmAllocatePhysicalMemoryEx(uint32_t flags, uint32_t region_size,
 
   // Check protection bits.
   if (!(protect_bits & (X_PAGE_READONLY | X_PAGE_READWRITE))) {
-    XELOGE("MmAllocatePhysicalMemoryEx: bad protection bits");
+    XELOGE(
+        "MmAllocatePhysicalMemoryEx: bad protection bits 0x{:X} "
+        "(flags=0x{:X} size=0x{:X})",
+        protect_bits, flags, region_size);
     return 0;
   }
 

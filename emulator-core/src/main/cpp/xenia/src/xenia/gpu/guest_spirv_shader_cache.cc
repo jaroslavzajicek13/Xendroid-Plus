@@ -16,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string_buffer.h"
+#include "xenia/gpu/gpu_spirv_wave7_helpers.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/spirv_shader.h"
@@ -89,6 +90,38 @@ uint64_t GuestSpirvShaderCache::GetVertexShaderModification(
       uint32_t((shader.writes_point_size_edge_flag_kill_vertex() & 0b100) &&
                !pa_cl_clip_cntl.vtx_kill_or);
 
+  // ClipDistance / CullDistance outputs need shaderClipDistance /
+  // shaderCullDistance. Arm Mali (Mali-G615 r44p1 reports both as false and
+  // maxClipDistances 0) crashes in its shader compiler (cmpbe_v2_compile_
+  // multiple_shaders, null dereference) on any vertex shader declaring them -
+  // Halo: Reach's Winter Contingency intro enables user clip planes. Without
+  // the feature the planes are dropped (unclipped geometry rather than a
+  // crash), and the "and" vertex kill falls back to the "or" one (NaN
+  // position W, culling when any vertex requests the kill). Ported from
+  // dfdx047/Xenolith 2dee72124.
+  const SpirvShaderTranslator::Features& translator_features =
+      translator_->features();
+  if (modification.vertex.user_clip_plane_count &&
+      !(modification.vertex.user_clip_plane_cull
+            ? translator_features.cull_distance
+            : translator_features.clip_distance)) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      XELOGW(
+          "Vulkan device lacks shader{}Distance - dropping guest user clip "
+          "planes (PA_CL_CLIP_CNTL ucp_ena {:02X})",
+          modification.vertex.user_clip_plane_cull ? "Cull" : "Clip",
+          user_clip_planes);
+    }
+    modification.vertex.user_clip_plane_count = 0;
+    modification.vertex.user_clip_plane_cull = 0;
+  }
+  if (modification.vertex.vertex_kill_and &&
+      !translator_features.cull_distance) {
+    modification.vertex.vertex_kill_and = 0;
+  }
+
   // For kPointListAsTriangleStrip the bit means output coordinates (only the
   // Vulkan fallback uses that host type). Otherwise it means output point size.
   if (host_vertex_shader_type ==
@@ -152,8 +185,19 @@ uint64_t GuestSpirvShaderCache::GetPixelShaderModification(
 
     using DepthStencilMode =
         SpirvShaderTranslator::Modification::DepthStencilMode;
+    // BUG-11 Level 1 / P1-3: Skip kFloat24* (and its accompanying sample-rate
+    // shading and gl_FragDepth) only when mathematically exact: depth writes
+    // disabled and (!depth_test_enable || compare_op in {kNever, kAlways} ||
+    // (compare_op == kLess && !depth_float24_round)). On Xenos, z_enable == 0
+    // also disables depth writes.
+    const bool depth_test_enable = normalized_depth_control.z_enable != 0;
+    const bool depth_write_enable =
+        depth_test_enable && normalized_depth_control.z_write_enable != 0;
     if (host_.depth_float24_convert_in_pixel_shader() &&
-        normalized_depth_control.z_enable &&
+        wave7_spirv::ShouldConvertDepthToFloat24ForDepthState(
+            depth_test_enable, depth_write_enable,
+            uint32_t(normalized_depth_control.zfunc),
+            host_.depth_float24_round()) &&
         regs.Get<reg::RB_DEPTH_INFO>().depth_format ==
             xenos::DepthRenderTargetFormat::kD24FS8) {
       modification.pixel.depth_stencil_mode =

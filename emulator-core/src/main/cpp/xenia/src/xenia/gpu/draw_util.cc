@@ -145,6 +145,14 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
       depthcontrol.zfunc == xenos::CompareFunction::kAlways) {
     depthcontrol.z_enable = 0;
   }
+  // With the NEVER test no sample passes, so a depth write can never happen -
+  // and Mali drivers can crash on depth writes combined with a NEVER test.
+  // Stencil depth-fail operations still apply. Ported from dfdx047/Xenolith
+  // 25e19f1fb / DEGROUCHO/xendroid-mali 79439d1.
+  if (depthcontrol.z_enable &&
+      depthcontrol.zfunc == xenos::CompareFunction::kNever) {
+    depthcontrol.z_write_enable = 0;
+  }
   // Stencil is more complex and is expected to be usually enabled explicitly
   // when needed.
   return depthcontrol;
@@ -153,10 +161,10 @@ reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs) {
 bool GetHostDepthPolygonOffsetIfNeeded(
     const RegisterFile& regs, bool primitive_polygonal,
     reg::RB_DEPTHCONTROL normalized_depth_control,
-    uint32_t normalized_color_mask,
-    HostDepthPolygonOffset& polygon_offset_out) {
+    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out,
+    bool force_unorm_fallback) {
   polygon_offset_out = {};
-  if (!cvars::depth_bias_shader_offset) {
+  if (!cvars::depth_bias_shader_offset && !force_unorm_fallback) {
     return false;
   }
 
@@ -205,6 +213,9 @@ bool GetHostDepthPolygonOffsetIfNeeded(
 constexpr int8_t kD3D10StandardSamplePositions2x[2][2] = {{4, 4}, {-4, -4}};
 constexpr int8_t kD3D10StandardSamplePositions4x[4][2] = {
     {-2, -6}, {6, -2}, {-6, 2}, {2, 6}};
+constexpr int8_t kXenosSamplePositions2x[2][2] = {{0, -4}, {0, 4}};
+constexpr int8_t kXenosSamplePositions4x[4][2] = {
+    {-4, -4}, {4, -4}, {-4, 4}, {4, 4}};
 
 void GetPreferredFacePolygonOffset(const RegisterFile& regs,
                                    bool primitive_polygonal, float& scale_out,

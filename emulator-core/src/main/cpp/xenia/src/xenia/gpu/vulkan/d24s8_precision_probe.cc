@@ -336,30 +336,19 @@ bool RunD24S8PrecisionProbe(const ui::vulkan::VulkanDevice* vulkan_device,
   uint32_t words[kD24S8ProbeValueCount] = {};
   std::memcpy(words, res.readback_mapped, sizeof(words));
 
-  size_t mismatch_index = 0;
-  if (!EvaluateD24S8ProbeReadback(words, kD24S8ProbeValueCount,
-                                  &mismatch_index)) {
-    const uint32_t expected_word =
-        mismatch_index < kD24S8ProbeValueCount
-            ? kD24S8ProbeValues[mismatch_index]
-            : 0u;
-    const uint32_t actual_24bit =
-        mismatch_index < kD24S8ProbeValueCount
-            ? (words[mismatch_index] & 0x00FFFFFFu)
-            : 0u;
-    const double ulp_err =
-        D24S8ProbeMismatchUlpDelta(expected_word, actual_24bit);
+  if (!EvaluateD24S8ProbeReadbackSplit(words, kD24S8ProbeValueCount, &result)) {
+    const double ulp_err = D24S8ProbeMismatchUlpDelta(result.expected_word,
+                                                      result.actual_word);
     XELOGW(
         "D24S8PrecisionProbe: mismatch at index={} expected=0x{:06X} "
-        "actual=0x{:06X} delta={} ulp_err={:+.6f}",
-        mismatch_index, expected_word, actual_24bit,
-        static_cast<int32_t>(actual_24bit) -
-            static_cast<int32_t>(expected_word),
-        ulp_err);
+        "actual=0x{:06X} delta={} ulp_err={:+.6f} "
+        "(passed_unorm24_24bit={}, passed_bit_exact_aliasing={})",
+        result.first_mismatch_index, result.expected_word, result.actual_word,
+        static_cast<int32_t>(result.actual_word) -
+            static_cast<int32_t>(result.expected_word),
+        ulp_err, result.passed_unorm24_24bit,
+        result.passed_bit_exact_aliasing);
     result.status = D24S8ProbeStatus::kPrecisionMismatch;
-    result.first_mismatch_index = mismatch_index;
-    result.expected_word = expected_word;
-    result.actual_word = actual_24bit;
     return false;
   }
 

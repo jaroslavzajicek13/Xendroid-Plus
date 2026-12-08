@@ -28,6 +28,7 @@ inline constexpr uint32_t kVkDriverIdMesaTurnip = 18;
 inline constexpr uint32_t kVkDriverIdMesaPanvk = 20;
 inline constexpr uint32_t kVkDriverIdSamsungProprietary = 21;
 
+inline constexpr uint32_t kVendorIdImagination = 0x1010;
 inline constexpr uint32_t kVendorIdArm = 0x13B5;
 inline constexpr uint32_t kVendorIdSamsung = 0x144D;
 inline constexpr uint32_t kVendorIdQualcomm = 0x5143;
@@ -250,6 +251,40 @@ inline bool IsSamsungXclipseProprietary(uint32_t driver_id, uint32_t vendor_id,
   }
   return vendor_id == kVendorIdSamsung ||
          (device_name != nullptr && std::strstr(device_name, "Xclipse") != nullptr);
+}
+
+// Imagination PowerVR GPU detection (vendorID 0x1010) and texture-transcode
+// fallback policy (#189): PowerVR drivers exhibit corruption / hangs with
+// BCn->ASTC/EAC and CTX1->EAC transcoding, so default to RGBA8/RG8 unless the
+// corresponding cvar was explicitly configured by the user or game config.
+inline constexpr bool IsImaginationPowerVr(uint32_t vendor_id) {
+  return vendor_id == kVendorIdImagination;
+}
+
+inline constexpr bool ShouldAllowBcnAstcTranscode(
+    bool cvar_enabled, bool cvar_explicit, bool force_xclipse_transcode,
+    uint32_t vendor_id) {
+  if (force_xclipse_transcode) {
+    return true;
+  }
+  if (!cvar_enabled) {
+    return false;
+  }
+  if (IsImaginationPowerVr(vendor_id) && !cvar_explicit) {
+    return false;
+  }
+  return true;
+}
+
+inline constexpr bool ShouldAllowCtx1EacTranscode(
+    bool cvar_enabled, bool cvar_explicit, uint32_t vendor_id) {
+  if (!cvar_enabled) {
+    return false;
+  }
+  if (IsImaginationPowerVr(vendor_id) && !cvar_explicit) {
+    return false;
+  }
+  return true;
 }
 
 // Non-Turnip mobile tiler drivers (proprietary Mali/Xclipse and PanVK) that
@@ -551,6 +586,108 @@ inline DescriptorBufferPolicyResult EvaluateDescriptorBufferPolicy(
     return {false, "shared_memory_host_buffer_active"};
   }
   return {true, "enabled"};
+}
+
+// -----------------------------------------------------------------------------
+// A1 (dfdx047/Xenolith b1cbd0c49) + Guard D9 & D11:
+// Guest RAM import (VK_EXT_external_memory_host) policy for Qualcomm
+// proprietary drivers.
+// - Never affects Mesa Turnip (kVkDriverIdMesaTurnip), PanVK, Mali, or desktop.
+// - On VK_DRIVER_ID_QUALCOMM_PROPRIETARY, disables host import by default when
+//   system RAM > 6 GiB (or unknown) or sparse shared memory is effectively
+//   active. On 4-6 GiB devices where disabling zero-copy would allocate an
+//   extra 512 MiB dense buffer, keeps host import enabled to avoid OOM/LMK
+//   kills (Guard D11).
+// -----------------------------------------------------------------------------
+inline constexpr uint64_t kQualcommZeroCopyLowRamGuardMiB = 6144;
+
+struct QualcommGuestRamImportDecision {
+  bool allow_import = true;
+  bool disabled_for_qualcomm = false;
+  bool kept_for_low_ram_guard = false;
+};
+
+inline QualcommGuestRamImportDecision EvaluateQualcommGuestRamImportPolicy(
+    uint32_t driver_id, bool vulkan_guest_ram_import,
+    bool shared_memory_zero_copy_qualcomm, uint64_t total_ram_mib,
+    bool sparse_shared_memory_effective) {
+  QualcommGuestRamImportDecision out;
+  if (!vulkan_guest_ram_import) {
+    out.allow_import = false;
+    return out;
+  }
+  if (driver_id != kVkDriverIdQualcommProprietary) {
+    out.allow_import = true;
+    return out;
+  }
+  if (shared_memory_zero_copy_qualcomm) {
+    out.allow_import = true;
+    return out;
+  }
+  const bool low_ram_device =
+      total_ram_mib > 0 && total_ram_mib <= kQualcommZeroCopyLowRamGuardMiB;
+  if (low_ram_device && !sparse_shared_memory_effective) {
+    out.allow_import = true;
+    out.kept_for_low_ram_guard = true;
+    return out;
+  }
+  out.allow_import = false;
+  out.disabled_for_qualcomm = true;
+  return out;
+}
+
+// -----------------------------------------------------------------------------
+// A9 (dfdx047/Xenolith 823363049) + Guard D9:
+// Submission GPU time budget & max command count policies for Qualcomm
+// proprietary drivers (avoids kgsl ~2 s gpu timeout and -12 ringbuffer OOM on
+// 4-6 GiB devices; 0 overhead on Turnip, Mali, and > 6.5 GiB devices).
+// -----------------------------------------------------------------------------
+inline int32_t EffectiveSubmissionGpuBudgetMs(uint32_t driver_id,
+                                              int32_t cvar_budget_ms) {
+  if (cvar_budget_ms >= 0) {
+    return cvar_budget_ms;
+  }
+  return driver_id == kVkDriverIdQualcommProprietary ? 400 : 0;
+}
+
+inline uint32_t EffectiveSubmissionMaxCommands(uint32_t driver_id,
+                                               int32_t cvar_max_commands,
+                                               uint64_t total_ram_mib) {
+  if (cvar_max_commands >= 0) {
+    return static_cast<uint32_t>(cvar_max_commands);
+  }
+  if (driver_id != kVkDriverIdQualcommProprietary || total_ram_mib == 0) {
+    return 0;
+  }
+  if (total_ram_mib <= 4608) {
+    return 50;
+  }
+  if (total_ram_mib <= 6656) {
+    return 200;
+  }
+  return 0;
+}
+
+inline double ComputeSubmissionWorkUnits(uint32_t draws, uint32_t resolves,
+                                         uint32_t texture_loads,
+                                         uint64_t texture_load_texels,
+                                         uint64_t upload_bytes) {
+  return double(draws) + 4.0 * double(resolves) + 2.0 * double(texture_loads) +
+         double(texture_load_texels) * (1.0 / 262144.0) +
+         double(upload_bytes) * (1.0 / 4194304.0);
+}
+
+inline double UpdateSubmissionGpuNsPerUnit(double current_ns_per_unit,
+                                           double work_units,
+                                           uint64_t exec_ns) {
+  if (work_units < 16.0) {
+    return current_ns_per_unit;
+  }
+  const double sample = double(exec_ns) / work_units;
+  if (sample >= current_ns_per_unit) {
+    return sample;
+  }
+  return current_ns_per_unit + (sample - current_ns_per_unit) * 0.125;
 }
 
 }  // namespace vulkan

@@ -810,6 +810,99 @@ inline UmaReadWatchDecision EvaluateUmaReadWatch(
   return decision;
 }
 
+// Converts readback_resolve_uma_read_watch_min_kb into a 32-bit byte threshold
+// using uint64_t arithmetic clamped to [0, UINT32_MAX] so values >= 4,194,304
+// KiB never wrap around 32-bit uint32_t and raising min_kb above 64 KiB takes
+// full effect (P1-4).
+inline constexpr uint32_t ComputeUmaReadWatchMinBytes(int32_t min_kb) {
+  if (min_kb <= 0) {
+    return 0u;
+  }
+  const uint64_t bytes = uint64_t(min_kb) * UINT64_C(1024);
+  return bytes >= uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(bytes);
+}
+
+// Every UMA resolve range with an armed physical read-watch (>= uma_arm_min_bytes,
+// 64 KB default) is eligible for periodic CPU-read probe demotion (BUG-09),
+// aspect/format scratch-reuse force_reseed tracking, and proven-unread skipping
+// once seeded and unwatched/unhit. Targets strictly below uma_arm_min_bytes
+// (< 64 KB, e.g. Forza Horizon 16 KB decal tiles and NFS:MW auto-exposure)
+// never unread-skip and never trigger wasted force_reseed drains. Actively read
+// [64, 256) KB targets such as Fable II's R22 @ 0x1A385000 (216 KB) stay
+// continuously synced via fresh faults during the 32-frame grace window, while
+// unread [64, 256) KB targets skip redundant async guest RAM copies.
+inline bool IsUmaReadWatchProbeEligible(uint32_t written_length,
+                                        uint32_t uma_arm_min_bytes) {
+  return written_length >= uma_arm_min_bytes;
+}
+
+inline bool ShouldTrackUmaForceReseed(bool mapped_sync_readback,
+                                      uint32_t written_length,
+                                      uint32_t uma_arm_min_bytes) {
+  return mapped_sync_readback || written_length >= uma_arm_min_bytes;
+}
+
+inline bool ShouldSkipUnreadUmaResolve(uint32_t written_length,
+                                       uint32_t uma_arm_min_bytes,
+                                       bool first_watched, bool rearmed,
+                                       bool force_reseed, bool prev_write,
+                                       bool cpu_read_observed) {
+  return written_length >= uma_arm_min_bytes && !first_watched && !rearmed &&
+         !force_reseed && prev_write && !cpu_read_observed;
+}
+
+// Post-drain submission kickstart window and per-frame cooldown (BUG-10):
+// After an infrequent full-queue drain (cold start, flush, savestate restore),
+// slice at most kDrainedSubmissionPrimeWindow (2) subsequent submissions to
+// `vulkan_drained_submission_draws` so the GPU resumes work quickly without
+// locking recurring per-frame UMA/resolve drains (e.g. Fable II R22) into 16
+// micro-submissions and +20 extra render passes/frame.
+constexpr uint64_t kDrainedSubmissionPrimeWindow = 2u;
+
+struct DrainedSubmissionPrimeState {
+  uint64_t primed_submission = 0u;
+  uint64_t last_prime_frame = UINT64_MAX;
+  bool active = false;
+
+  void Reset() {
+    primed_submission = 0u;
+    last_prime_frame = UINT64_MAX;
+    active = false;
+  }
+
+  bool OnQueueDrained(bool prime_drained_submissions,
+                      uint64_t current_submission, uint64_t current_frame) {
+    if (!prime_drained_submissions || last_prime_frame == current_frame) {
+      return false;
+    }
+    primed_submission = current_submission;
+    last_prime_frame = current_frame;
+    active = true;
+    return true;
+  }
+
+  bool IsInKickstartWindow(uint64_t current_submission) const {
+    return active && current_submission >= primed_submission &&
+           (current_submission - primed_submission) <
+               kDrainedSubmissionPrimeWindow;
+  }
+
+  uint32_t EffectiveSubmissionDrawLimit(
+      uint64_t current_submission, int32_t mid_frame_submission_draws,
+      int32_t drained_submission_draws) const {
+    uint32_t limit = mid_frame_submission_draws > 0
+                         ? static_cast<uint32_t>(mid_frame_submission_draws)
+                         : 0u;
+    if (drained_submission_draws > 0 &&
+        IsInKickstartWindow(current_submission)) {
+      const uint32_t drained_limit =
+          static_cast<uint32_t>(drained_submission_draws);
+      limit = limit ? std::min(limit, drained_limit) : drained_limit;
+    }
+    return limit;
+  }
+};
+
 // Bounded cold-pipeline wait gate: waits on color-writing draws and on the
 // first-ever draw of a depth-only (PS 0) vertex shader (e.g. one-shot shadow
 // map baking) while keeping steady-state overhead strictly zero once drawn.
@@ -1268,6 +1361,19 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   bool submission_open() const { return submission_open_; }
   bool in_render_pass() const { return in_render_pass_; }
+  // Checks whether the currently open render pass is the active guest dynamic
+  // rendering pass for `expected_framebuffer` (not a standalone transfer or
+  // resolve-clear pass, legacy VkRenderPass, mismatched framebuffer, or 1x1
+  // minimal rasterizer-discard pass).
+  resolve_opts::InPassRenderPassState GetInPassRenderPassState(
+      const VulkanRenderTargetCache::Framebuffer* expected_framebuffer) const {
+    return resolve_opts::EvaluateInPassActiveRenderPass(
+        in_render_pass_, current_render_pass_ == VK_NULL_HANDLE,
+        current_transfer_dest_view_ != VK_NULL_HANDLE,
+        expected_framebuffer != nullptr &&
+            current_framebuffer_ == expected_framebuffer,
+        current_render_pass_minimal_rasterizer_discard_);
+  }
   // GPU timing of work outside render passes and resolves
   // (log_gpu_frame_time_breakdown_passes), in the per-pass timestamp ring and
   // logged as VkMiscTime lines. A region must not begin a render pass;
@@ -1782,7 +1888,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // pipeline creation requests.
   bool CanEndSubmissionImmediately() const;
   // Always inlined: VkAwaitSites attributes its waits to the callers.
-  XE_FORCEINLINE bool AwaitAllQueueOperationsCompletion() {
+  // |prime_drained_submissions| defaults to true for cold start / reset /
+  // restore / fatal / flush drains; pass false on recurring per-frame UMA /
+  // resolve readback drains so `vulkan_drained_submission_draws` does not trap
+  // the frame in micro-submissions (BUG-10).
+  XE_FORCEINLINE bool AwaitAllQueueOperationsCompletion(
+      bool prime_drained_submissions = true) {
     if (submission_open_) {
       EndSubmission(false);
     }
@@ -1791,7 +1902,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
     const bool drained = !submission_open_ &&
                          GetCompletedSubmission() + 1u >= GetCurrentSubmission();
     if (drained) {
-      drained_submission_ = GetCurrentSubmission();
+      drained_submission_prime_.OnQueueDrained(
+          prime_drained_submissions, GetCurrentSubmission(), frame_current_);
       ReclaimCommandBuffersAndSemaphoresOnRecorder(GetCompletedSubmission());
     }
     return drained;
@@ -2157,6 +2269,21 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint64_t upload_bytes = 0;
   };
   SubmissionWork submission_work_;
+  // A9 (dfdx047/Xenolith 823363049): vulkan_submission_gpu_budget_ms and
+  // vulkan_submission_max_commands avoid kgsl ~2 s timeouts and -12 ringbuffer
+  // OOM freezes on Qualcomm proprietary drivers (0 when disabled).
+  uint64_t submission_gpu_budget_ns_ = 0;
+  double submission_gpu_ns_per_unit_ = 0.0;
+  uint64_t submission_gpu_budget_cuts_ = 0;
+  uint32_t submission_max_commands_ = 0;
+  uint64_t submission_command_cap_cuts_ = 0;
+  static double SubmissionWorkUnits(const SubmissionWork& work,
+                                    uint32_t draws);
+  void UpdateSubmissionGpuCost(const SubmissionWork& work, uint64_t exec_ns);
+  // Reads completed submission timestamps when log_gpu_frame_time_breakdown is
+  // off (the GPU budget alone needs them).
+  void ConsumeSubmissionGpuTimes();
+  void EndSubmissionIfTooLarge();
   struct SubmitTimeRecord {
     uint64_t submission;
     uint64_t submit_ns;
@@ -2175,7 +2302,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // the readback buffer so completion never requires host query calls (see
   // the Turnip/kgsl note in the completion timeline about blocking fence
   // status polls - vkGetQueryPoolResults would have the same hazard).
-  static constexpr uint32_t kFrameTimestampSlots = 32;
+  // 128 slots accommodate small mid-frame submissions (e.g. 50-command cap:
+  // 20+ submissions/frame x 3 frames in flight) without slot reuse hazards
+  // (dfdx047/Xenolith 823363049). Decoupled from the 32-slot resolve/pass
+  // diagnostic rings via detail_timestamp_slot_guard_.
+  static constexpr uint32_t kFrameTimestampSlots = 128;
   draw_cuts::TimestampSlotRingGuard<kFrameTimestampSlots> timestamp_slot_guard_;
   uint32_t current_submission_timestamp_slot_ = UINT32_MAX;
   VkQueryPool frame_timestamp_pool_ = VK_NULL_HANDLE;
@@ -2186,9 +2317,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // vulkan_max_render_passes_per_submission (PPSSPP 382f64ddd).
   uint32_t render_passes_since_submission_ = 0;
   void MaybeSplitSubmissionForRenderPasses();
-  // The first submission after the GPU was last awaited until it had nothing
-  // left to do (vulkan_drained_submission_draws).
-  uint64_t drained_submission_ = 0;
+  // Post-drain kickstart window & per-frame cooldown state for
+  // vulkan_drained_submission_draws (BUG-10).
+  draw_cuts::DrainedSubmissionPrimeState drained_submission_prime_;
+  // Host TID of the GPU Commands thread registered as pinned in
+  // GuestScheduler's ADPF boost session on Android (BUG-16).
+  int32_t gpu_commands_adpf_tid_ = 0;
   VkBuffer frame_timestamp_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory frame_timestamp_buffer_memory_ = VK_NULL_HANDLE;
   VkDeviceSize frame_timestamp_buffer_size_ = 0;
@@ -2201,6 +2335,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   static constexpr uint32_t kResolveTimestampPairsPerSubmission = 128;
   static constexpr uint32_t kResolveTimestampRingSubmissions = 32;
   static constexpr uint32_t kResolveTimestampsPerResolve = 3;
+  draw_cuts::TimestampSlotRingGuard<kResolveTimestampRingSubmissions>
+      detail_timestamp_slot_guard_;
+  uint32_t current_submission_detail_timestamp_slot_ = UINT32_MAX;
   VkQueryPool resolve_timestamp_pool_ = VK_NULL_HANDLE;
   VkBuffer resolve_timestamp_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory resolve_timestamp_buffer_memory_ = VK_NULL_HANDLE;
@@ -2757,8 +2894,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // the buffer infos in current_constant_buffer_infos_ point to them.
   uint32_t current_constant_buffers_up_to_date_;
   // merge_tiling_bands: the band sequence the state below is for, the rows of
-  // a band, the render targets to replicate before the draw (1 - color, 2 -
-  // depth), and the row offset and the scissor expansion of the draw.
+  // a band, the 5-bit render target mask to replicate before the draw (bit 0 =
+  // depth, bits 1..4 = color0..3), and the row offset and scissor expansion.
   uint32_t tiling_band_sequence_seen_ = UINT32_MAX;
   uint32_t tiling_band_rows_ = 0;
   uint32_t tiling_band_replicate_ = 0;
@@ -3170,6 +3307,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Debug marker support for RenderDoc/debug tools.
   bool debug_markers_enabled_ = false;
   void UpdateDebugMarkersEnabled();
+  // Successful guest output refreshes, for vulkan_guest_output_probe (B17,
+  // dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 46ea903).
+  uint32_t guest_output_probe_frames_ = 0;
 };
 
 }  // namespace vulkan

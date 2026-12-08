@@ -346,6 +346,13 @@ class VulkanDevice {
     bool leastRepresentableValueForceUnormRepresentation = false;
     bool depthBiasExact = false;
 
+    // VK_EXT_sample_locations (#144, Xenos MSAA sample positions, BUG-21/#1271)
+    VkSampleCountFlags sampleLocationSampleCounts = 0;
+    VkExtent2D maxSampleLocationGridSize = {0, 0};
+    float sampleLocationCoordinateRange[2] = {0.0f, 0.0f};
+    uint32_t sampleLocationSubPixelBits = 0;
+    bool variableSampleLocations = false;
+
     // VK_EXT_shader_object (#483)
     bool shaderObject = false;
 
@@ -451,6 +458,8 @@ class VulkanDevice {
     bool ext_ARM_rasterization_order_attachment_access = false;
     // VK_EXT_depth_bias_control (#284)
     bool ext_EXT_depth_bias_control = false;
+    // VK_EXT_sample_locations (#144)
+    bool ext_EXT_sample_locations = false;
     // VK_EXT_shader_object (#483)
     bool ext_EXT_shader_object = false;
     // VK_KHR_pipeline_library (#291) & VK_EXT_graphics_pipeline_library (#321)
@@ -601,6 +610,9 @@ class VulkanDevice {
     PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR = nullptr;
     PFN_vkCmdSetDepthBias2EXT vkCmdSetDepthBias2EXT = nullptr;
+    PFN_vkCmdSetSampleLocationsEXT vkCmdSetSampleLocationsEXT = nullptr;
+    PFN_vkCmdSetSampleLocationsEnableEXT vkCmdSetSampleLocationsEnableEXT =
+        nullptr;
     PFN_vkCreateShadersEXT vkCreateShadersEXT = nullptr;
     PFN_vkDestroyShaderEXT vkDestroyShaderEXT = nullptr;
     PFN_vkGetShaderBinaryDataEXT vkGetShaderBinaryDataEXT = nullptr;

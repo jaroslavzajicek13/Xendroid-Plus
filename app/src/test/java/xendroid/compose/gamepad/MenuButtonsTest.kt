@@ -41,6 +41,30 @@ class MenuButtonsTest {
         assertEquals(0, MenuButtons.direction(KeyEvent.KEYCODE_BUTTON_A))
     }
 
+    @Test fun dialogSwapKeyOnlyRemapsFaceButtonsWhenSwapped() {
+        // Unswapped dialogs keep raw A/B/Back so Android Dialog defaults and text-field handling stay intact.
+        for (key in listOf(
+            KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+        )) {
+            assertNull(MenuButtons.dialogSwapKey(key, swapConfirm = false))
+        }
+        // Swapped dialogs translate A -> Back (close) and B -> Dpad-Center (confirm), leaving Back & other keys untouched.
+        assertEquals(KeyEvent.KEYCODE_BACK, MenuButtons.dialogSwapKey(KeyEvent.KEYCODE_BUTTON_A, swapConfirm = true))
+        assertEquals(KeyEvent.KEYCODE_DPAD_CENTER, MenuButtons.dialogSwapKey(KeyEvent.KEYCODE_BUTTON_B, swapConfirm = true))
+        for (key in listOf(
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_ENTER,
+        )) {
+            assertNull(MenuButtons.dialogSwapKey(key, swapConfirm = true))
+        }
+    }
+
     @Test fun aHeldDirectionMovesAtAReadablePace() {
         val repeat = NavRepeat(initialDelayMs = 350, intervalMs = 120)
         // Key repeats arrive every 50 ms: a move at once, at the first one 350 ms on, then at the

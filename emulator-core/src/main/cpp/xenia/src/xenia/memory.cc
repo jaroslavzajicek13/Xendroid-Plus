@@ -1066,12 +1066,13 @@ void Memory::UnregisterPhysicalMemoryReadCallback(void* callback_handle) {
 
 void Memory::EnablePhysicalMemoryAccessCallbacks(
     uint32_t physical_address, uint32_t length,
-    bool enable_invalidation_notifications, bool enable_data_providers) {
+    bool enable_invalidation_notifications, bool enable_data_providers,
+    PhysicalReadWatchConsumer consumer) {
   if (enable_data_providers) {
     // Publish armed bits BEFORE enabling OS read-watch protection so any
     // concurrent write fault that later clears notify_on_read is strictly
     // ordered after MarkArmed (zero TOCTOU window).
-    physical_read_watch_armed_.MarkArmed(physical_address, length);
+    physical_read_watch_armed_.MarkArmed(physical_address, length, consumer);
   }
   heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
                                          enable_invalidation_notifications,
@@ -1089,14 +1090,25 @@ void Memory::EnablePhysicalMemoryAccessCallbacks(
 }
 
 void Memory::DisarmPhysicalReadWatches(uint32_t physical_address,
-                                       uint32_t length) {
+                                       uint32_t length,
+                                       PhysicalReadWatchConsumer consumer) {
   if (!length) {
     return;
   }
-  heaps_.vA0000000.DisarmReadWatches(physical_address, length);
-  heaps_.vC0000000.DisarmReadWatches(physical_address, length);
-  heaps_.vE0000000.DisarmReadWatches(physical_address, length);
-  ClearPhysicalReadWatchArmed(physical_address, length);
+  if (consumer == PhysicalReadWatchConsumer::kAll) {
+    heaps_.vA0000000.DisarmReadWatches(physical_address, length, false);
+    heaps_.vC0000000.DisarmReadWatches(physical_address, length, false);
+    heaps_.vE0000000.DisarmReadWatches(physical_address, length, false);
+    ClearPhysicalReadWatchArmed(physical_address, length,
+                                PhysicalReadWatchConsumer::kAll);
+    return;
+  }
+  // Clear only this consumer's ownership bits BEFORE checking whether each
+  // host system page (4 KiB or 16 KiB) still has another active consumer.
+  ClearPhysicalReadWatchArmed(physical_address, length, consumer);
+  heaps_.vA0000000.DisarmReadWatches(physical_address, length, true);
+  heaps_.vC0000000.DisarmReadWatches(physical_address, length, true);
+  heaps_.vE0000000.DisarmReadWatches(physical_address, length, true);
 }
 
 void Memory::SetPhysicalAliasSkipHostProtect(bool skip) {
@@ -4260,8 +4272,8 @@ uint32_t PhysicalHeap::GetPhysicalAddress(uint32_t address) const {
   return address;
 }
 
-void PhysicalHeap::DisarmReadWatches(uint32_t physical_address,
-                                     uint32_t length) {
+void PhysicalHeap::DisarmReadWatches(uint32_t physical_address, uint32_t length,
+                                     bool skip_if_still_watched) {
   if (!length) {
     return;
   }
@@ -4297,7 +4309,13 @@ void PhysicalHeap::DisarmReadWatches(uint32_t physical_address,
   for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
     SystemPageFlagsBlock& blk = system_page_flags_[i >> 6];
     const uint64_t bit = uint64_t(1) << (i & 63);
-    if (blk.notify_on_read & bit) {
+    const bool can_disarm =
+        (blk.notify_on_read & bit) != 0 &&
+        (!skip_if_still_watched || !memory_ ||
+         memory_->ShouldDisarmPhysicalReadWatchSystemPage(
+             i, system_page_shift_, system_page_size_, host_address_offset(),
+             physical_address_offset, heap_size_, true));
+    if (can_disarm) {
       blk.notify_on_read &= ~bit;
       if (!skip_host_protect_) {
         xe::memory::PageAccess access;

@@ -10,6 +10,7 @@
     <string name="xd_area_settings">Ajustes</string>
     <string name="xd_back">Voltar</string>
     <string name="xd_close">Fechar</string>
+    <string name="xd_clear">Limpar</string>
     <string name="xd_hint_select">Selecionar</string>
     <string name="xd_hint_back">Voltar</string>
     <string name="xd_hint_sections">Seções</string>
@@ -27,4 +28,16 @@
     <string name="xd_hint_jump">Pular 5</string>
     <!-- %1$s: o botão do controle que volta, A ou B. -->
     <string name="xd_exit_again">Aperte %1$s de novo para sair</string>
+    <string name="xd_step_previous">Opção anterior</string>
+    <string name="xd_step_next">Próxima opção</string>
+    <string name="xd_guide_group_nav">Navegação</string>
+    <string name="xd_guide_group_tools">Ferramentas</string>
+    <string name="xd_menu_drag_handle">Arraste para fechar o menu</string>
+    <string name="xd_menu_restart_title">Reiniciar o jogo?</string>
+    <string name="xd_menu_restart_body">Este ajuste passa a valer depois de reiniciar o jogo.</string>
+    <string name="xd_menu_restart_action">Reiniciar o jogo</string>
+    <string name="xd_menu_hud_sub">Sobreposição de FPS e tempo de quadro</string>
+    <string name="xd_menu_stretch_sub">Estica a imagem do jogo para preencher a tela</string>
+    <string name="xd_set_pinned_cd">Desafixar dos ajustes rápidos</string>
+    <string name="xd_savestate_no_slots">Nenhum slot de estado salvo disponível.</string>
 </resources>

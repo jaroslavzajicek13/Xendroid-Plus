@@ -73,6 +73,7 @@ import xendroid.compose.ui.design.XdEmpty
 import xendroid.compose.ui.design.XdIconButton
 import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdKv
+import xendroid.compose.ui.design.XdLayout
 import xendroid.compose.ui.design.XdLink
 import xendroid.compose.ui.design.XdSearchField
 import xendroid.compose.ui.design.XdSegmented
@@ -81,6 +82,7 @@ import xendroid.compose.ui.design.XdStatusPill
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.padButtonOf
 import xendroid.compose.ui.design.part
+import xendroid.compose.ui.design.verticalScrollFade
 
 /** One library card's art: the cover file (or icon) and whether only the 64 px icon exists. */
 class CoverArt(val model: Any, val smart: Boolean)
@@ -127,17 +129,26 @@ fun LibraryTouch(
     }) {
         val portrait = maxHeight > maxWidth
         val main: @Composable (Modifier) -> Unit = { m ->
-            Column(m.windowInsetsPadding(WindowInsets.safeDrawing.part(top = true)).fillMaxHeight()) {
+            Column(
+                m.windowInsetsPadding(
+                    WindowInsets.safeDrawing.part(
+                        top = true,
+                        bottom = !portrait,
+                        start = portrait,
+                        end = portrait,
+                    )
+                ).fillMaxHeight()
+            ) {
                 Row(
                     Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (portrait) 6.dp else 8.dp),
                 ) {
                     XdSearchField(query, onQuery, stringResource(R.string.lib_search), Modifier.weight(1f))
                     if (!portrait) XdSelect(LibrarySort.entries.map { it to sortText(it) }, data.sort, onSort)
                     XdSegmented(
                         listOf(CoverDensity.SMALL to stringResource(R.string.xd_lib_density_s), CoverDensity.MEDIUM to stringResource(R.string.xd_lib_density_m),
                             CoverDensity.LARGE to stringResource(R.string.xd_lib_density_l)),
-                        density, onDensity,
+                        density, onDensity, compact = portrait,
                     )
                     XdIconButton(XdIcons.more, stringResource(R.string.lib_more), onMenu)
                 }
@@ -204,11 +215,19 @@ fun LibraryTouch(
         if (portrait) {
             Column(Modifier.fillMaxSize()) { main(Modifier.weight(1f)); BBottomBar(area) }
         } else {
+            val detailWidth = XdLayout.detailPanelWidthDp(maxWidth.value).dp
             Row(Modifier.fillMaxSize()) {
                 BRail(area)
                 main(Modifier.weight(1f))
                 VerticalDivider(thickness = 1.dp, color = c.line)
-                Box(Modifier.width(300.dp).fillMaxHeight().background(c.s1).windowInsetsPadding(WindowInsets.safeDrawing.part(top = true, end = true))) {
+                Box(
+                    Modifier
+                        .width(detailWidth)
+                        .fillMaxHeight()
+                        .background(c.s1)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.part(top = true, end = true, bottom = true)),
+                    contentAlignment = if (selected == null) Alignment.Center else Alignment.TopStart,
+                ) {
                     if (selected != null) detail(selected) else XdEmpty(stringResource(R.string.xd_lib_pick))
                 }
             }
@@ -300,7 +319,8 @@ fun LibraryDetailPanel(
     quickSettings: (@Composable () -> Unit)?,
 ) {
     val c = Xd.colors
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    val detailScroll = rememberScrollState()
+    Column(Modifier.fillMaxSize().verticalScrollFade(detailScroll).verticalScroll(detailScroll)) {
         Box(Modifier.fillMaxWidth()) {
             AsyncImage(art.model, null, Modifier.matchParentSize().blur(26.dp), contentScale = ContentScale.Crop, alpha = 0.5f)
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color(0x3315191C), c.s1), startY = 0f)))

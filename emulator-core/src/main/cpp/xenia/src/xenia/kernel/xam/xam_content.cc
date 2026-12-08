@@ -494,6 +494,23 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
     // A request that failed reports no disposition.
     if (result) {
       disposition = kDispositionState::Unknown;
+      const uint32_t type_val = static_cast<uint32_t>(
+          static_cast<XContentType>(content_data.content_type));
+      if (result == X_ERROR_PATH_NOT_FOUND) {
+        XELOGI(
+            "xeXamContentCreate: not found root='{}' file='{}' type=0x{:X} "
+            "flags=0x{:X} xuid=0x{:016X} result=0x{:X}",
+            root_name, content_data.file_name(), type_val,
+            static_cast<uint32_t>(flags), xuid,
+            static_cast<uint32_t>(result));
+      } else {
+        XELOGW(
+            "xeXamContentCreate: failed root='{}' file='{}' type=0x{:X} "
+            "flags=0x{:X} xuid=0x{:016X} result=0x{:X}",
+            root_name, content_data.file_name(), type_val,
+            static_cast<uint32_t>(flags), xuid,
+            static_cast<uint32_t>(result));
+      }
     }
 
     if (license_mask_ptr && !result) {
@@ -528,6 +545,9 @@ dword_result_t XamContentCreateEx_entry(
     dword_t cache_size, qword_t content_size,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
   if (!ValidFileName(*content_data_ptr.as<XCONTENT_DATA*>())) {
+    XELOGW("XamContentCreateEx: invalid file name (root='{}' flags=0x{:X})",
+           root_name ? root_name.value() : std::string(),
+           static_cast<uint32_t>(flags));
     return X_ERROR_INVALID_PARAMETER;
   }
   return xeXamContentCreate(user_index, root_name, content_data_ptr,

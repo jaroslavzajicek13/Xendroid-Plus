@@ -953,6 +953,18 @@ class Presenter {
 
   void HandleUIDrawersChangeFromUIThread(bool drawers_were_empty);
 
+  // Android: shrinks the window size to the swapchain size given by
+  // present_resolution_scale_percent and present_max_height (no-op at their
+  // defaults and on other platforms). UI thread, while (re)connecting.
+  // Ported from dfdx047/Xenolith d823399f0 / TheCafeGuy/XDroid360 d963c4464.
+  void ApplyPresentResolutionScale(uint32_t& width, uint32_t& height);
+
+  // Pure scaling helper shared with unit tests.
+  static void ComputePresentResolutionScale(
+      int32_t scale_percent, int32_t max_height_cap, uint32_t& width,
+      uint32_t& height, uint32_t& last_in_width, uint32_t& last_in_height,
+      uint32_t& last_out_width, uint32_t& last_out_height);
+
   bool AreUITicksNeededFromUIThread() const {
     // UI drawing should be done, and painting needs to be possible (coarsely
     // checking because the actual connection state, including outdated, may be
@@ -1024,6 +1036,13 @@ class Presenter {
   // painting.
   uint32_t surface_width_in_paint_connection_ = 0;
   uint32_t surface_height_in_paint_connection_ = 0;
+  // ApplyPresentResolutionScale's last window size in and swapchain size out
+  // (UI thread only): the window may report the previous swapchain's buffer
+  // size, which must not be scaled again.
+  uint32_t present_scale_last_in_width_ = 0;
+  uint32_t present_scale_last_in_height_ = 0;
+  uint32_t present_scale_last_out_width_ = 0;
+  uint32_t present_scale_last_out_height_ = 0;
 
   // Can be set by both the UI thread and the guest output thread before doing
   // window_->RequestPaint() - whether an extra painting (preceded by

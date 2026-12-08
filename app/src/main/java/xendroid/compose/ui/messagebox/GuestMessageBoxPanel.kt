@@ -11,9 +11,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import xendroid.compose.Emulator
 import xendroid.compose.R
+import xendroid.compose.ui.design.LocalSwapConfirm
 import xendroid.compose.ui.design.Xd
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdText
+import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.panel.GuestPanelFrame
 import xendroid.compose.ui.panel.GuestPanelOption
 import xendroid.compose.ui.panel.GuestPanelOptions
@@ -35,11 +37,13 @@ fun GuestMessageBoxPanel(
     art: Any? = null,
 ) {
     val c = Xd.colors
+    val swap = LocalSwapConfirm.current
     val ok = stringResource(R.string.common_ok)
     val buttons = request.buttons?.takeIf { it.isNotEmpty() } ?: arrayOf(ok)
+    val bodyScroll = rememberScrollState()
     GuestPanelFrame(request.id, stringResource(R.string.xd_gp_waiting), modifier, gameName, art,
-        hints = listOf(XdHint("A", stringResource(R.string.xd_gp_choose)))) { compact ->
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        hints = listOf(XdHint(if (swap) "B" else "A", stringResource(R.string.xd_gp_choose)))) { compact ->
+        Column(Modifier.weight(1f, fill = false).verticalScrollFade(bodyScroll).verticalScroll(bodyScroll)) {
             val title = request.title.orEmpty().trim()
             if (title.isNotEmpty()) Text(title, style = XdText.sheetTitle, color = c.fg)
             val text = request.text.orEmpty().trim()

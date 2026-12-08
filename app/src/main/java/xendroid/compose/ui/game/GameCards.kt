@@ -130,11 +130,23 @@ class GameCards(
                     val low = p.fpsPercentile(0.05)
                     if (median != null && low != null) Text(stringResource(R.string.xd_game_hero_last, median, low), style = XdText.bodySm, color = c.fg2)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.padding(top = 6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 6.dp),
+                ) {
                     XdButton(stringResource(R.string.lib_play), onPlay, kind = XdButtonKind.PRIMARY, size = XdButtonSize.LG,
                         icon = XdIcons.play, enabled = !actions.preparing)
-                    activeProfile?.let { Text(stringResource(R.string.lib_signs_in_as, it), style = XdText.small, color = c.fg3) }
+                    activeProfile?.let {
+                        Text(
+                            stringResource(R.string.lib_signs_in_as, it),
+                            style = XdText.small,
+                            color = c.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.align(Alignment.CenterVertically),
+                        )
+                    }
                 }
             }
         }
@@ -170,6 +182,7 @@ class GameCards(
      * it. Round 2: the newest run with numbers (a session that died early has none), or the one
      * picked from the list of the game's sessions.
      */
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     fun Performance() {
         val runs = info?.runs.orEmpty()
@@ -193,7 +206,7 @@ class GameCards(
             Timeline(events)
             if (chosen != null) SettingsInEffect(chosen)
             XdCard {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val r = chosen
                     XdButton(stringResource(R.string.xd_perf_share), {
                         if (r != null) actions.showReport(xendroid.compose.sessions.RunReports.build(r, events,

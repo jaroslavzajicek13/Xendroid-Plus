@@ -149,11 +149,74 @@ done
 # RC 0.5.0 root fix: Forza Horizon 1 & 2 (#65) merge_tiling_bands intra-band replay & 64-bit bin select.
 "${cxx[@]}" "${flags[@]}" -Wno-attributes "$test/gpu_tiling_band_merge_test.cc" -o "$build/gpu_tiling_band_merge_test"
 "$build/gpu_tiling_band_merge_test" "$cpp"
+# v0.5.1 Wave A & B: UMA/ADPF/SPIR-V non-finite (BUG-09/10/16/20), in-pass resolve (BUG-01..04/12), merge_tiling_bands (BUG-05..08).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/v051_wave_a_logic_test.cc" -o "$build/v051_wave_a_logic_test"
+"$build/v051_wave_a_logic_test" "$root"
+"${cxx[@]}" "${flags[@]}" -Werror "$test/in_pass_resolve_logic_test.cc" -o "$build/in_pass_resolve_logic_test"
+"$build/in_pass_resolve_logic_test" "$cpp"
+"${cxx[@]}" "${flags[@]}" -Werror "$test/tiling_band_merge_logic_test.cc" -o "$build/tiling_band_merge_logic_test"
+"$build/tiling_band_merge_logic_test" "$cpp"
 # RC 0.5.0 root fix: XmaContextNew concurrency/atomics/parser & GuestScheduler XMA fiber fairness (#66/#167/COD).
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/xma_context_concurrency_test.cc" -o "$build/xma_context_concurrency_test"
 "$build/xma_context_concurrency_test" "$cpp"
 "${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/guest_scheduler_fairness_xma_test.cc" -o "$build/guest_scheduler_fairness_xma_test"
 "$build/guest_scheduler_fairness_xma_test" "$cpp"
+# v0.5.1 Wave C CPU/Kernel (BUG-18 direct-ready WakeForSignal/WakeCpu/XEvent::Pulse, BUG-17 HLE fast-paths & A64 inline).
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -pthread "$test/v051_wave_c_cpu_test.cc" -o "$build/v051_wave_c_cpu_test"
+"$build/v051_wave_c_cpu_test" "$cpp"
+# v0.5.1 Wave C GPU (BUG-19 strict ZPD on-demand lock-free physical read-watch).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/zpd_strict_watch_logic_test.cc" -o "$build/zpd_strict_watch_logic_test"
+"$build/zpd_strict_watch_logic_test" "$cpp"
+# v0.5.1 Wave D (BUG-14/15 resolve-dest promotion/columns/2D arrays).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_resolve_dest_test.cc" -o "$build/v051_wave_d_resolve_dest_test"
+"$build/v051_wave_d_resolve_dest_test" "$cpp"
+# v0.5.1 Wave D (BUG-13 split D24S8 precision probe & aliasing guard).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/v051_wave_d_d24s8_probe_test.cc" -o "$build/v051_wave_d_d24s8_probe_test"
+"$build/v051_wave_d_d24s8_probe_test" "$cpp"
+# v0.5.1 Wave D (BUG-21 VK_EXT_sample_locations & depth_bias auto-fallback).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_sample_locations_test.cc" -o "$build/v051_wave_d_sample_locations_test"
+"$build/v051_wave_d_sample_locations_test" "$cpp"
+# v0.5.1 Wave D (BUG-22 DrawReplacesArea multi-RT, depth/stencil aspect split & 4x->2x clear).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_draw_replaces_test.cc" -o "$build/v051_wave_d_draw_replaces_test"
+"$build/v051_wave_d_draw_replaces_test" "$cpp"
+# v0.5.1 Wave D (BUG-23 VFS cache partition isolation, LRU quota & 6 GiB guard).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/v051_wave_d_vfs_cache_test.cc" -o "$build/v051_wave_d_vfs_cache_test"
+"$build/v051_wave_d_vfs_cache_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A2: SPIR-V translator fixes + kLineLoop IB).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/xenolith_spirv_lineloop_test.cc" -o "$build/xenolith_spirv_lineloop_test"
+"$build/xenolith_spirv_lineloop_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A6: AAudio DrainWhileDisconnected deadlock fix + stall watchdog).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_aaudio_watchdog_test.cc" -o "$build/xenolith_aaudio_watchdog_test"
+"$build/xenolith_aaudio_watchdog_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A7/B8/B9/B10/B15: Mali stability, acquire semaphore, held signals, CMake glob, CP Pause).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_mali_stability_cp_test.cc" -o "$build/xenolith_mali_stability_cp_test"
+"$build/xenolith_mali_stability_cp_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A1/A9/B14/B16/B17: Qualcomm zero-copy guard, submission budget, resolution scale, host_condition quirks, probe).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_gpu_quirks_budget_test.cc" -o "$build/xenolith_gpu_quirks_budget_test"
+"$build/xenolith_gpu_quirks_budget_test" "$cpp"
+# v0.5.1 Xenolith Lote 1 (A8: bit_range::AnySetInRange, arm64_simd CopyAndSwap/scanners, Guard D3/D4).
+"${cxx[@]}" "${flags[@]}" -Werror "$test/xenolith_simd_bitrange_test.cc" -o "$build/xenolith_simd_bitrange_test"
+"$build/xenolith_simd_bitrange_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (A8 LDAPR, A3 [membase, wN, uxtw]+FP swap, A4 cross-block FPCR + TryEmitInlineHleSync guard).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_a64_fpcr_codegen_test.cc" -o "$build/xenolith_a64_fpcr_codegen_test"
+"$build/xenolith_a64_fpcr_codegen_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (B1 vexptefp/vlogefp leaf helpers, B2 vmrghb/lb, B3 LoadV128Const, B5 A64/PPC opts & Guard D4).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_a64_b1_b5_test.cc" -o "$build/xenolith_a64_b1_b5_test"
+"$build/xenolith_a64_b1_b5_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (B4 Mbed TLS ARMv8 crypto + RtlComputeCrc32 HW + Guards D3/D6).
+mbed_dir="$cpp/xenia/third_party/mbedtls"
+mbed_xenia="$cpp/xenia/third_party/mbedtls-xenia"
+mbed_objs=()
+for mbed_c in "$mbed_dir/library/aes.c" "$mbed_dir/library/aesce.c" "$mbed_dir/library/sha1.c" "$mbed_dir/library/sha256.c" "$mbed_dir/library/platform_util.c" "$mbed_xenia/sha1_armv8.c"; do
+    mbed_obj="$build/mbedtls_$(basename "${mbed_c%.c}").o"
+    "${cxx[@]}" -x c -std=c17 -O1 -Wall -Wextra -Wno-unused-parameter -I "$mbed_dir/include" -I "$mbed_xenia" '-DMBEDTLS_CONFIG_FILE="xenia_mbedtls_config.h"' -c "$mbed_c" -o "$mbed_obj"
+    mbed_objs+=("$mbed_obj")
+done
+"${cxx[@]}" "${flags[@]}" -Werror -pthread -I "$mbed_dir/include" -I "$mbed_xenia" '-DMBEDTLS_CONFIG_FILE="xenia_mbedtls_config.h"' "$test/xenolith_crypto_crc32_test.cc" "${mbed_objs[@]}" -o "$build/xenolith_crypto_crc32_test"
+"$build/xenolith_crypto_crc32_test" "$cpp"
+# v0.5.1 Xenolith Lote 2 (A5 VFS cache0/cache1 + Guards D5/D7, B6 XTimer ABBA, B7 Relaunch, B11 STFS save_xuid).
+"${cxx[@]}" "${flags[@]}" -Werror -pthread "$test/xenolith_vfs_xtimer_relaunch_test.cc" -o "$build/xenolith_vfs_xtimer_relaunch_test"
+"$build/xenolith_vfs_xtimer_relaunch_test" "$cpp"
 # XSAV v2/v3 core + adversarial suites (lz4.c + byte_stream.cc + xxhash header-only).
 for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
     if [[ -f "$test/$xsav_name.cc" ]]; then
@@ -165,6 +228,10 @@ for xsav_name in xsav_v2_logic_test xsav_v2_adversarial_test; do
         "$build/$xsav_name" "$cpp"
     fi
 done
+# RC 0.5.1 #187: fiber TLS pin across RunBlockingIo/BlockCurrentThread & xe_global_mutex multi-thread stress.
+"${cxx[@]}" "${flags[@]}" -Wno-attributes -Wno-unused-function -Wno-sign-compare -Werror -pthread "$test/fiber_tls_migration_test.cc" \
+    "$cpp/xenia/src/xenia/base/mutex.cc" -o "$build/fiber_tls_migration_test"
+"$build/fiber_tls_migration_test" "$cpp"
 # Host threads and APC delivery (Thread::QueueUserCallback) on the fork's Android
 # path (XE_PLATFORM_xendroid), so only with the NDK; Xenia's headers need clang.
 if [[ -n "${XENDROID_NDK:-}" ]]; then

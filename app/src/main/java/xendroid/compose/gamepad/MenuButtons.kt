@@ -1,6 +1,7 @@
 package xendroid.compose.gamepad
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.view.KeyEvent
 import androidx.core.content.edit
 
@@ -32,6 +33,14 @@ object MenuButtons {
         Intent.CANCEL -> if (keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_BUTTON_B) KeyEvent.KEYCODE_BACK else null
         else -> null
     }
+
+    /**
+     * For Compose Dialog windows (which have their own Window and bypass Activity.dispatchKeyEvent):
+     * leaves A/B untouched when [swapConfirm] is false (preserving Android's default Dialog click/back
+     * and text-field behavior), and translates A -> Back / B -> Dpad-Center when [swapConfirm] is true.
+     */
+    fun dialogSwapKey(keyCode: Int, swapConfirm: Boolean): Int? =
+        if (!swapConfirm) null else frontendKey(keyCode, swapConfirm = true)
 
     /** -1, 1, or 0 when [keyCode] is not a direction. */
     fun direction(keyCode: Int): Int = when (intentOf(keyCode, swapConfirm = false)) {
@@ -73,12 +82,15 @@ class NavRepeat(private val initialDelayMs: Long = 350, private val intervalMs: 
 /** U04: the menu button layout, an app preference (read once per game process). */
 object MenuButtonPrefs {
     private const val PREFS = "controller_nav"
-    private const val SWAP = "swap_confirm"
+    const val KEY_SWAP = "swap_confirm"
+
+    fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun swapConfirm(context: Context): Boolean =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(SWAP, false)
+        prefs(context).getBoolean(KEY_SWAP, false)
 
     fun setSwapConfirm(context: Context, swap: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean(SWAP, swap) }
+        prefs(context).edit { putBoolean(KEY_SWAP, swap) }
     }
 }

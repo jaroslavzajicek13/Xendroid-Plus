@@ -24,14 +24,17 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -52,6 +55,8 @@ import xendroid.compose.ui.design.XdSingleScreen
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.XdTextInput
 import xendroid.compose.ui.design.focusRing
+import xendroid.compose.ui.design.horizontalScrollFade
+import xendroid.compose.ui.design.rememberReducedMotion
 
 /**
  * Lote 6: the app's own folder browser (java.io.File; the SAF picker is refused by some ROMs),
@@ -94,7 +99,7 @@ fun FolderBrowserScreen(
     val subDirs = remember(current.absolutePath, refresh) {
         current.listFiles()?.filter { it.isDirectory && !it.isHidden }?.sortedBy { it.name.lowercase() } ?: emptyList()
     }
-    val files = remember(current.absolutePath) {
+    val files = remember(current.absolutePath, onFileChosen == null) {
         if (onFileChosen == null) emptyList()
         else current.listFiles()?.filter { it.isFile && !it.isHidden }?.sortedBy { it.name.lowercase() } ?: emptyList()
     }
@@ -116,7 +121,17 @@ fun FolderBrowserScreen(
             if (roots.size > 1) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 roots.forEach { r -> XdChip(r.label, r == root, { current = r.dir }, icon = if (r.removable) XdIcons.sd else XdIcons.phone) }
             }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            val crumbScroll = rememberScrollState()
+            val reducedMotion = rememberReducedMotion()
+            LaunchedEffect(current.absolutePath, reducedMotion) {
+                withFrameNanos { }
+                if (reducedMotion) crumbScroll.scrollTo(crumbScroll.maxValue)
+                else crumbScroll.animateScrollTo(crumbScroll.maxValue)
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScrollFade(crumbScroll).horizontalScroll(crumbScroll),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 crumbs.forEachIndexed { i, (name, dir) ->
                     if (i > 0) Icon(XdIcons.chevR, null, Modifier.size(14.dp), tint = c.fg3)
                     val shape = RoundedCornerShape(8.dp)
@@ -125,7 +140,7 @@ fun FolderBrowserScreen(
                             .padding(horizontal = 8.dp, vertical = 6.dp))
                 }
             }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(c.s1)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().heightIn(min = 120.dp).clip(RoundedCornerShape(16.dp)).background(c.s1)) {
                 if (!atRoot) item(key = "..") { BrowserRow(XdIcons.back, stringResource(R.string.browse_up), null, divider = true) { goUp() } }
                 items(subDirs, key = { it.absolutePath }) { dir ->
                     val count = folderGameCount(dir)
@@ -143,25 +158,77 @@ fun FolderBrowserScreen(
                         style = XdText.note, color = c.fg3, modifier = Modifier.padding(16.dp))
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                // How many games this folder holds matters when choosing a games folder, not a package file.
-                if (picksFile) Box(Modifier.weight(1f)) else {
-                    val here = folderGameCount(current)
-                    Text(when {
-                        here == null -> stringResource(R.string.xd_fd_counting)
-                        here.games == 0 -> stringResource(R.string.xd_br_none_here)
-                        else -> stringResource(R.string.xd_br_here, if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
-                            else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games))
-                    }, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
-                }
-                // Round 2: a folder that does not exist yet, made here and opened.
-                if (onFolderChosen != null) XdButton(stringResource(R.string.xd_br_new_folder), { naming = true }, kind = XdButtonKind.GHOST,
-                    icon = XdIcons.plus, enabled = current.canWrite())
-                XdButton(stringResource(R.string.common_cancel), onCancel, kind = XdButtonKind.GHOST)
-                if (onFolderChosen != null) XdButton(stringResource(R.string.browse_use_folder), { onFolderChosen(current.absolutePath) },
-                    kind = XdButtonKind.PRIMARY, icon = XdIcons.check)
-            }
+            FolderBrowserFooter(
+                current = current,
+                picksFile = picksFile,
+                onFolderChosen = onFolderChosen,
+                onNewFolder = { naming = true },
+                onCancel = onCancel,
+            )
+        }
+    }
+}
+
+internal fun shouldStackFolderBrowserFooter(screenWidthDp: Int): Boolean = screenWidthDp < 520
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FolderBrowserFooter(
+    current: File,
+    picksFile: Boolean,
+    onFolderChosen: ((path: String) -> Unit)?,
+    onNewFolder: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val c = Xd.colors
+    val here = if (picksFile) null else folderGameCount(current)
+    val statusText: String? = if (picksFile) null else when {
+        here == null -> stringResource(R.string.xd_fd_counting)
+        here.games == 0 -> stringResource(R.string.xd_br_none_here)
+        else -> stringResource(
+            R.string.xd_br_here,
+            if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
+            else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games),
+        )
+    }
+    val footerButtons: @Composable () -> Unit = {
+        // Round 2: a folder that does not exist yet, made here and opened.
+        if (onFolderChosen != null) XdButton(
+            stringResource(R.string.xd_br_new_folder),
+            onNewFolder,
+            kind = XdButtonKind.GHOST,
+            icon = XdIcons.plus,
+            enabled = current.canWrite(),
+        )
+        XdButton(stringResource(R.string.common_cancel), onCancel, kind = XdButtonKind.GHOST)
+        if (onFolderChosen != null) XdButton(
+            stringResource(R.string.browse_use_folder),
+            { onFolderChosen(current.absolutePath) },
+            kind = XdButtonKind.PRIMARY,
+            icon = XdIcons.check,
+        )
+    }
+    if (shouldStackFolderBrowserFooter(LocalConfiguration.current.screenWidthDp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3)
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) { footerButtons() }
+        }
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
+            else Box(Modifier.weight(1f))
+            footerButtons()
         }
     }
 }

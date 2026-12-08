@@ -651,14 +651,15 @@ struct LOAD_I8 : Sequence<LOAD_I8, I<OPCODE_LOAD, I8Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
     if (e.UseLrcpcForTsoLoad(i.instr)) {
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       EmitLrcpcScalarLoadW(e, addr, i.dest, 1);
     } else {
-      e.ldrb(i.dest, ptr(e.GetMembaseReg(), addr));
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
+      e.ldrb(i.dest, mem);
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.mov(e.w2, i.dest);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI8));
@@ -669,17 +670,18 @@ struct LOAD_I16 : Sequence<LOAD_I16, I<OPCODE_LOAD, I16Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
     if (e.UseLrcpcForTsoLoad(i.instr)) {
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       EmitLrcpcScalarLoadW(e, addr, i.dest, 2);
     } else {
-      e.ldrh(i.dest, ptr(e.GetMembaseReg(), addr));
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
+      e.ldrh(i.dest, mem);
     }
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       e.rev16(i.dest, i.dest);
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.mov(e.w2, i.dest);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI16));
@@ -738,11 +740,12 @@ struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
       e.b(done);
       e.L(normal_access);
       {
-        auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
         if (use_lrcpc) {
+          auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
           EmitLrcpcScalarLoadW(e, addr, i.dest, 4);
         } else {
-          e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+          auto mem = GuestMemOperand(e, i.src1, skip_skew);
+          e.ldr(i.dest, mem);
         }
         if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
           e.rev(i.dest, i.dest);
@@ -750,17 +753,18 @@ struct LOAD_I32 : Sequence<LOAD_I32, I<OPCODE_LOAD, I32Op, I64Op>> {
       }
       e.L(done);
     } else {
-      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       if (use_lrcpc) {
+        auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
         EmitLrcpcScalarLoadW(e, addr, i.dest, 4);
       } else {
-        e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+        auto mem = GuestMemOperand(e, i.src1, skip_skew);
+        e.ldr(i.dest, mem);
       }
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         e.rev(i.dest, i.dest);
       }
       if (IsTracingData()) {
-        addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+        auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
         e.mov(e.w2, i.dest);
         e.mov(e.w1, WReg(addr.getIdx()));
         e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI32));
@@ -772,17 +776,18 @@ struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
     if (e.UseLrcpcForTsoLoad(i.instr)) {
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       EmitLrcpcScalarLoadX(e, addr, i.dest);
     } else {
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
+      e.ldr(i.dest, mem);
     }
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       e.rev(i.dest, i.dest);
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.mov(e.x2, i.dest);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadI64));
@@ -793,22 +798,25 @@ struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
     if (e.UseLrcpcForTsoLoad(i.instr)) {
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       EmitLrcpcScalarLoadW(e, addr, e.w0, 4);
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         e.rev(e.w0, e.w0);
       }
       e.fmov(i.dest, e.w0);
-    } else if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.ldr(e.w0, ptr(e.GetMembaseReg(), addr));
-      e.rev(e.w0, e.w0);
-      e.fmov(i.dest, e.w0);
     } else {
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
+      e.ldr(i.dest, mem);
+      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+        // Swapped in the vector bank: no GPR and no cross-bank fmov. REV is
+        // not an FP operation, so signaling NaNs keep their exact bits.
+        const auto idx = i.dest.reg().getIdx();
+        e.rev32(VReg(idx).b8, VReg(idx).b8);
+      }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.mov(VReg(0).b16, VReg(i.dest.reg().getIdx()).b16);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadF32));
@@ -819,22 +827,24 @@ struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
     if (e.UseLrcpcForTsoLoad(i.instr)) {
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       EmitLrcpcScalarLoadX(e, addr, e.x0);
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         e.rev(e.x0, e.x0);
       }
       e.fmov(i.dest, e.x0);
-    } else if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
-      e.ldr(e.x0, ptr(e.GetMembaseReg(), addr));
-      e.rev(e.x0, e.x0);
-      e.fmov(i.dest, e.x0);
     } else {
-      e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
+      e.ldr(i.dest, mem);
+      if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
+        // Swapped in the vector bank (preserves signaling NaN bits).
+        const auto idx = i.dest.reg().getIdx();
+        e.rev64(VReg(idx).b8, VReg(idx).b8);
+      }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.mov(VReg(0).b16, VReg(i.dest.reg().getIdx()).b16);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadF64));
@@ -845,15 +855,15 @@ struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
-    e.ldr(i.dest, ptr(e.GetMembaseReg(), addr));
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
+    e.ldr(i.dest, mem);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse bytes within each 32-bit word (PPC BE -> ARM64 LE).
       auto idx = i.dest.reg().getIdx();
       e.rev32(VReg16B(idx), VReg16B(idx));
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.add(e.x2, e.GetMembaseReg(), addr);
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryLoadV128));
@@ -870,15 +880,15 @@ struct STORE_I8 : Sequence<STORE_I8, I<OPCODE_STORE, VoidOp, I64Op, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.src2.is_constant) {
       e.mov(e.w17, static_cast<uint64_t>(i.src2.constant() & 0xFF));
-      e.strb(e.w17, ptr(e.GetMembaseReg(), addr));
+      e.strb(e.w17, mem);
     } else {
-      e.strb(i.src2, ptr(e.GetMembaseReg(), addr));
+      e.strb(i.src2, mem);
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.ldrb(e.w2, ptr(e.GetMembaseReg(), addr));
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI8));
@@ -889,7 +899,7 @@ struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint16_t val = xe::byte_swap(static_cast<uint16_t>(i.src2.constant()));
@@ -897,17 +907,17 @@ struct STORE_I16 : Sequence<STORE_I16, I<OPCODE_STORE, VoidOp, I64Op, I16Op>> {
       } else {
         e.rev16(e.w17, i.src2);
       }
-      e.strh(e.w17, ptr(e.GetMembaseReg(), addr));
+      e.strh(e.w17, mem);
     } else {
       if (i.src2.is_constant) {
         e.mov(e.w17, static_cast<uint64_t>(i.src2.constant() & 0xFFFF));
-        e.strh(e.w17, ptr(e.GetMembaseReg(), addr));
+        e.strh(e.w17, mem);
       } else {
-        e.strh(i.src2, ptr(e.GetMembaseReg(), addr));
+        e.strh(i.src2, mem);
       }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.ldrh(e.w2, ptr(e.GetMembaseReg(), addr));
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI16));
@@ -969,7 +979,7 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
       e.b(done);
       e.L(normal_access);
       {
-        auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+        auto mem = GuestMemOperand(e, i.src1, skip_skew);
         if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
           if (i.src2.is_constant) {
             uint32_t val =
@@ -978,20 +988,20 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
           } else {
             e.rev(e.w17, i.src2);
           }
-          e.str(e.w17, ptr(e.GetMembaseReg(), addr));
+          e.str(e.w17, mem);
         } else {
           if (i.src2.is_constant) {
             e.mov(e.w17, static_cast<uint64_t>(
                              static_cast<uint32_t>(i.src2.constant())));
-            e.str(e.w17, ptr(e.GetMembaseReg(), addr));
+            e.str(e.w17, mem);
           } else {
-            e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+            e.str(i.src2, mem);
           }
         }
       }
       e.L(done);
     } else {
-      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto mem = GuestMemOperand(e, i.src1, skip_skew);
       if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
         if (i.src2.is_constant) {
           uint32_t val =
@@ -1000,18 +1010,18 @@ struct STORE_I32 : Sequence<STORE_I32, I<OPCODE_STORE, VoidOp, I64Op, I32Op>> {
         } else {
           e.rev(e.w17, i.src2);
         }
-        e.str(e.w17, ptr(e.GetMembaseReg(), addr));
+        e.str(e.w17, mem);
       } else {
         if (i.src2.is_constant) {
           e.mov(e.w17, static_cast<uint64_t>(
                            static_cast<uint32_t>(i.src2.constant())));
-          e.str(e.w17, ptr(e.GetMembaseReg(), addr));
+          e.str(e.w17, mem);
         } else {
-          e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+          e.str(i.src2, mem);
         }
       }
       if (IsTracingData()) {
-        addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+        auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
         e.ldr(e.w2, ptr(e.GetMembaseReg(), addr));
         e.mov(e.w1, WReg(addr.getIdx()));
         e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI32));
@@ -1023,7 +1033,7 @@ struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint64_t val = xe::byte_swap(static_cast<uint64_t>(i.src2.constant()));
@@ -1031,17 +1041,17 @@ struct STORE_I64 : Sequence<STORE_I64, I<OPCODE_STORE, VoidOp, I64Op, I64Op>> {
       } else {
         e.rev(e.x17, i.src2);
       }
-      e.str(e.x17, ptr(e.GetMembaseReg(), addr));
+      e.str(e.x17, mem);
     } else {
       if (i.src2.is_constant) {
         e.mov(e.x17, static_cast<uint64_t>(i.src2.constant()));
-        e.str(e.x17, ptr(e.GetMembaseReg(), addr));
+        e.str(e.x17, mem);
       } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+        e.str(i.src2, mem);
       }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.ldr(e.x2, ptr(e.GetMembaseReg(), addr));
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreI64));
@@ -1052,27 +1062,28 @@ struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint32_t val =
             xe::byte_swap(static_cast<uint32_t>(i.src2.value->constant.i32));
         e.mov(e.w17, static_cast<uint64_t>(val));
+        e.str(e.w17, mem);
       } else {
-        e.fmov(e.w17, i.src2);
-        e.rev(e.w17, e.w17);
+        // Swapped in the vector bank (preserves signaling NaN bits).
+        e.rev32(VReg(0).b8, VReg(i.src2.reg().getIdx()).b8);
+        e.str(e.s0, mem);
       }
-      e.str(e.w17, ptr(e.GetMembaseReg(), addr));
     } else {
       if (i.src2.is_constant) {
         e.mov(e.w17, static_cast<uint64_t>(i.src2.value->constant.i32));
-        e.str(e.w17, ptr(e.GetMembaseReg(), addr));
+        e.str(e.w17, mem);
       } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+        e.str(i.src2, mem);
       }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.ldr(e.s0, ptr(e.GetMembaseReg(), addr));
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF32));
@@ -1083,27 +1094,28 @@ struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       if (i.src2.is_constant) {
         uint64_t val =
             xe::byte_swap(static_cast<uint64_t>(i.src2.value->constant.i64));
         e.mov(e.x17, val);
+        e.str(e.x17, mem);
       } else {
-        e.fmov(e.x17, i.src2);
-        e.rev(e.x17, e.x17);
+        // Swapped in the vector bank (preserves signaling NaN bits).
+        e.rev64(VReg(0).b8, VReg(i.src2.reg().getIdx()).b8);
+        e.str(e.d0, mem);
       }
-      e.str(e.x17, ptr(e.GetMembaseReg(), addr));
     } else {
       if (i.src2.is_constant) {
         e.mov(e.x17, static_cast<uint64_t>(i.src2.value->constant.i64));
-        e.str(e.x17, ptr(e.GetMembaseReg(), addr));
+        e.str(e.x17, mem);
       } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+        e.str(i.src2, mem);
       }
     }
     if (IsTracingData()) {
-      addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+      auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
       e.ldr(e.d0, ptr(e.GetMembaseReg(), addr));
       e.mov(e.w1, WReg(addr.getIdx()));
       e.CallNative(reinterpret_cast<void*>(TraceMemoryStoreF64));
@@ -1115,18 +1127,18 @@ struct STORE_V128
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     const bool skip_skew =
         (i.instr->flags & LoadStoreFlags::LOAD_STORE_NO_PHYSICAL_SKEW) != 0;
-    auto addr = ComputeMemoryAddress(e, i.src1, skip_skew);
+    auto mem = GuestMemOperand(e, i.src1, skip_skew);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse bytes within each 32-bit word, store via scratch v0.
       int idx = SrcVReg(e, i.src2, 0);
       e.rev32(VReg16B(0), VReg16B(idx));
-      e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
+      e.str(QReg(0), mem);
     } else {
       if (i.src2.is_constant) {
         LoadV128Const(e, 0, i.src2.constant());
-        e.str(QReg(0), ptr(e.GetMembaseReg(), addr));
+        e.str(QReg(0), mem);
       } else {
-        e.str(i.src2, ptr(e.GetMembaseReg(), addr));
+        e.str(i.src2, mem);
       }
     }
     if (IsTracingData()) {
@@ -1796,7 +1808,14 @@ static void EmitTryAcquireReservation(A64Emitter& e, const I64Op& guest) {
   e.ubfx(e.w15, e.w1, A64_RESERVE_GRANULE_SHIFT, A64_RESERVE_ENTRY_BITS);
   e.add(e.x14, e.x14, e.x15, Xbyak_aarch64::LSL, 2);
   // Snapshot the generation first, the acquire pins the value read after.
-  e.ldar(e.w16, ptr(e.x14));
+  // LDAPR keeps that and, unlike LDAR, needn't wait for this thread's earlier
+  // STLR of another granule (a previous stwcx.). reserve_helper_ entries are
+  // always 4-byte aligned, so LDAPR never risks an alignment fault.
+  if (e.IsFeatureEnabled(kA64EmitLRCPC)) {
+    e.ldapr(e.w16, ptr(e.x14));
+  } else {
+    e.ldar(e.w16, ptr(e.x14));
+  }
   e.str(e.w1, e.BackendCtxPtr(offsetof(A64BackendContext, reserve_address)));
   // lwarx replaces any reservation this thread already held.
   e.ldr(e.w17, e.BackendCtxPtr(offsetof(A64BackendContext, flags)));
@@ -1850,6 +1869,8 @@ struct RESERVED_LOAD_I32
                 offsetof(A64BackendContext,
                          try_acquire_reservation_helper_address)));
       e.blr(e.x9);
+      // A claimed granule waits in AwaitReservation through GuestToHostThunk.
+      e.MergeFpcrModeAfterPossibleHostCall();
       if (possible_mmio) {
         LoadReserveAddress(e, i.src1, e.w1);
         e.CallNativeSafe(
@@ -1880,6 +1901,8 @@ struct RESERVED_LOAD_I64
                 offsetof(A64BackendContext,
                          try_acquire_reservation_helper_address)));
       e.blr(e.x9);
+      // A claimed granule waits in AwaitReservation through GuestToHostThunk.
+      e.MergeFpcrModeAfterPossibleHostCall();
       if (possible_mmio) {
         LoadReserveAddress(e, i.src1, e.w1);
         e.CallNativeSafe(

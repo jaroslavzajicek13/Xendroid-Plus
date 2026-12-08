@@ -95,6 +95,68 @@ void MemorySequenceCombinationPass::CombineLoadSequence(Instr* i) {
   }
 
   // TODO(benvanik): merge in extend/truncate.
+
+  RetypeSwappedFloatLoad(i);
+}
+
+// lfs/lfd as a float load, swapped in the vector bank:
+//   v1.i64 = load v0, [swap]
+//   v2.i64 = assign v1.i64
+//   v3.f64 = cast v2.i64
+// becomes:
+//   v1.f64 = load v0, [swap]
+//   v2.f64 = assign v1.f64
+//   v3.f64 = assign v2.f64
+// so the backend does ldr d + rev64 instead of ldr x + rev x + fmov d, x.
+// The single form also takes the A64 lfs path, single_bits_to_double of the
+// loaded word, which has an f32-source sequence. Every use must be one of
+// those, or the value is left as an integer.
+void MemorySequenceCombinationPass::RetypeSwappedFloatLoad(Instr* i) {
+#if XE_ARCH_ARM64
+  if (i->opcode != &OPCODE_LOAD_info ||
+      !(i->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP)) {
+    return;
+  }
+  const TypeName int_type = i->dest->type;
+  TypeName float_type;
+  if (int_type == INT32_TYPE) {
+    float_type = FLOAT32_TYPE;
+  } else if (int_type == INT64_TYPE) {
+    float_type = FLOAT64_TYPE;
+  } else {
+    return;
+  }
+  auto is_float_use = [&](const Instr* use) {
+    if (use->opcode == &OPCODE_CAST_info) {
+      return use->dest->type == float_type;
+    }
+    return int_type == INT32_TYPE &&
+           use->opcode == &OPCODE_SINGLE_BITS_TO_DOUBLE_info;
+  };
+  for (auto use = i->dest->use_head; use; use = use->next) {
+    // The byte swaps CombineLoadSequence turned into assigns.
+    const Instr* assign = use->instr;
+    if (assign->opcode != &OPCODE_ASSIGN_info || !assign->dest->use_head) {
+      return;
+    }
+    for (auto use2 = assign->dest->use_head; use2; use2 = use2->next) {
+      if (!is_float_use(use2->instr)) {
+        return;
+      }
+    }
+  }
+  i->dest->type = float_type;
+  for (auto use = i->dest->use_head; use; use = use->next) {
+    Instr* assign = use->instr;
+    assign->dest->type = float_type;
+    for (auto use2 = assign->dest->use_head; use2; use2 = use2->next) {
+      if (use2->instr->opcode == &OPCODE_CAST_info) {
+        use2->instr->opcode = &OPCODE_ASSIGN_info;
+        use2->instr->flags = 0;
+      }
+    }
+  }
+#endif  // XE_ARCH_ARM64
 }
 
 void MemorySequenceCombinationPass::CombineStoreSequence(Instr* i) {
@@ -148,6 +210,49 @@ void MemorySequenceCombinationPass::CombineStoreSequence(Instr* i) {
   }
 
   // TODO(benvanik): extend/truncate.
+
+  RetypeSwappedFloatStore(i);
+}
+
+// stfs/stfd as a float store, swapped in the vector bank:
+//   v1.i64 = cast v0.f64            v1.i32 = double_to_single_bits v0.f64
+//   store v2, v1.i64, [swap]        store v2, v1.i32, [swap]
+// becomes:
+//   store v2, v0.f64, [swap]        v1.f32 = double_to_single_bits v0.f64
+//                                   store v2, v1.f32, [swap]
+// The byte swap merged into the store is dropped here so the retyped value
+// has no integer user left.
+void MemorySequenceCombinationPass::RetypeSwappedFloatStore(Instr* i) {
+#if XE_ARCH_ARM64
+  if (i->opcode != &OPCODE_STORE_info ||
+      !(i->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP)) {
+    return;
+  }
+  Value* src = i->src2.value;
+  if (src->IsConstant() || !src->def) {
+    return;
+  }
+  // Drop the byte swap folded into the store if nothing else reads it.
+  for (auto use = src->use_head; use; use = use->next) {
+    Instr* swap = use->instr;
+    if (swap->opcode == &OPCODE_BYTE_SWAP_info && !swap->dest->use_head) {
+      swap->UnlinkAndNOP();
+      break;
+    }
+  }
+  Instr* def = src->def;
+  if (def->opcode == &OPCODE_CAST_info &&
+      ((src->type == INT64_TYPE && def->src1.value->type == FLOAT64_TYPE) ||
+       (src->type == INT32_TYPE && def->src1.value->type == FLOAT32_TYPE))) {
+    i->set_src2(def->src1.value);
+    return;
+  }
+  if (def->opcode == &OPCODE_DOUBLE_TO_SINGLE_BITS_info &&
+      src->type == INT32_TYPE && src->use_head && !src->use_head->next &&
+      src->use_head->instr == i) {
+    src->type = FLOAT32_TYPE;
+  }
+#endif  // XE_ARCH_ARM64
 }
 
 }  // namespace passes

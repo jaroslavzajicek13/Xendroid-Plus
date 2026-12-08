@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "xenia/base/platform.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/memory.h"
@@ -49,9 +50,9 @@ class ThreadState {
   ppc::PPCContext* context() const { return context_; }
   uint32_t thread_id() const { return thread_id_; }
 
-  static void Bind(ThreadState* thread_state);
-  static ThreadState* Get();
-  static uint32_t GetThreadID();
+  XE_NOINLINE static void Bind(ThreadState* thread_state);
+  XE_NOINLINE static ThreadState* Get();
+  XE_NOINLINE static uint32_t GetThreadID();
 
   FunctionTraceState& function_trace_state() { return function_trace_state_; }
 

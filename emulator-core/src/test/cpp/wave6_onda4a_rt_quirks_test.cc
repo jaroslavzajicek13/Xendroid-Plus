@@ -327,6 +327,32 @@ void TestDriverClassificationAndMaliQuirksMatrix() {
         kVendorIdQualcomm, 0u, "Qualcomm", "512.502.0");
     assert(qcom0.is_qualcomm_proprietary);
     assert(!qcom0.is_armsx2_turnip);
+    // Case 8b (#189): Imagination PowerVR (vendorID 0x1010) texture transcode policy.
+    assert(IsImaginationPowerVr(kVendorIdImagination));
+    assert(IsImaginationPowerVr(0x1010u));
+    assert(!IsImaginationPowerVr(kVendorIdArm));
+    assert(!IsImaginationPowerVr(kVendorIdQualcomm));
+    assert(!IsImaginationPowerVr(kVendorIdSamsung));
+
+    // PowerVR defaults to RGBA8/RG8 fallback when cvars are not explicit.
+    assert(!ShouldAllowBcnAstcTranscode(
+        /*cvar_enabled=*/true, /*cvar_explicit=*/false,
+        /*force_xclipse_transcode=*/false, kVendorIdImagination));
+    assert(!ShouldAllowCtx1EacTranscode(
+        /*cvar_enabled=*/true, /*cvar_explicit=*/false, kVendorIdImagination));
+
+    // Explicit opt-in on PowerVR enables transcoding; explicit false disables it.
+    assert(ShouldAllowBcnAstcTranscode(true, true, false, kVendorIdImagination));
+    assert(!ShouldAllowBcnAstcTranscode(false, true, false, kVendorIdImagination));
+    assert(ShouldAllowCtx1EacTranscode(true, true, kVendorIdImagination));
+    assert(!ShouldAllowCtx1EacTranscode(false, true, kVendorIdImagination));
+
+    // Non-PowerVR GPUs keep transcoding enabled by default.
+    assert(ShouldAllowBcnAstcTranscode(true, false, false, kVendorIdArm));
+    assert(!ShouldAllowBcnAstcTranscode(false, false, false, kVendorIdArm));
+    assert(ShouldAllowBcnAstcTranscode(false, true, true, kVendorIdSamsung));
+    assert(ShouldAllowCtx1EacTranscode(true, false, kVendorIdQualcomm));
+    assert(!ShouldAllowCtx1EacTranscode(false, true, kVendorIdQualcomm));
   }
 
   // Case 8: Diagnostic mali_driver_override forces proprietary parsing.
@@ -476,6 +502,13 @@ void TestSourceContracts(const std::string& cpp_root) {
          std::string::npos);
   assert(vk_inst_cc.find("debug.xendroid.turnip_autotune_algo") !=
          std::string::npos);
+
+  const std::string vk_tex_cc =
+      ReadFileText(xenia_src + "/gpu/vulkan/vulkan_texture_cache.cc");
+  assert(vk_tex_cc.find("IsImaginationPowerVr(") != std::string::npos);
+  assert(vk_tex_cc.find("ShouldAllowBcnAstcTranscode(") != std::string::npos);
+  assert(vk_tex_cc.find("ShouldAllowCtx1EacTranscode(") != std::string::npos);
+  assert(vk_tex_cc.find("has_explicit_value()") != std::string::npos);
 }
 
 }  // namespace

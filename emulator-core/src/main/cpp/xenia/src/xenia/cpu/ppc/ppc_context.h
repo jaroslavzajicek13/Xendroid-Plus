@@ -395,11 +395,14 @@ typedef struct alignas(64) PPCContext_s {
   // These are split to make it easier to do DCE on unused stores.
   uint64_t cr() const;
   void set_cr(uint64_t value);
-  // Only CA, OV and SO are modelled, the rest read as zero.
+  // Only CA, OV, SO and the byte count are modelled, the rest read as zero.
   uint32_t xer() const;
   void set_xer(uint32_t value);
   // todo: remove, saturation should be represented by a vector
   uint8_t vscr_sat;
+  // XER[25:31], the byte count of lswx and stswx (edge 2d982d55c). Kept in
+  // the padding before vrsave so no other field moves.
+  uint8_t xer_count;
 
   uint32_t vrsave;
 
@@ -443,6 +446,12 @@ typedef struct alignas(64) PPCContext_s {
   // call it made, which is often nowhere near the loop it is actually stuck in;
   // this names a block it provably reached.
   uint32_t last_safepoint_pc;
+
+  // Transient host pointer to the active GuestScheduler dispatch CPU's
+  // YieldFastState (ready_summary + repoll_now), published by SwitchTo() when
+  // guest_yield_sleep_us == 0 and cleared on switch-out. Used by the A64 JIT
+  // inline NtYieldExecution fast-path; lives inside existing 64B tail padding.
+  const void* yield_fast_state;
 
   template <typename T = uint8_t*>
   inline T TranslateVirtual(uint32_t guest_address) XE_RESTRICT const {

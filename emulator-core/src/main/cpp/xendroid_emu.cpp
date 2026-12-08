@@ -62,6 +62,7 @@
 #include "xe_aaudio_audio_system.h"
 
 #include "xendroid_emu.h"
+#include "vfs_cache_policy.h"
 #include "xe_changed_settings_cvars.h"
 #include "xe_pad_script.h"
 #include "xe_xsav_jni_guard.h"
@@ -114,6 +115,11 @@ DEFINE_path(
 
 DEFINE_bool(mount_scratch, false, "Enable scratch mount", "Storage");
 DEFINE_bool(mount_cache, false, "Enable cache mount", "Storage");
+DEFINE_uint32(
+    cache_partition_max_mb, 4096,
+    "Maximum total size in MiB across per-title VFS cache partitions under "
+    "cache_root/vfs_cache (LRU eviction at boot; 0 disables quota).",
+    "Storage");
 DEFINE_bool(mount_memory_unit, false, "Enable memory unit (MU) mount",
             "Storage");
 
@@ -589,9 +595,10 @@ bool EmulatorApp::OnInitialize() {
     // Apply the per-game config overlay (config/<TITLEID>.config.toml) onto the live cvars, like
     // desktop's launch path (xenia_main.cc). Must run after the global load and before any cvar is
     // read; the present-mode force below runs after, so it still wins.
+    boot_title_id_ = 0;
     if (!cvars::target.empty()) {
         std::string game_path = cvars::target;
-        config::LoadGameConfigForFile(
+        boot_title_id_ = config::LoadGameConfigForFile(
             std::filesystem::absolute(std::filesystem::u8path(game_path)));
     }
 
@@ -815,61 +822,133 @@ void EmulatorApp::emu_thr_main() {
         }
     }
 
-    if (cvars::mount_cache) {
-        auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
-                "\\CACHE0", emu->storage_root() / "cache0", false);
-        if (!cache0_device->Initialize()) {
-            XELOGE("Unable to scan cache0 path");
-        } else {
-            if (!fs->RegisterDevice(std::move(cache0_device))) {
-                XELOGE("Unable to register cache0 path");
-            } else {
-                fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
+    {
+        bool mount_cache_explicit = false;
+        if (cvar::ConfigVars) {
+            const auto it = cvar::ConfigVars->find("mount_cache");
+            if (it != cvar::ConfigVars->end() && it->second) {
+                mount_cache_explicit = it->second->has_explicit_value();
             }
         }
+        const bool explicitly_disabled =
+            mount_cache_explicit && !cvars::mount_cache;
+        uint64_t available_bytes = 0;
+        std::error_code space_ec;
+        const bool space_ok = xendroid::vfs_cache::QueryAvailableSpaceBytes(
+            emu->cache_root(), available_bytes, space_ec);
+        const auto cache_decision =
+            xendroid::vfs_cache::EvaluateMountCachePolicy(
+                cvars::mount_cache, explicitly_disabled, space_ok,
+                available_bytes);
 
-        auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
-                "\\CACHE1", emu->storage_root() / "cache1", false);
-        if (!cache1_device->Initialize()) {
-            XELOGE("Unable to scan cache1 path");
-        } else {
-            if (!fs->RegisterDevice(std::move(cache1_device))) {
-                XELOGE("Unable to register cache1 path");
-            } else {
-                fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
+        if (cache_decision.should_mount) {
+            const auto cache_paths = xendroid::vfs_cache::BuildTitleCachePaths(
+                emu->cache_root(), boot_title_id_);
+            if (cvars::cache_partition_max_mb > 0) {
+                const uint64_t max_bytes =
+                    uint64_t(cvars::cache_partition_max_mb) * 1024ULL * 1024ULL;
+                const auto eviction =
+                    xendroid::vfs_cache::EnforceVfsCacheQuota(
+                        cache_paths.vfs_cache_root, cache_paths.title_dir_name,
+                        max_bytes);
+                if (!eviction.evicted_titles.empty() ||
+                    eviction.error_count > 0) {
+                    XELOGI(
+                        "VFS cache LRU quota ({} MiB): evicted {} title(s), "
+                        "freed {} MiB (before={} MiB, after={} MiB, errors={})",
+                        cvars::cache_partition_max_mb,
+                        eviction.evicted_titles.size(),
+                        eviction.bytes_freed / (1024ULL * 1024ULL),
+                        eviction.total_bytes_before / (1024ULL * 1024ULL),
+                        eviction.total_bytes_after / (1024ULL * 1024ULL),
+                        eviction.error_count);
+                }
             }
+
+            std::error_code dir_ec;
+            if (!xendroid::vfs_cache::EnsureCachePartitionDirs(cache_paths,
+                                                               dir_ec)) {
+                XELOGE("Unable to create VFS cache directories under {}: {}",
+                       cache_paths.title_dir.string(), dir_ec.message());
+            } else {
+                std::error_code touch_ec;
+                std::filesystem::last_write_time(
+                    cache_paths.title_dir,
+                    std::filesystem::file_time_type::clock::now(), touch_ec);
+                XELOGI(
+                    "Mounting VFS cache for title {} under {} ({}, free={} "
+                    "MiB, quota={} MiB)",
+                    cache_paths.title_dir_name, cache_paths.title_dir.string(),
+                    cache_decision.auto_enabled ? "auto >= 6 GiB" : "explicit",
+                    available_bytes / (1024ULL * 1024ULL),
+                    cvars::cache_partition_max_mb);
+
+                auto cache0_device = std::make_unique<xe::vfs::HostPathDevice>(
+                    "\\CACHE0", cache_paths.cache0_dir, false);
+                if (!cache0_device->Initialize()) {
+                    XELOGE("Unable to scan cache0 path: {}",
+                           cache_paths.cache0_dir.string());
+                } else {
+                    if (!fs->RegisterDevice(std::move(cache0_device))) {
+                        XELOGE("Unable to register cache0 path");
+                    } else {
+                        fs->RegisterSymbolicLink("cache0:", "\\CACHE0");
+                    }
+                }
+
+                auto cache1_device = std::make_unique<xe::vfs::HostPathDevice>(
+                    "\\CACHE1", cache_paths.cache1_dir, false);
+                if (!cache1_device->Initialize()) {
+                    XELOGE("Unable to scan cache1 path: {}",
+                           cache_paths.cache1_dir.string());
+                } else {
+                    if (!fs->RegisterDevice(std::move(cache1_device))) {
+                        XELOGE("Unable to register cache1 path");
+                    } else {
+                        fs->RegisterSymbolicLink("cache1:", "\\CACHE1");
+                    }
+                }
+            }
+        } else if (cache_decision.blocked_low_disk_space) {
+            XELOGW(
+                "Skipping automatic VFS cache mount: free space {} MiB < 6144 "
+                "MiB guard (space_ok={}, err={})",
+                available_bytes / (1024ULL * 1024ULL), space_ok,
+                space_ec ? space_ec.message() : "none");
         }
     }
 
     if (cvars::force_mount_devkit) {
         auto devkit_device =
-                std::make_unique<xe::vfs::HostPathDevice>("\\DEVKIT", "devkit", false);
+                std::make_unique<xe::vfs::HostPathDevice>(
+                        "\\DEVKIT", emu->storage_root() / "devkit", false);
 
         if (!devkit_device->Initialize()) {
             XELOGE("Unable to scan devkit path");
+        } else {
+            if (!fs->RegisterDevice(std::move(devkit_device))) {
+                XELOGE("Unable to register devkit path");
+            } else {
+                fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
+                fs->RegisterSymbolicLink("e:", "\\DEVKIT");
+            }
         }
-
-        if (!fs->RegisterDevice(std::move(devkit_device))) {
-            XELOGE("Unable to register devkit path");
-        }
-
-        fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
-        fs->RegisterSymbolicLink("e:", "\\DEVKIT");
     }
 
     if (cvars::mount_memory_unit) {
         auto mu_device =
-                std::make_unique<xe::vfs::HostPathDevice>("\\MU", "MU", false);
+                std::make_unique<xe::vfs::HostPathDevice>(
+                        "\\MU", emu->storage_root() / "mu", false);
 
         if (!mu_device->Initialize()) {
             XELOGE("Unable to scan MU path");
+        } else {
+            if (!fs->RegisterDevice(std::move(mu_device))) {
+                XELOGE("Unable to register MU path");
+            } else {
+                fs->RegisterSymbolicLink("MU:", "\\MU");
+            }
         }
-
-        if (!fs->RegisterDevice(std::move(mu_device))) {
-            XELOGE("Unable to register MU path");
-        }
-
-        fs->RegisterSymbolicLink("MU:", "\\MU");
     }
 
 // Set a debug handler.

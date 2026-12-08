@@ -990,7 +990,7 @@ void TestCrossTrackIntegrationContracts(const fs::path& cpp_root) {
       ExtractFunctionBody(cp_src, "void CommandProcessor::Pause()");
   ADV_CHECK(cp_pause.find("OnResume();") != std::string::npos);
   const size_t clear_yield_pos = cp_pause.find("ClearMarkPauseYield();");
-  const size_t fence_sig_pos = cp_pause.find("fence.Signal();");
+  const size_t fence_sig_pos = cp_pause.find("fence->Signal();");
   ADV_CHECK(clear_yield_pos != std::string::npos &&
             fence_sig_pos != std::string::npos &&
             clear_yield_pos < fence_sig_pos);

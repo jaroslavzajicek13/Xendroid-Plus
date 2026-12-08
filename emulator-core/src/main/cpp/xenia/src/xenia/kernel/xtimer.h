@@ -58,8 +58,13 @@ class XTimer : public XObject {
 
  private:
   XTimer();
-  // Callers must cancel the host timer first.
-  void RemoveApc();
+  // Callers must cancel the host timer first. Returns the APC thread's
+  // reference for the caller to drop outside timer_lock_: the last release of
+  // an exited thread takes the global lock, which CancelAll (and ~XTimer's
+  // callers) hold before timer_lock_, an ABBA deadlock when a title closes or
+  // relaunches. From TheCafeGuy/XDroid360 6e75cb2e2.
+  object_ref<XThread> RemoveApc();
+  X_STATUS CancelInternal(object_ref<XThread>* out_old_apc_thread);
   bool ArmLocked(xe::chrono::WinSystemClock::time_point due_tp,
                  uint32_t period_ms, uint32_t routine, uint32_t routine_arg,
                  uint32_t dpc, object_ref<XThread> apc_thread);

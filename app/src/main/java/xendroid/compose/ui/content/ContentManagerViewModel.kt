@@ -342,7 +342,8 @@ class ContentManagerViewModel(
         val status = withContext(Dispatchers.IO) {
             val emu = EmulatorRuntime.emulator ?: return@withContext -1
             runCatching { StorageAccess.acquire().use {
-                emu.install_content(srcPath, ContentPaths.contentRoot().absolutePath)
+                // DLC and title updates only here (see validate): no save owner.
+                emu.install_content(srcPath, ContentPaths.contentRoot().absolutePath, "")
             } }.getOrDefault(0xC0000022.toInt())
         }
         poll.cancel()

@@ -64,12 +64,17 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   void UpdateCR(uint32_t n, Value* lhs, bool is_signed = true);
   void UpdateCR(uint32_t n, Value* lhs, Value* rhs, bool is_signed = true);
   void UpdateCR6(Value* src_value);
+  // Whether fcmpu and fcmpo may take the backend's float compares as the CR
+  // bits (MachineInfo::supports_ordered_float_compare, XeniOS 380ba70e4).
+  bool HasOrderedFloatCompares() const;
   Value* LoadFPSCR();
   void StoreFPSCR(Value* value);
   void UpdateFPSCR(Value* result, bool update_cr1);
   void CopyFPSCRToCR1();
   Value* LoadXER();
   void StoreXER(Value* value);
+  // XER[25:31], the lswx/stswx byte count, as an INT64.
+  Value* LoadXERCount();
   // Call before UpdateCR, which copies XER[SO] into the CR field.
   void StoreOV(Value* value);
   Value* LoadCA();

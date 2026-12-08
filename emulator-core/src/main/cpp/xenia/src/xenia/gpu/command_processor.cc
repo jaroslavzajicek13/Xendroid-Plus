@@ -221,13 +221,15 @@ DEFINE_bool(
 UPDATE_from_bool(readback_resolve_uma_read_watch, 2026, 10, 8, 23, false);
 
 DEFINE_int32(
-    readback_resolve_uma_read_watch_min_kb, 256,
+    readback_resolve_uma_read_watch_min_kb, 64,
     "With readback_resolve_uma_read_watch: resolves writing less than this "
     "many KB are still copied after every resolve, read or not - few bytes, "
     "and what the game reads back may be in one without the read watch "
-    "noticing (Need for Speed: Most Wanted's exposure went white from its "
-    "first frames without them). Read per resolve "
-    "(debug.xendroid.uma_watch_min_kb on Android).",
+    "noticing (Forza Horizon 16 KB decal tiles and Need for Speed: Most "
+    "Wanted's auto-exposure stay protected below 64 KB, while proven-unread "
+    "targets >= 64 KB such as Fable II's auxiliary resolves skip redundant "
+    "copies). Raising this value disables read-watch/unread-skip for smaller "
+    "targets. Read per resolve (debug.xendroid.uma_watch_min_kb on Android).",
     "GPU");
 
 DEFINE_bool(
@@ -502,10 +504,12 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       register_file_(graphics_system_->register_file()),
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
+      worker_ready_event_(xe::threading::Event::CreateManualResetEvent(false)),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       pause_resume_event_(xe::threading::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0),
       pm4_ib_cache_(&shared_page_watch_refcount_) {
+  assert_not_null(worker_ready_event_);
   assert_not_null(write_ptr_index_event_);
   assert_not_null(pause_resume_event_);
   // Parse and cache readback resolve mode once
@@ -573,6 +577,7 @@ void CommandProcessor::Shutdown() {
   }
 
   ShutdownPm4IbCache();
+  ShutdownStrictZpdReadWatch();
 
   cpu_hint_last_swap_ns_.store(0, std::memory_order_relaxed);
   if (kernel_state_ && kernel_state_->guest_scheduler()) {
@@ -1281,48 +1286,81 @@ void CommandProcessor::BinTraceOpcode(uint32_t opcode) {
   }
 }
 
+void CommandProcessor::SyncTilingBandStateMirrors() {
+  tiling_band_ = tiling_band_state_.logical_band;
+  tiling_band_select_ = tiling_band_state_.current_select;
+  tiling_band_select_dirty_ = tiling_band_state_.select_dirty;
+  tiling_band_paused_ = tiling_band_state_.paused;
+  tiling_band_sequence_ = tiling_band_state_.sequence;
+  tiling_band_merge_ok_ = tiling_band_state_.merge_ok;
+  tiling_band_call_depth_ = tiling_band_state_.call_depth;
+}
+
+void CommandProcessor::FlushTilingBandStats() {
+  if (cvars::merge_tiling_bands_log && tiling_band_stat_draws_) {
+    tiling_band_stat_sum_draws_ += tiling_band_stat_draws_;
+    tiling_band_stat_sum_skipped_ += tiling_band_stat_skipped_;
+    tiling_band_stat_sum_rescued_ += tiling_band_stat_rescued_;
+    if (++tiling_band_stat_sequences_ >= 150) {
+      const double n = double(tiling_band_stat_sequences_);
+      XELOGI(
+          "TilingBands: {} sequences | per sequence draws={:.1f} "
+          "skipped={:.1f} rescued_by_call_sites={:.1f} (call sites {})",
+          tiling_band_stat_sequences_, tiling_band_stat_sum_draws_ / n,
+          tiling_band_stat_sum_skipped_ / n,
+          tiling_band_stat_sum_rescued_ / n,
+          cvars::merge_tiling_bands_call_sites ? "on" : "off");
+      tiling_band_stat_sum_draws_ = 0;
+      tiling_band_stat_sum_skipped_ = 0;
+      tiling_band_stat_sum_rescued_ = 0;
+      tiling_band_stat_sequences_ = 0;
+    }
+  }
+  tiling_band_stat_draws_ = 0;
+  tiling_band_stat_skipped_ = 0;
+  tiling_band_stat_rescued_ = 0;
+}
+
+void CommandProcessor::EndTilingBandSequence(bool reset_learned_hint) {
+  FlushTilingBandStats();
+  tiling_band_state_.EndSequence(reset_learned_hint);
+  SyncTilingBandStateMirrors();
+  tiling_band_draw_from_later_band_ = false;
+  tiling_band_draw_participates_ = false;
+  tiling_band_draw_per_band_only_ = false;
+  tiling_band_draw_physical_band_ = 0;
+  tiling_band_draw_y_offset_cp_ = 0;
+  ClearTilingBandDraws();
+}
+
+void CommandProcessor::OnTilingBandEndFrame() {
+  EndTilingBandSequence(/*reset_learned_hint=*/false);
+}
+
 void CommandProcessor::OnBinSelectWritten() {
   if (!cvars::merge_tiling_bands) {
-    tiling_band_ = -1;
-    return;
-  }
-  const uint32_t select = uint32_t(bin_select_);
-  if (select == UINT32_MAX) {
-    tiling_band_ = -1;
-    return;
-  }
-  if (tiling_band_ < 0) {
-    if (cvars::merge_tiling_bands_log && tiling_band_stat_draws_) {
-      tiling_band_stat_sum_draws_ += tiling_band_stat_draws_;
-      tiling_band_stat_sum_skipped_ += tiling_band_stat_skipped_;
-      tiling_band_stat_sum_rescued_ += tiling_band_stat_rescued_;
-      if (++tiling_band_stat_sequences_ >= 150) {
-        const double n = double(tiling_band_stat_sequences_);
-        XELOGI(
-            "TilingBands: {} sequences | per sequence draws={:.1f} "
-            "skipped={:.1f} rescued_by_call_sites={:.1f} (call sites {})",
-            tiling_band_stat_sequences_, tiling_band_stat_sum_draws_ / n,
-            tiling_band_stat_sum_skipped_ / n,
-            tiling_band_stat_sum_rescued_ / n,
-            cvars::merge_tiling_bands_call_sites ? "on" : "off");
-        tiling_band_stat_sum_draws_ = 0;
-        tiling_band_stat_sum_skipped_ = 0;
-        tiling_band_stat_sum_rescued_ = 0;
-        tiling_band_stat_sequences_ = 0;
-      }
+    if (tiling_band_ >= 0 || tiling_band_select_dirty_) {
+      EndTilingBandSequence(/*reset_learned_hint=*/true);
     }
-    tiling_band_stat_draws_ = 0;
-    tiling_band_stat_skipped_ = 0;
-    tiling_band_stat_rescued_ = 0;
-    tiling_band_ = 0;
-    ++tiling_band_sequence_;
-    tiling_band_merge_ok_ = true;
-    tiling_band_call_depth_ = ib_call_depth_;
-    ClearTilingBandDraws();
-  } else if (select != tiling_band_select_) {
-    ++tiling_band_;
+    return;
   }
-  tiling_band_select_ = select;
+  // BUG-08: Lazily commit bin_select_ on the next draw/copy so separate
+  // PM4_SET_BIN_SELECT_LO + PM4_SET_BIN_SELECT_HI writes combine into one
+  // 64-bit transition without spurious intermediate bands.
+  tiling_band_state_.MarkBinSelectDirty(ib_call_depth_, bin_select_);
+  tiling_band_select_dirty_ = true;
+}
+
+void CommandProcessor::CommitPendingBinSelect() {
+  const tiling_bands::BinSelectAction action =
+      tiling_band_state_.CommitBinSelect(bin_select_,
+                                         cvars::merge_tiling_bands);
+  SyncTilingBandStateMirrors();
+  if (action == tiling_bands::BinSelectAction::kStartedNewSequence ||
+      action == tiling_bands::BinSelectAction::kEndedSequence) {
+    FlushTilingBandStats();
+    ClearTilingBandDraws();
+  }
 }
 
 void CommandProcessor::ClearTilingBandDraws() {
@@ -1332,11 +1370,141 @@ void CommandProcessor::ClearTilingBandDraws() {
 
 bool CommandProcessor::PrepareTilingBandDraw() {
   tiling_band_draw_from_later_band_ = false;
-  if (tiling_band_ < 0 || !tiling_band_merge_ok_ ||
-      register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
-          xenos::EdramMode::kCopy) {
+  tiling_band_draw_participates_ = false;
+  tiling_band_draw_per_band_only_ = false;
+  tiling_band_draw_physical_band_ = 0;
+  tiling_band_draw_y_offset_cp_ = 0;
+  // Commit any pending 64-bit LO/HI bin_select write before inspecting
+  // EdramMode::kCopy so inter-band resolves see the exact paused/active state.
+  if (tiling_band_select_dirty_) {
+    CommitPendingBinSelect();
+  }
+  const auto mode_control = register_file_->Get<reg::RB_MODECONTROL>();
+  if (tiling_band_ < 0 || tiling_band_paused_ || !tiling_band_merge_ok_ ||
+      mode_control.edram_mode == xenos::EdramMode::kCopy) {
     return true;
   }
+  const auto window_scissor_tl =
+      register_file_->Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
+  const auto window_scissor_br =
+      register_file_->Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
+  const auto screen_scissor_tl =
+      register_file_->Get<reg::PA_SC_SCREEN_SCISSOR_TL>();
+  const auto screen_scissor_br =
+      register_file_->Get<reg::PA_SC_SCREEN_SCISSOR_BR>();
+  const auto window_offset = register_file_->Get<reg::PA_SC_WINDOW_OFFSET>();
+  const auto surface_info = register_file_->Get<reg::RB_SURFACE_INFO>();
+
+  tiling_bands::DrawEvalInput eval_in{};
+  eval_in.window_scissor_tl_y = window_scissor_tl.tl_y;
+  eval_in.window_scissor_br_y = window_scissor_br.br_y;
+  eval_in.window_offset_disable = window_scissor_tl.window_offset_disable != 0;
+  eval_in.window_y_offset = window_offset.window_y_offset;
+  eval_in.screen_scissor_tl_y = screen_scissor_tl.tl_y;
+  eval_in.screen_scissor_br_y = screen_scissor_br.br_y;
+  eval_in.msaa_samples = uint32_t(surface_info.msaa_samples);
+  eval_in.surface_pitch = surface_info.surface_pitch;
+  eval_in.vport_y_scale =
+      register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE);
+  eval_in.vport_y_offset =
+      register_file_->Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET);
+  eval_in.is_multisampled =
+      surface_info.msaa_samples >= xenos::MsaaSamples::k2X;
+
+  const tiling_bands::DrawEvalResult eval =
+      tiling_band_state_.EvaluateDraw(eval_in);
+  if (eval.status == tiling_bands::DrawEvalStatus::kDisable) {
+    DisableTilingBandMerge();
+    return true;
+  }
+
+  auto classify_band0_post_resolve = [&](uint32_t physical_band,
+                                         bool allow_record_per_band) {
+    if (tiling_band_state_.band0_resolved_target_count == 0u) {
+      return tiling_bands::Band0PostResolveAction::kNone;
+    }
+    const auto depth_control = register_file_->Get<reg::RB_DEPTHCONTROL>();
+    const auto stencil_refmask = register_file_->Get<reg::RB_STENCILREFMASK>();
+    const auto stencil_refmask_bf =
+        register_file_->Get<reg::RB_STENCILREFMASK>(
+            XE_GPU_REG_RB_STENCILREFMASK_BF);
+    const bool depth_enabled_mode =
+        mode_control.edram_mode == xenos::EdramMode::kColorDepth ||
+        mode_control.edram_mode == xenos::EdramMode::kDepthOnly;
+    static_assert(uint32_t(xenos::StencilOp::kKeep) == 0u,
+                  "EvaluateDepthPostResolveFlags expects StencilOp::kKeep == 0");
+    const tiling_bands::DepthPostResolveFlags depth_flags =
+        tiling_bands::EvaluateDepthPostResolveFlags(
+            depth_enabled_mode, depth_control.z_enable != 0,
+            depth_control.z_write_enable != 0,
+            depth_control.stencil_enable != 0,
+            depth_control.backface_enable != 0,
+            stencil_refmask.stencilwritemask,
+            stencil_refmask_bf.stencilwritemask,
+            uint32_t(depth_control.stencilfail),
+            uint32_t(depth_control.stencilzpass),
+            uint32_t(depth_control.stencilzfail),
+            uint32_t(depth_control.stencilfail_bf),
+            uint32_t(depth_control.stencilzpass_bf),
+            uint32_t(depth_control.stencilzfail_bf));
+    const uint32_t depth_base =
+        register_file_->Get<reg::RB_DEPTH_INFO>().depth_base;
+    uint32_t color_write_slot_mask = 0;
+    std::array<uint32_t, tiling_bands::kMaxColorRenderTargets> color_bases{};
+    if (mode_control.edram_mode == xenos::EdramMode::kColorDepth) {
+      const uint32_t rb_color_mask =
+          (*register_file_)[XE_GPU_REG_RB_COLOR_MASK];
+      for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+        if ((rb_color_mask >> (i * 4u)) & 0xFu) {
+          color_write_slot_mask |= UINT32_C(1) << i;
+          color_bases[i] =
+              register_file_
+                  ->Get<reg::RB_COLOR_INFO>(
+                      reg::RB_COLOR_INFO::rt_register_indices[i])
+                  .color_base;
+        }
+      }
+    }
+    return tiling_band_state_.ClassifyBand0PostResolveDraw(
+        physical_band, depth_flags.touches_depth, depth_flags.modifies_depth,
+        depth_base, color_write_slot_mask, color_bases, allow_record_per_band);
+  };
+
+  if (eval.status == tiling_bands::DrawEvalStatus::kDefer) {
+    // P0-B / P0-C: Handle unbounded (eff.height >= 720) deferred draws after
+    // Band 0 has resolved targets:
+    // - kUnboundedBand0 (e.g. AC1 D 1720 4xMSAA aliased stencil clear): a real
+    //   mutation of a Band-0-resolved target disables merge cleanly so Band 1
+    //   runs natively.
+    // - kUnboundedLaterBand (e.g. GTA IV D 4215 / D 5381 4xMSAA depth clear
+    //   quads at the start of Band 1/2): skip the aliased clear so merge stays
+    //   active and depth ownership stays on the merged 2xMSAA target for
+    //   R 15 / R 20.
+    // - kNone (empty scissor eff.height == 0, 16x16 dummies, pre-latch):
+    //   execute normally without disabling merge or skipping.
+    if (eval.deferred_kind == tiling_bands::DeferredKind::kUnboundedBand0 &&
+        tiling_band_state_.band_rows > 0u &&
+        tiling_band_state_.band0_resolved_target_count > 0u &&
+        classify_band0_post_resolve(/*physical_band=*/0u,
+                                    /*allow_record_per_band=*/false) ==
+            tiling_bands::Band0PostResolveAction::kDisableMerge) {
+      DisableTilingBandMerge();
+    } else if (eval.deferred_kind ==
+                   tiling_bands::DeferredKind::kUnboundedLaterBand &&
+               tiling_band_state_.band_rows > 0u &&
+               tiling_band_state_.band0_resolved_target_count > 0u &&
+               classify_band0_post_resolve(/*physical_band=*/0u,
+                                           /*allow_record_per_band=*/false) ==
+                   tiling_bands::Band0PostResolveAction::kDisableMerge) {
+      if (cvars::merge_tiling_bands_log) {
+        ++tiling_band_stat_draws_;
+        ++tiling_band_stat_skipped_;
+      }
+      return false;
+    }
+    return true;
+  }
+
   // The address right past the packet tells the draw apart (the bands replay
   // the same command buffers), with the calls made inside the scene on the
   // way to it (beyond 32 bits, so never equal to an address alone).
@@ -1352,9 +1520,56 @@ bool CommandProcessor::PrepareTilingBandDraw() {
           (UINT64_C(1) << 63);
     }
   }
-  const uint32_t band = uint32_t(tiling_band_);
-  const TilingBandDrawSet::InsertResult result = tiling_band_draws_.Insert(
-      call_sites ? call_key : uint64_t(address), band);
+  // BUG-06: Use physical Y band index (derived from -window_y_offset) so nested
+  // bin_select transitions within the same Y strip (e.g. Fable II) share a band
+  // index while Forza Horizon's first_band + call_sites semantics stay intact.
+  const uint32_t band = eval.physical_band;
+
+  // P0-1 / P0-B: Classify draws against EDRAM targets already resolved in
+  // Band 0:
+  // - kDisableMerge: Band 0 draw mutates a resolved target (e.g. AC1
+  //   D 1720/1721/1733 after R 4/R 5) -> disable merge so Band 0's prior
+  //   resolves stay clean and Band 1 runs natively.
+  // - kPerBandOnly: Non-mutating stencil_enable/kKeep touch on resolved depth
+  //   (e.g. GTA IV D 4190/5356/6522 writing unresolved color2@1536) -> execute
+  //   per-band without scissor expansion or tiling_band_draws_ insertion, while
+  //   pre-resolve Band 0 keys still skip in Band >= 1 via ContainsEarlierBand.
+  const tiling_bands::Band0PostResolveAction post_resolve_action =
+      classify_band0_post_resolve(band, /*allow_record_per_band=*/true);
+  if (post_resolve_action ==
+      tiling_bands::Band0PostResolveAction::kDisableMerge) {
+    DisableTilingBandMerge();
+    return true;
+  }
+
+  const uint64_t draw_key = call_sites ? call_key : uint64_t(address);
+  if (post_resolve_action ==
+      tiling_bands::Band0PostResolveAction::kPerBandOnly) {
+    if (band == 0u) {
+      tiling_band_draw_participates_ = true;
+      tiling_band_draw_per_band_only_ = true;
+      tiling_band_draw_from_later_band_ = false;
+      tiling_band_draw_physical_band_ = 0u;
+      tiling_band_draw_y_offset_cp_ = 0u;
+      return true;
+    }
+    if (tiling_band_draws_.ContainsEarlierBand(draw_key, band)) {
+      if (log) {
+        ++tiling_band_stat_draws_;
+        ++tiling_band_stat_skipped_;
+      }
+      return false;
+    }
+    tiling_band_draw_participates_ = true;
+    tiling_band_draw_per_band_only_ = true;
+    tiling_band_draw_from_later_band_ = true;
+    tiling_band_draw_physical_band_ = band;
+    tiling_band_draw_y_offset_cp_ = eval.y_offset;
+    return true;
+  }
+
+  const TilingBandDrawSet::InsertResult result =
+      tiling_band_draws_.Insert(draw_key, band);
   if (log) {
     ++tiling_band_stat_draws_;
     const TilingBandDrawSet::InsertResult other =
@@ -1371,7 +1586,7 @@ bool CommandProcessor::PrepareTilingBandDraw() {
     }
   }
   if (result == TilingBandDrawSet::InsertResult::kEarlierBand) {
-    // Already drawn in an earlier band.
+    // Already drawn in an earlier physical Y band.
     if (log) {
       ++tiling_band_stat_skipped_;
     }
@@ -1380,6 +1595,9 @@ bool CommandProcessor::PrepareTilingBandDraw() {
   // Executed for the first time (kNew) or replayed within its own band
   // (kSameBand) - draw in both cases.
   tiling_band_draw_from_later_band_ = band > 0;
+  tiling_band_draw_participates_ = true;
+  tiling_band_draw_physical_band_ = band;
+  tiling_band_draw_y_offset_cp_ = eval.y_offset;
   return true;
 }
 
@@ -1796,11 +2014,19 @@ void CommandProcessor::ThrottlePresentation() {
   }
 }
 
+bool CommandProcessor::WaitForWorkerReady(std::chrono::milliseconds timeout) {
+  return xe::threading::Wait(worker_ready_event_.get(), false, timeout) ==
+         xe::threading::WaitResult::kSuccess;
+}
+
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    // Release a waiter in WaitForWorkerReady before reporting.
+    worker_ready_event_->Set();
     xe::FatalError("Unable to setup command processor internal state");
     return;
   }
+  worker_ready_event_->Set();
 
 #if defined(__ANDROID__)
   int32_t& last_logged_nice = GpuCommandsLastLoggedNiceState();
@@ -1864,12 +2090,17 @@ void CommandProcessor::WorkerThreadMain() {
         }
         loop_count++;
         SubmitHeldSignals();
+        PollStrictZpdPendingRetireOnWait(
+            /*always_poll_viz=*/false, /*allow_rearm=*/false,
+            /*force_poll_completion=*/loop_count >
+                cvars::gpu_stall_spin_iterations);
         write_ptr_index = write_ptr_index_.load();
       } while (worker_running_ &&
                !has_pending_fns_.load(std::memory_order_acquire) &&
                (write_ptr_index == 0xBAADF00D ||
                 read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
+      ResetStrictZpdIdleTimer();
       if (fs_stall_begin) {
         const uint64_t stall_ns = FrameStatsNow() - fs_stall_begin;
         frame_time_stats_.stall_ns += stall_ns;
@@ -1885,6 +2116,7 @@ void CommandProcessor::WorkerThreadMain() {
     // Execute. Note that we handle wraparound transparently.
     const uint64_t fs_exec_begin = FrameStatsBegin();
     const uint64_t fs_exec_epoch = frame_stats_reset_epoch_;
+    ResetStrictZpdIdleTimer();
     read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
     PerformCompletedHeldSignals();
     if (fs_exec_begin && frame_stats_reset_epoch_ == fs_exec_epoch) {
@@ -1910,12 +2142,27 @@ void CommandProcessor::WorkerThreadMain() {
 }
 
 void CommandProcessor::Pause() {
-  if (paused_.exchange(true)) {
-    return;
+  uint32_t resume_count = 0;
+  {
+    std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+    if (paused_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    paused_.store(true, std::memory_order_release);
+    resume_count = resume_count_.load(std::memory_order_relaxed);
+    if (worker_parked_ && parked_resume_count_ != resume_count) {
+      worker_parked_ = false;
+    }
   }
 
-  threading::Fence fence;
-  CallInThread([this, &fence]() {
+  // Bounded wait with shared_ptr<Fence> (dfdx047/Xenolith d823399f0 /
+  // aenu1/ax360e 55fb40b): a worker stuck mid-packet (WAIT_REG_MEM or a guest
+  // callback) must not hang the UI thread or UAF a stack-allocated fence. The
+  // worker parks until the Resume() pairing with this Pause() (counted via
+  // resume_count_ under pause_checkpoint_mutex_), and XSAV checkpoints
+  // additionally require WaitForWorkerParkedForCheckpoint().
+  auto fence = std::make_shared<threading::Fence>();
+  CallInThread([this, fence, resume_count]() {
     AwaitHeldSignalsAndMemexport();
     // Allow backends (e.g. Vulkan async Submit Worker) to drain all queued
     // submissions BEFORE signalling Pause() completion and parking on
@@ -1923,23 +2170,72 @@ void CommandProcessor::Pause() {
     // during onPause, surface recreation, or savestate Save/Load.
     OnPause();
     ClearMarkPauseYield();
-    fence.Signal();
+    bool should_park = false;
+    {
+      std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+      if (paused_.load(std::memory_order_relaxed) &&
+          resume_count_.load(std::memory_order_relaxed) == resume_count) {
+        worker_parked_ = true;
+        parked_resume_count_ = resume_count;
+        should_park = true;
+      }
+    }
+    pause_checkpoint_cv_.notify_all();
+    fence->Signal();
     // Event, not thread Suspend(): a Resume() landing before the worker
     // suspends would be lost forever; an early event Set() is remembered.
-    threading::Wait(pause_resume_event_.get(), false);
+    while (should_park) {
+      threading::Wait(pause_resume_event_.get(), false);
+      std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+      if (resume_count_.load(std::memory_order_relaxed) != resume_count) {
+        if (worker_parked_ && parked_resume_count_ == resume_count) {
+          worker_parked_ = false;
+        }
+        should_park = false;
+      }
+    }
     OnResume();
   });
 
-  fence.Wait();
+  if (!fence->WaitFor(std::chrono::milliseconds(1000))) {
+    XELOGW(
+        "CommandProcessor: the worker did not reach the pause in 1 s; it "
+        "parks when it gets there, unless resumed first");
+  }
 }
 
 void CommandProcessor::Resume() {
-  if (!paused_.exchange(false)) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(pause_checkpoint_mutex_);
+    if (!paused_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    paused_.store(false, std::memory_order_release);
+    worker_parked_ = false;
+    resume_count_.fetch_add(1, std::memory_order_release);
+    pause_resume_event_->Set();
   }
+  pause_checkpoint_cv_.notify_all();
+}
 
-  resume_count_.fetch_add(1, std::memory_order_relaxed);
-  pause_resume_event_->Set();
+bool CommandProcessor::WaitForWorkerParkedForCheckpoint(
+    std::chrono::milliseconds timeout) {
+  std::unique_lock<std::mutex> lock(pause_checkpoint_mutex_);
+  if (!paused_.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  const uint32_t expected_resume_count =
+      resume_count_.load(std::memory_order_relaxed);
+  pause_checkpoint_cv_.wait_for(lock, timeout, [this, expected_resume_count]() {
+    return !paused_.load(std::memory_order_relaxed) ||
+           resume_count_.load(std::memory_order_relaxed) !=
+               expected_resume_count ||
+           (worker_parked_ && parked_resume_count_ == expected_resume_count);
+  });
+  return paused_.load(std::memory_order_relaxed) &&
+         resume_count_.load(std::memory_order_relaxed) ==
+             expected_resume_count &&
+         worker_parked_ && parked_resume_count_ == expected_resume_count;
 }
 
 void CommandProcessor::RebindHostThreadHandle() {
@@ -2031,7 +2327,7 @@ bool CommandProcessor::Restore(ByteStream* stream) {
   held_guest_signals_.clear();
   ResetZPDState();
   ResetVIZState();
-  ClearTilingBandDraws();
+  EndTilingBandSequence(/*reset_learned_hint=*/true);
   ib_call_depth_ = 0;
   recent_packets_read_ = 0;
   InvalidatePm4IbCache();
@@ -2047,7 +2343,9 @@ bool CommandProcessor::SetupContext() {
 }
 
 void CommandProcessor::ShutdownContext() {
+  EndTilingBandSequence(/*reset_learned_hint=*/true);
   ShutdownPm4IbCache();
+  ShutdownStrictZpdReadWatch();
   ResetVIZState();
   ResetZPDState();
 }
@@ -2642,16 +2940,12 @@ void CommandProcessor::MakeCoherent() {
 void CommandProcessor::PrepareForWait() {
   trace_writer_.Flush();
   SubmitHeldSignals();
-  // Only refresh completion if there is a strict ZPD retire or VIZ resolve
-  // pending so PumpPendingRetire sees the latest progress without extra
-  // overhead.
-  if (zpd_pending_retire_handle_ != kInvalidReportHandle ||
-      viz_pending_resolves_ != 0) {
-    PollCompletedSubmission();
-  }
-  // Give strict ZPD a chance to retire a pending report before the guest's
-  // loop polls again.
-  PumpPendingRetire();
+  // Always refresh completion non-blockingly when strict ZPD or VIZ work is
+  // pending, and only block in PumpPendingRetire() on demand (CPU read-watch
+  // hit, watch arm failure, or >=2 ms continuous idle fallback).
+  PollStrictZpdPendingRetireOnWait(/*always_poll_viz=*/true,
+                                   /*allow_rearm=*/true,
+                                   /*force_poll_completion=*/true);
 }
 
 void CommandProcessor::WriteGuestFence(uint8_t* destination,
@@ -2713,10 +3007,14 @@ void CommandProcessor::SubmitHeldSignals() {
 }
 
 void CommandProcessor::AwaitHeldSignalsWriting(uint32_t physical_address) {
+  // A held interrupt (!signal.destination) counts as a writer of any address:
+  // its ISR is guest code (e.g. Halo 3 / Halo: Reach waiting on a flip flag
+  // cleared by the ISR of the interrupt held just before). Ported from
+  // dfdx047/Xenolith 3ffbc06de.
   size_t await_count = held_guest_signals_.size();
   for (; await_count; --await_count) {
     const HeldGuestSignal& signal = held_guest_signals_[await_count - 1];
-    if (signal.destination &&
+    if (!signal.destination ||
         !((signal.physical_address ^ physical_address) & 0x1FFFFFFFu)) {
       break;
     }
@@ -3031,7 +3329,11 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
           zpd_stats_.failed++;
         }
       }
-      logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
+      const ReportHandle dying_handle = zpd_active_segment_.report_handle;
+      logical_zpd_reports_.erase(dying_handle);
+      if (zpd_pending_retire_handle_ == dying_handle) {
+        ClearStrictZpdPendingRetire();
+      }
       zpd_active_segment_ = {};
     }
   }
@@ -3053,6 +3355,7 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
   }
 
   PendingZPDSlot pending_slot = GetPendingZPDSlot(slot_base, end_record);
+  const ReportHandle reused_pending_handle = pending_slot.report_handle;
 
   if (pending_slot.report_handle != kInvalidReportHandle) {
     zpd_stats_.same_slot_reuse++;
@@ -3093,6 +3396,10 @@ bool CommandProcessor::BeginZPDReport(uint32_t report_address) {
 
   // Bump slot sequence — invalidates pending writes from prior lifetime.
   uint64_t slot_sequence_id = ++zpd_slot_sequences_[slot_base];
+  if (reused_pending_handle != kInvalidReportHandle &&
+      zpd_pending_retire_handle_ == reused_pending_handle) {
+    ClearStrictZpdPendingRetire();
+  }
 
   // By default, BEGIN drops the cached value so an orphaned END doesn't replay
   // something from a prior lifetime. The alternate fast path keeps it around
@@ -3171,6 +3478,9 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
 
   if (!report_record_base) {
     logical_zpd_reports_.erase(report_handle);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
     if (cvars::occlusion_query_log) {
       XELOGI(
           "ZPD: EndZPDReport dropping handle={} with unknown record "
@@ -3231,6 +3541,9 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
   if (resolved_immediately) {
     CommitZPDReport(logical, final_value);
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
   }
 
   bool has_cross_slot_end =
@@ -3264,9 +3577,7 @@ bool CommandProcessor::EndZPDReport(uint32_t report_address,
       // OnZPDQueryResolved already committed and erased the report; nothing
       // left to defer.
     } else if (zpd_pending_retire_handle_ != report_handle) {
-      zpd_pending_retire_handle_ = report_handle;
-      zpd_pending_retire_stalls_ = 0;
-      zpd_pending_retire_start_ms_ = Clock::QueryHostUptimeMillis();
+      ArmStrictZpdPendingRetire(report_handle, report_record_base);
     }
   }
 
@@ -3287,7 +3598,11 @@ void CommandProcessor::OpenQuerySegment(bool can_close_submission) {
   if (!IsZPDQueryPoolReady()) {
     zpd_stats_.failed++;
     zpd_force_fake_fallback_ = true;
-    logical_zpd_reports_.erase(zpd_active_segment_.report_handle);
+    const ReportHandle failed_handle = zpd_active_segment_.report_handle;
+    logical_zpd_reports_.erase(failed_handle);
+    if (zpd_pending_retire_handle_ == failed_handle) {
+      ClearStrictZpdPendingRetire();
+    }
     zpd_active_segment_ = {};
     return;
   }
@@ -3422,6 +3737,9 @@ void CommandProcessor::OnZPDQueryResolved(ReportHandle report_handle,
       CommitZPDReport(logical, final_value);
     }
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
   }
 }
 
@@ -3473,21 +3791,170 @@ void CommandProcessor::OnZPDQueryCountsResolved(
       CommitZPDReport(logical, final_value);
     }
     logical_zpd_reports_.erase(it);
+    if (zpd_pending_retire_handle_ == report_handle) {
+      ClearStrictZpdPendingRetire();
+    }
+  }
+}
+
+void CommandProcessor::ZpdStrictReadCallbackThunk(
+    void* context_ptr, uint32_t physical_address_start, uint32_t length) {
+  // Fault-handler context: lock-free atomics only.
+  auto* self = static_cast<CommandProcessor*>(context_ptr);
+  self->zpd_strict_watch_.OnPhysicalMemoryRead(physical_address_start, length);
+}
+
+bool CommandProcessor::EnsureStrictZpdReadWatchRegistered() {
+  if (!memory_) {
+    return false;
+  }
+  if (!zpd_read_watch_callback_handle_) {
+    zpd_read_watch_callback_handle_ =
+        memory_->RegisterPhysicalMemoryReadCallback(ZpdStrictReadCallbackThunk,
+                                                    this);
+  }
+  return zpd_read_watch_callback_handle_ != nullptr;
+}
+
+void CommandProcessor::ArmStrictZpdPendingRetire(ReportHandle report_handle,
+                                                 uint32_t report_record_base) {
+  zpd_pending_retire_handle_ = report_handle;
+  zpd_pending_retire_stalls_ = 0;
+  zpd_pending_retire_start_ms_ = Clock::QueryHostUptimeMillis();
+
+  const bool callback_ok = EnsureStrictZpdReadWatchRegistered();
+  const StrictZpdArmPlan plan = zpd_strict_watch_.PrepareArm(
+      report_record_base,
+      static_cast<uint32_t>(sizeof(xenos::xe_gpu_depth_sample_counts)),
+      callback_ok);
+  if (plan.disarm_previous.valid && memory_) {
+    memory_->DisarmPhysicalReadWatches(plan.disarm_previous.page_base,
+                                       plan.disarm_previous.page_length,
+                                       PhysicalReadWatchConsumer::kZpdStrict);
+  }
+  if (plan.should_enable_watch && memory_) {
+    const bool needs_enable =
+        !plan.same_page_as_previous || plan.previous_read_observed ||
+        !memory_->ArePhysicalPagesReadWatched(
+            plan.arm.page_base, plan.arm.page_length,
+            PhysicalReadWatchConsumer::kZpdStrict);
+    if (needs_enable) {
+      memory_->EnablePhysicalMemoryAccessCallbacks(
+          plan.arm.page_base, plan.arm.page_length,
+          /*enable_invalidation_notifications=*/false,
+          /*enable_data_providers=*/true,
+          PhysicalReadWatchConsumer::kZpdStrict);
+    }
+  }
+}
+
+void CommandProcessor::ClearStrictZpdPendingRetire() {
+  zpd_pending_retire_handle_ = kInvalidReportHandle;
+  zpd_pending_retire_stalls_ = 0;
+  zpd_pending_retire_start_ms_ = 0;
+  const StrictZpdWatchRange previous = zpd_strict_watch_.Disarm();
+  if (previous.valid && memory_) {
+    memory_->DisarmPhysicalReadWatches(previous.page_base, previous.page_length,
+                                       PhysicalReadWatchConsumer::kZpdStrict);
+  }
+}
+
+void CommandProcessor::ShutdownStrictZpdReadWatch() {
+  ClearStrictZpdPendingRetire();
+  if (zpd_read_watch_callback_handle_) {
+    if (memory_) {
+      memory_->UnregisterPhysicalMemoryReadCallback(
+          zpd_read_watch_callback_handle_);
+    }
+    zpd_read_watch_callback_handle_ = nullptr;
+  }
+}
+
+void CommandProcessor::PumpPendingRetireIfDemanded() {
+  if (zpd_pending_retire_handle_ == kInvalidReportHandle) {
+    return;
+  }
+  const StrictZpdRetireReason reason =
+      zpd_strict_watch_.EvaluateActiveRetire(/*has_pending_retire=*/true);
+  if (reason != StrictZpdRetireReason::kDefer) {
+    PumpPendingRetire();
+  }
+}
+
+void CommandProcessor::PollStrictZpdPendingRetireOnWait(
+    bool always_poll_viz, bool allow_rearm, bool force_poll_completion) {
+  const bool has_pending_zpd =
+      zpd_pending_retire_handle_ != kInvalidReportHandle;
+  if (!has_pending_zpd) {
+    zpd_strict_watch_.ResetIdleTimer();
+    if (always_poll_viz && viz_pending_resolves_ != 0) {
+      PollCompletedSubmission();
+    }
+    return;
+  }
+
+  StrictZpdRetireReason reason = StrictZpdRetireReason::kDefer;
+  if (!force_poll_completion) {
+    reason = zpd_strict_watch_.EvaluateIdleRetire(
+        /*has_pending_retire=*/true, FrameStatsNow(),
+        /*same_slot_reuse=*/false);
+    if (reason == StrictZpdRetireReason::kDefer) {
+      return;
+    }
+  }
+
+  PollCompletedSubmission();
+  PumpQueryResolves();
+
+  if (zpd_pending_retire_handle_ == kInvalidReportHandle) {
+    zpd_strict_watch_.ResetIdleTimer();
+    return;
+  }
+
+  if (force_poll_completion) {
+    reason = zpd_strict_watch_.EvaluateIdleRetire(
+        /*has_pending_retire=*/true, FrameStatsNow(),
+        /*same_slot_reuse=*/false);
+  }
+  if (reason != StrictZpdRetireReason::kDefer) {
+    PumpPendingRetire();
+    return;
+  }
+
+  if (allow_rearm && memory_) {
+    const StrictZpdWatchRange range = zpd_strict_watch_.armed_range();
+    if (range.valid &&
+        !memory_->ArePhysicalPagesReadWatched(
+            range.page_base, range.page_length,
+            PhysicalReadWatchConsumer::kZpdStrict)) {
+      memory_->EnablePhysicalMemoryAccessCallbacks(
+          range.page_base, range.page_length,
+          /*enable_invalidation_notifications=*/false,
+          /*enable_data_providers=*/true,
+          PhysicalReadWatchConsumer::kZpdStrict);
+    }
   }
 }
 
 void CommandProcessor::PumpPendingRetire() {
+  if (zpd_pumping_pending_retire_) {
+    return;
+  }
   ReportHandle handle_to_await = zpd_pending_retire_handle_;
   if (handle_to_await == kInvalidReportHandle) {
     return;
   }
+  struct ScopedPumpGuard {
+    bool& active;
+    explicit ScopedPumpGuard(bool& flag) : active(flag) { active = true; }
+    ~ScopedPumpGuard() { active = false; }
+  } pump_guard(zpd_pumping_pending_retire_);
 
   auto logical_report = logical_zpd_reports_.find(handle_to_await);
   if (logical_report == logical_zpd_reports_.end()) {
     // If the report is already gone it retired through another path.
     // Clear so we don't spin on a handle that no longer exists.
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
     return;
   }
 
@@ -3503,16 +3970,14 @@ void CommandProcessor::PumpPendingRetire() {
     PumpQueryResolves();
     logical_report = logical_zpd_reports_.find(handle_to_await);
     if (logical_report == logical_zpd_reports_.end()) {
-      zpd_pending_retire_handle_ = kInvalidReportHandle;
-      zpd_pending_retire_stalls_ = 0;
+      ClearStrictZpdPendingRetire();
       return;
     }
     wait_for_submission = logical_report->second.last_segment_end_submission;
   }
 
   if (AwaitQueryResolve(handle_to_await, wait_for_submission)) {
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
     return;
   }
 
@@ -3541,8 +4006,7 @@ void CommandProcessor::PumpPendingRetire() {
       CommitZPDReport(logical_report->second, fallback_delta);
     }
     logical_zpd_reports_.erase(logical_report);
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
+    ClearStrictZpdPendingRetire();
   }
 }
 

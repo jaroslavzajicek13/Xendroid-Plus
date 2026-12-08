@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -36,9 +37,11 @@
 #include "xenia/gpu/recent_resolve_sig_set.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/tiling_band_draw_set.h"
+#include "xenia/gpu/tiling_band_merge_logic.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
+#include "xenia/gpu/zpd_strict_watch_logic.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/ui/presentation_runtime.h"
@@ -156,19 +159,40 @@ class CommandProcessor {
   // skipped, and the backend draws the first band's into render targets as
   // tall as the screen and resolves each band from its rows.
   void OnBinSelectWritten();
+  void CommitPendingBinSelect();
+  void CommitPendingBinSelectIfDirty() {
+    if (tiling_band_select_dirty_) {
+      CommitPendingBinSelect();
+    }
+  }
+  void EndTilingBandSequence(bool reset_learned_hint = false);
+  void OnTilingBandEndFrame();
+  void FlushTilingBandStats();
+  void SyncTilingBandStateMirrors();
   // Whether to issue the draw packet just read (false - drawn in an earlier
   // band).
   bool PrepareTilingBandDraw();
-  // The band being executed: 0 for the first, -1 outside the bands.
+  // Full state machine (64-bit lazy bin_select, non-destructive pause, lazy
+  // band-row latch, physical Y-band indexing via -window_y_offset).
+  tiling_bands::TilingBandSequenceState tiling_band_state_;
+  // Hot-path mirrors of tiling_band_state_ read by PM4 decoder templates:
+  // logical band index (0 for the first, -1 outside any tiling sequence).
   int32_t tiling_band_ = -1;
-  uint32_t tiling_band_select_ = 0;
-  // Incremented when the first band starts.
+  uint64_t tiling_band_select_ = 0;
+  bool tiling_band_select_dirty_ = false;
+  bool tiling_band_paused_ = false;
+  // Incremented when a new band sequence starts.
   uint32_t tiling_band_sequence_ = 0;
   // Cleared by the backend (DisableTilingBandMerge) when the bands of this
   // frame can't be merged.
   bool tiling_band_merge_ok_ = false;
-  // The current draw is first executed in tiling_band_ > 0.
+  // Per-draw outputs computed by PrepareTilingBandDraw() and consumed by the
+  // backend (preserved across recursive async-pipeline IssueDraw retries).
   bool tiling_band_draw_from_later_band_ = false;
+  bool tiling_band_draw_participates_ = false;
+  bool tiling_band_draw_per_band_only_ = false;
+  uint32_t tiling_band_draw_physical_band_ = 0;
+  uint32_t tiling_band_draw_y_offset_cp_ = 0;
   // The draws of the current band sequence: open addressing with the
   // sequence's epoch and first_band beside each key (tiling_band_draw_set.h),
   // so a new sequence clears in O(1) and intra-band replays in later bands
@@ -225,14 +249,42 @@ class CommandProcessor {
 
  public:
   bool tiling_band_merge_active() const {
+    return tiling_band_ >= 0 && !tiling_band_paused_ && tiling_band_merge_ok_;
+  }
+  bool tiling_band_paused() const {
+    return tiling_band_ >= 0 && tiling_band_paused_;
+  }
+  bool tiling_band_resolve_active() const {
     return tiling_band_ >= 0 && tiling_band_merge_ok_;
   }
   int32_t tiling_band() const { return tiling_band_; }
   uint32_t tiling_band_sequence() const { return tiling_band_sequence_; }
+  uint32_t tiling_band_rows() const { return tiling_band_state_.band_rows; }
+  uint32_t tiling_band_resolve_y_offset() const {
+    return tiling_band_state_.active_y_offset;
+  }
   bool tiling_band_draw_from_later_band() const {
     return tiling_band_draw_from_later_band_;
   }
-  void DisableTilingBandMerge() { tiling_band_merge_ok_ = false; }
+  bool tiling_band_draw_participates() const {
+    return tiling_band_draw_participates_;
+  }
+  bool tiling_band_draw_per_band_only() const {
+    return tiling_band_draw_per_band_only_;
+  }
+  void MarkTilingBand0ResolvedTarget(bool is_depth, uint32_t edram_base) {
+    tiling_band_state_.MarkBand0ResolvedTarget(is_depth, edram_base);
+  }
+  uint32_t tiling_band_draw_physical_band() const {
+    return tiling_band_draw_physical_band_;
+  }
+  uint32_t tiling_band_draw_y_offset() const {
+    return tiling_band_draw_y_offset_cp_;
+  }
+  void DisableTilingBandMerge() {
+    tiling_band_merge_ok_ = false;
+    tiling_band_state_.merge_ok = false;
+  }
 
  public:
   enum class SwapPostEffect {
@@ -264,6 +316,12 @@ class CommandProcessor {
 
   virtual bool Initialize();
   virtual void Shutdown();
+
+  // Waits until the worker thread has finished SetupContext and reached its
+  // command loop, at most for the timeout. Returns whether it did. Guest
+  // command buffers written before that sit unconsumed in the ring, unlike on
+  // hardware, where the command processor drains them right away.
+  bool WaitForWorkerReady(std::chrono::milliseconds timeout);
 
   virtual std::string GetTitleStateSuffix() const { return {}; }
 
@@ -364,6 +422,10 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  // Strict checkpoint synchronization for XSAV Save/Restore: returns true only
+  // once the worker is confirmed parked on pause_resume_event_ under the active
+  // Pause(). Protects against Pause()'s bounded UI-thread timeout.
+  bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout);
   void RequestMarkPauseYield(uint64_t timeout_ns = 2'000'000'000ULL);
   void ClearMarkPauseYield();
   bool ShouldYieldForMarkPause() {
@@ -879,9 +941,26 @@ class CommandProcessor {
                             const ZPDQueryCounts& delta_counts,
                             bool write_begin_record);
 
-  // Called from PrepareForWait so strict mode can retire before guest loops
-  // again. Gives up after kStrictZPDRetireMaxStalls.
+  // Called when strict mode needs to retire a pending report (read-watch hit,
+  // watch arm fallback, or continuous >=2 ms idle fallback). Gives up after
+  // kStrictZPDRetireMaxStalls.
   void PumpPendingRetire();
+  // Retires only when the guest CPU read-watch fired or could not be armed
+  // (used at active primary-buffer / submission boundaries to avoid stalling
+  // the GPU prematurely while queries are unread).
+  void PumpPendingRetireIfDemanded();
+  // Non-blocking poll + on-demand strict retire during idle waits.
+  void PollStrictZpdPendingRetireOnWait(bool always_poll_viz, bool allow_rearm,
+                                        bool force_poll_completion = true);
+  void ResetStrictZpdIdleTimer() { zpd_strict_watch_.ResetIdleTimer(); }
+  static void ZpdStrictReadCallbackThunk(void* context_ptr,
+                                         uint32_t physical_address_start,
+                                         uint32_t length);
+  bool EnsureStrictZpdReadWatchRegistered();
+  void ArmStrictZpdPendingRetire(ReportHandle report_handle,
+                                 uint32_t report_record_base);
+  void ClearStrictZpdPendingRetire();
+  void ShutdownStrictZpdReadWatch();
 
   // Divides a segment's host count by the scale area it ran under.
   static uint32_t NormalizeSampleCount(uint64_t samples, uint32_t scale_area);
@@ -904,9 +983,7 @@ class CommandProcessor {
     fast_zpd_report_cached_values_.clear();
     fake_zpd_sample_count_ = 0;
     querybatch_zpd_sample_count_ = UINT32_MAX;
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
-    zpd_pending_retire_start_ms_ = 0;
+    ClearStrictZpdPendingRetire();
     zpd_force_fake_fallback_ = false;
   }
 
@@ -983,6 +1060,9 @@ class CommandProcessor {
   uint32_t zpd_pending_retire_stalls_ = 0;
   // Uptime in ms when zpd_pending_retire_handle_ was first set.
   uint64_t zpd_pending_retire_start_ms_ = 0;
+  bool zpd_pumping_pending_retire_ = false;
+  void* zpd_read_watch_callback_handle_ = nullptr;
+  ZpdStrictReadWatchState zpd_strict_watch_;
 
   // Set by the backend when resolution scale changes.
   uint32_t zpd_draw_resolution_scale_x_ = 1;
@@ -1016,6 +1096,8 @@ class CommandProcessor {
 
   std::atomic<bool> worker_running_;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
+  // Set by the worker once SetupContext has returned.
+  std::unique_ptr<xe::threading::Event> worker_ready_event_;
 
   // Cross-thread call queue: producers push under the mutex; the worker's hot
   // loop polls only the atomic flag.
@@ -1054,6 +1136,10 @@ class CommandProcessor {
   std::atomic<bool> paused_{false};
   std::atomic<uint32_t> resume_count_{0};
   std::unique_ptr<xe::threading::Event> pause_resume_event_;
+  std::mutex pause_checkpoint_mutex_;
+  std::condition_variable pause_checkpoint_cv_;
+  bool worker_parked_ = false;
+  uint32_t parked_resume_count_ = 0;
   bool ShouldYieldForMarkPauseSlow();
   xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 

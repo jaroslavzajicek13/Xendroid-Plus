@@ -172,7 +172,9 @@ void KernelState::RunBlockingIo(const std::function<void()>& fn,
         signal->Set(kIoDiskIncrement, false);
       },
       call_class);
-  XThread::ScopedUncheckpointableYield unckpt(XThread::GetCurrentFiberThread());
+  XThread* fiber_thread = XThread::GetCurrentFiberThread();
+  XThread::ScopedUncheckpointableYield unckpt(fiber_thread);
+  XThread::ScopedHostCpuPin cpu_pin(fiber_thread);
   uint32_t wait_alertable = alertable ? 1 : 0;
   while (!done.load(std::memory_order_acquire)) {
     X_STATUS status = event->Wait(kWaitReasonExecutive, kUserMode,

@@ -121,15 +121,20 @@ enum A64JitCodegenFingerprintBits : uint32_t {
   kA64CodegenBitDirectCalls = 1u << 1,
   kA64CodegenBitIndirectCallPic = 1u << 2,
   kA64CodegenBitTailBranchNoStackpoint = 1u << 3,
+  kA64CodegenBitGuestMemUxtwFpSwap = 1u << 4,
+  kA64CodegenBitCrossBlockFpcr = 1u << 5,
   kA64CodegenKnownBitsMask = kA64CodegenBitDynamicReturnSiteHelper |
                              kA64CodegenBitDirectCalls |
                              kA64CodegenBitIndirectCallPic |
-                             kA64CodegenBitTailBranchNoStackpoint,
+                             kA64CodegenBitTailBranchNoStackpoint |
+                             kA64CodegenBitGuestMemUxtwFpSwap |
+                             kA64CodegenBitCrossBlockFpcr,
 };
 
 inline constexpr A64CodegenFingerprint MakeA64CodegenFingerprint(
     bool dynamic_return_site_helper, bool direct_calls, bool indirect_call_pic,
-    bool tail_branch_no_stackpoint = true) {
+    bool tail_branch_no_stackpoint = true, bool guest_mem_uxtw_fp_swap = false,
+    bool cross_block_fpcr = false) {
   A64CodegenFingerprint fp = kA64CodegenBitNone;
   if (dynamic_return_site_helper) {
     fp |= kA64CodegenBitDynamicReturnSiteHelper;
@@ -142,6 +147,12 @@ inline constexpr A64CodegenFingerprint MakeA64CodegenFingerprint(
   }
   if (tail_branch_no_stackpoint) {
     fp |= kA64CodegenBitTailBranchNoStackpoint;
+  }
+  if (guest_mem_uxtw_fp_swap) {
+    fp |= kA64CodegenBitGuestMemUxtwFpSwap;
+  }
+  if (cross_block_fpcr) {
+    fp |= kA64CodegenBitCrossBlockFpcr;
   }
   return fp;
 }
@@ -161,6 +172,8 @@ inline std::string FormatA64CodegenFingerprintDiff(uint32_t saved_fp,
       {kA64CodegenBitDirectCalls, "a64_direct_calls"},
       {kA64CodegenBitIndirectCallPic, "a64_indirect_call_pic"},
       {kA64CodegenBitTailBranchNoStackpoint, "a64_tail_branch_no_stackpoint"},
+      {kA64CodegenBitGuestMemUxtwFpSwap, "a64_guest_mem_uxtw_fp_swap"},
+      {kA64CodegenBitCrossBlockFpcr, "a64_cross_block_fpcr"},
   };
   std::string out;
   for (const FlagEntry& f : kFlags) {
@@ -323,6 +336,36 @@ inline uint32_t ReadA64InsnAt(const uint8_t* code, size_t offset) {
   return insn;
 }
 
+inline bool DecodeTailPreemptYieldBranchTarget(const uint8_t* code,
+                                               size_t code_size,
+                                               size_t body_limit,
+                                               size_t ret_offset,
+                                               uint64_t* after_off_out) {
+  if (!code || !after_off_out) {
+    return false;
+  }
+  // EmitPreemptCheck emits `blr x9; [optional ReloadFpcrMode: 2-4 insns]; b
+  // <after_in_body>`. Allow up to 4 non-call instructions between `blr x9` and
+  // the return branch so VMX FPCR reload tails remain relocatable by XSAV.
+  for (size_t skip = 0; skip <= 16u && ret_offset + skip + 4u <= code_size;
+       skip += 4u) {
+    const uint32_t insn = ReadA64InsnAt(code, ret_offset + skip);
+    uint64_t target_off = 0;
+    if (DecodeArm64UnconditionalBTarget(
+            static_cast<uint64_t>(ret_offset + skip), insn, &target_off)) {
+      if (target_off < body_limit) {
+        *after_off_out = target_off;
+        return true;
+      }
+      return false;
+    }
+    if (IsArm64BlOrBlr(insn)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 // Classifies a saved return address |ret_offset| inside a compiled A64Function
 // [0, code_size) with tail code starting at |tail_code_offset| so Process B can
 // relocate it across ASLR / alignment / movz-movk length differences.
@@ -353,16 +396,12 @@ inline bool ClassifyA64CallReturnSite(
   r.flags = forbid_stack_skew_skip ? kA64JitRelocFlagForbidStackSkewSkip
                                    : kA64JitRelocFlagNone;
 
-  // 1. Tail code call site: EmitPreemptCheck (`blr x9; b <after_in_body>`).
+  // 1. Tail code call site: EmitPreemptCheck (`blr x9; [ReloadFpcr]; b <after>`).
   if (call_offset >= body_limit) {
-    if (!IsArm64BlrX9(call_insn) || ret_offset + 4u > code_size) {
-      return false;
-    }
-    const uint32_t next_insn = ReadA64InsnAt(code, ret_offset);
     uint64_t after_off = 0;
-    if (!DecodeArm64UnconditionalBTarget(static_cast<uint64_t>(ret_offset),
-                                         next_insn, &after_off) ||
-        after_off >= body_limit) {
+    if (!IsArm64BlrX9(call_insn) ||
+        !DecodeTailPreemptYieldBranchTarget(code, code_size, body_limit,
+                                            ret_offset, &after_off)) {
       return false;
     }
     const uint32_t after_guest_pc = LookupA64GuestPcForCodeOffset(
@@ -376,10 +415,8 @@ inline bool ClassifyA64CallReturnSite(
         continue;
       }
       uint64_t target_off = 0;
-      if (!DecodeArm64UnconditionalBTarget(static_cast<uint64_t>(off + 4u),
-                                           ReadA64InsnAt(code, off + 4u),
-                                           &target_off) ||
-          target_off >= body_limit) {
+      if (!DecodeTailPreemptYieldBranchTarget(code, code_size, body_limit,
+                                              off + 4u, &target_off)) {
         continue;
       }
       const uint32_t target_guest_pc = LookupA64GuestPcForCodeOffset(
@@ -523,10 +560,8 @@ inline bool ResolveA64RelocatedReturnOffset(
         continue;
       }
       uint64_t target_off = 0;
-      if (!DecodeArm64UnconditionalBTarget(static_cast<uint64_t>(off + 4u),
-                                           ReadA64InsnAt(code, off + 4u),
-                                           &target_off) ||
-          target_off >= body_limit) {
+      if (!DecodeTailPreemptYieldBranchTarget(code, code_size, body_limit,
+                                              off + 4u, &target_off)) {
         continue;
       }
       const uint32_t target_guest_pc = LookupA64GuestPcForCodeOffset(

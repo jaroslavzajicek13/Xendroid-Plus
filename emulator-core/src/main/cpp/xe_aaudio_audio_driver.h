@@ -82,10 +82,18 @@ class AAudioAudioDriver : public AudioDriver {
   bool RestartStream();
   // Performs rebuild requests from the error callback, retrying on failure.
   void RecoveryThreadMain();
-  // Drains queued blocks at real-time pace while no output stream is open
-  // during Bluetooth / USB route transitions so guest audio-paced threads do
-  // not freeze. Caller holds stream_mutex_ with stream_initialized_ == false.
-  void DrainWhileDisconnectedLocked(uint32_t max_blocks);
+  // Plays `periods` blocks' worth of silence while no output stream is open
+  // (route transitions, a stalled stream): consumes queued blocks and gives
+  // the guest a credit per period, as the callback would, so guest
+  // audio-paced threads do not freeze. Caller holds stream_mutex_ with
+  // stream_initialized_ == false.
+  void DrainWhileDisconnectedLocked(uint32_t periods);
+  // What DrainWhileDisconnectedLocked did since the last rebuild attempt.
+  uint64_t silence_played_ = 0;
+  uint64_t silence_gaps_ = 0;
+  uint64_t silence_granted_ = 0;
+  // Stops and closes the stream, if any; caller holds stream_mutex_.
+  void CloseStreamLocked();
   // 15j: one second's underruns into the adaptive buffer (apu_aaudio_adaptive_buffer).
   void AdaptBuffer(uint32_t fresh_xruns);
 
@@ -97,6 +105,18 @@ class AAudioAudioDriver : public AudioDriver {
   // callbacks from a disconnecting BT stream cannot tear down its replacement.
   std::atomic<AAudioStream*> active_stream_{nullptr};
   bool stream_initialized_ = false;
+  // The open stream is exclusive (MMAP; read by the callback for
+  // debug.xendroid.aaudio_stall); after one of those stalled, streams are
+  // opened shared first (stream_mutex_).
+  std::atomic<bool> stream_exclusive_{false};
+  bool prefer_shared_ = false;
+  // Between Pause and Resume: no callbacks expected, nothing to pace.
+  std::atomic<bool> paused_{false};
+  // Data callbacks so far, for recovery_thread_'s stall check.
+  std::atomic<uint64_t> callback_seq_{0};
+  // debug.xendroid.aaudio_stall (fault injection, Android): 1 - exclusive
+  // streams stop calling back, 2 - every stream does.
+  std::atomic<uint32_t> inject_stall_{0};
   // Serializes stream lifecycle. The data callback uses its `stream` argument,
   // not stream_, so it never takes this.
   std::mutex stream_mutex_ = {};

@@ -165,6 +165,38 @@ class PatchStoreTest {
         assertFalse(File(dir, stored).exists())
     }
 
+    @Test fun defaultOnCatalogFilesReachTheDiskBeforeALaunch() {
+        val fix = "584114C6 - Fix.patch.toml"
+        val fixV1 = HEADER + patch("Fix", "0x1", enabled = true) + patch("Extra", "0x2")
+        assets.files = mapOf(name to V1, fix to fixV1)
+        assertEquals(1, store.prepareForLaunch())
+        // Only the file with a patch on by default is copied; the all-off one stays in the catalog.
+        assertFalse(File(dir, name).exists())
+        assertEquals(fixV1, File(dir, fix).readText())
+        assertEquals(fixV1, File(dir, "$fix.base").readText())
+        assertEquals(0, store.prepareForLaunch())
+        // An unchanged copy becomes the next catalog as it is, quietly, default switches included.
+        val fixV2 = HEADER + patch("Fix", "0x3", enabled = true) + patch("Extra", "0x2") + patch("Fix 2", "0x4", enabled = true)
+        assets.files = mapOf(name to V1, fix to fixV2)
+        assertEquals(0, store.prepareForLaunch())
+        assertEquals(fixV2, File(dir, fix).readText())
+        assertFalse(File(dir, "$fix.prev").exists())
+    }
+
+    @Test fun theUsersSwitchesWinOverTheCatalogDefaults() {
+        val fix = "584114C6 - Fix.patch.toml"
+        val fixV1 = HEADER + patch("Fix", "0x1", enabled = true)
+        assets.files = mapOf(fix to fixV1)
+        store.setEnabled(fix, 0, false)                                         // the user turned it off
+        assertEquals(0, store.prepareForLaunch())
+        assertEquals(setOf<String>(), PatchCatalog.enabledKeys(File(dir, fix).readText()))
+        // A later catalog keeps that choice, while a patch it adds comes with its own default.
+        val fixV2 = fixV1.replace("value = 0x1", "value = 0x5") + patch("Fix 2", "0x4", enabled = true)
+        assets.files = mapOf(fix to fixV2)
+        store.prepareForLaunch()
+        assertEquals(PatchTomlEditor.setEnabled(fixV2, 0, false), File(dir, fix).readText())
+    }
+
     @Test fun anUpdateKilledBeforeItsBaseIsSettledOnTheNextRead() {
         store.setEnabled(name, 0, true)
         assets.files = mapOf(name to V2)
@@ -175,5 +207,26 @@ class PatchStoreTest {
         assertEquals(V2, File(dir, "$name.base").readText())
         assertEquals(listOf("Widescreen" to false, "60 FPS" to true), settled.entries.map { it.name to it.isEnabled })
         assertFalse(settled.update!!.pending)
+    }
+
+    @Test fun prepareForLaunchIsolatesPerFileWriteFailureAndStillSyncs() {
+        store.setEnabled(name, 0, true)
+        val bad = "584114C6 - Bad.patch.toml"
+        val good = "584114C7 - Good.patch.toml"
+        val badV1 = HEADER + patch("Bad Fix", "0x1", enabled = true)
+        val goodV1 = HEADER + patch("Good Fix", "0x2", enabled = true)
+        // Force atomicText(base(bad), ...) to fail with a non-empty directory occupying the target path.
+        File(dir, "$bad.base").apply {
+            mkdirs()
+            File(this, "blocker").writeText("busy")
+        }
+        assets.files = mapOf(name to V2, bad to badV1, good to goodV1)
+
+        assertEquals(1, store.prepareForLaunch())
+        assertFalse(File(dir, bad).exists())
+        assertEquals(goodV1, File(dir, good).readText())
+        assertEquals(goodV1, File(dir, "$good.base").readText())
+        // syncAll() still ran after the isolated failure and updated the toggled file to V2.
+        assertEquals(PatchTomlEditor.setEnabled(V2, 1, true), onDisk())
     }
 }

@@ -12,6 +12,7 @@
 
 #include "xenia/base/mutex.h"
 #include "xenia/base/threading.h"
+#include "xenia/kernel/guest_scheduler_wave_c_logic.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/xbox.h"
 
@@ -59,6 +60,16 @@ class XEvent : public XObject {
   uint32_t cooperative_pulse_epoch() const override {
     return pulse_epoch_.load();
   }
+  bool wake_single_waiter_on_signal() const override { return !manual_reset_; }
+  XThread* CooperativePreferredWaiter() const override {
+    return manual_reset_ ? nullptr : waiters_.Front();
+  }
+  // Reconciles host_signaled_ after host-path XObject::SignalAndWait signaled
+  // event_ directly without going through XEvent::Set().
+  void SyncFromHostEventAfterDirectSignal();
+  CooperativePollResult TryCooperativePoll() override;
+  void BeginHostWait() override;
+  void EndHostWait() override;
 
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return event_.get(); }
@@ -71,6 +82,10 @@ class XEvent : public XObject {
 
  private:
   void RecordCreator();
+  // Synchronizes event_ to coop_state_.host_signaled when a non-fiber host
+  // waiter or Query/Save arrives after elided Set/Reset calls. Caller holds
+  // global_critical_region_.
+  void SyncHostEventLocked();
 
   bool manual_reset_ = false;
   uint32_t last_set_thread_ = 0;
@@ -84,12 +99,18 @@ class XEvent : public XObject {
   // deadlock, since SyncFromGuest runs under the global region and a header
   // access can fault into the watch handler, which takes it too.
   xe::global_critical_region global_critical_region_;
-  // Last signal_state this kernel wrote, so SyncFromGuest can tell a guest
-  // write from one of ours. Guarded by global_critical_region_.
-  bool host_signaled_ = false;
+  // Last signal_state this kernel wrote and cooperative auto-reset handoff
+  // state, so SyncFromGuest can tell a guest write from ours and concurrent
+  // Reset/Pulse cannot drop a parked waiter's wake. Guarded by
+  // global_critical_region_.
+  XEventCooperativeState coop_state_;
   // Parked cooperative waiters, so Pulse knows one will consume a set.
   CooperativeWaiterFifo waiters_;
   std::atomic<uint32_t> pulse_epoch_{0};
+  // Count of non-fiber host threads (and WaitAll polls) currently using
+  // |event_|. When 0 under GuestScheduler, Set/Reset/Pulse elide event_
+  // syscalls and synchronize on demand in BeginHostWait().
+  std::atomic<uint32_t> host_waiter_count_{0};
 };
 
 }  // namespace kernel

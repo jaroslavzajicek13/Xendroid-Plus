@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -137,8 +138,11 @@ fun FrameTimeChart(perMs: List<Long>, median: Int?, p99: Int?, modifier: Modifie
         if (median != null) add(ChartMarker(median.coerceAtMost(top).toFloat(), "$median ms"))
         if (p99 != null && p99 != median) add(ChartMarker(p99.coerceAtMost(top).toFloat(), "99% $p99 ms"))
     }
+    val locale = Locale.getDefault()
+    val ms60 = String.format(locale, "%.1f", 16.7f)
+    val ms30 = String.format(locale, "%.1f", 33.3f)
     XdHistogram(counts, 0f..top.toFloat(), modifier, highlight = setOfNotNull(median?.minus(1)), markers = markers,
-        axis = listOf(0f to "0", 16.7f to "16,7", 33.3f to "33,3", 50f to "50+"))
+        axis = listOf(0f to "0", 16.7f to ms60, 33.3f to ms30, 50f to "50+"))
 }
 
 /** Space reserved under a chart for its caption. */

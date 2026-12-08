@@ -121,9 +121,11 @@ public class Emulator extends xendroid.emulator.Emulator{
 
     // Extract an STFS/SVOD content package at srcPath into the content tree rooted
     // at contentRoot (both REAL host paths). Placement is content-type aware: profiles
-    // under their account XUID, everything else under machine XUID 0. Returns X_STATUS
-    // (0 == success). Blocking VFS walk -- MUST be called off the main thread.
-    public native int install_content(String srcPath, String contentRoot);
+    // under their account XUID, saved games under saveXuid (hex XUID of the profile
+    // signed in to slot 0; empty = machine XUID 0), everything else under machine XUID
+    // 0. Returns X_STATUS (0 == success). Blocking VFS walk -- MUST be called off the
+    // main thread.
+    public native int install_content(String srcPath, String contentRoot, String saveXuid);
     public native DiscContentItem[] list_disc_content(String discPath);
     public native int install_disc_content(String discPath, String innerPath,
                                            String contentRoot, String scratchDir);

@@ -12,6 +12,7 @@
 #include <set>
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+#include "xenia/gpu/vulkan/sample_locations_logic.h"
 
 #include "../../../../../xe_live_bench_logic.h"
 
@@ -31,10 +32,14 @@
 #include <sys/resource.h>
 #include <sys/system_properties.h>
 #endif
+#if defined(__ANDROID__) || defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "third_party/lz4/lz4.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/android_thermal.h"
+#include "xenia/base/bit_range.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
@@ -44,7 +49,9 @@
 #include "xenia/base/math.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/threading.h"
 #include "xenia/base/xxhash.h"
+#include "xenia/cpu/cpu_flags.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/gpu_live_options.h"
@@ -65,6 +72,7 @@
 #include "xenia/gpu/vulkan/vulkan_zpd_query_pool.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/emulator.h"
+#include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/ui/vulkan/vulkan_instance.h"
@@ -80,6 +88,7 @@ DECLARE_bool(vulkan_in_pass_resolve_debug_read_usage);
 DECLARE_bool(log_gpu_frame_time_breakdown);
 DECLARE_bool(vulkan_resolve_clear_in_guest_pass);
 DECLARE_bool(spirv_specialize_no_alpha);
+DECLARE_bool(depth_bias_shader_offset);
 DECLARE_bool(vulkan_texture_load_coalesced);
 DECLARE_bool(vulkan_texture_load_to_image);
 DECLARE_bool(vulkan_texture_load_levels_to_image);
@@ -140,6 +149,16 @@ DEFINE_bool(
     "Batch consecutive memory-export-only vertex draws sharing the same shader "
     "and bindings into a single compute dispatch outside the render pass "
     "(workgroup Y = draw index).",
+    "Vulkan");
+
+// B17 (dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 46ea903).
+DEFINE_bool(
+    vulkan_guest_output_probe, false,
+    "Diagnostics: read the guest output back once at guest frames 600 and "
+    "3000 and log its average color and the share of non-black pixels "
+    "([GUEST-OUTPUT-PROBE]), to tell from a user log whether a black screen "
+    "is drawn black by the game's rendering or lost later while presenting "
+    "it. Two small blocking readbacks per session.",
     "Vulkan");
 
 DEFINE_bool(
@@ -401,6 +420,27 @@ DEFINE_int32(
     "a frame: at the start line of its first race, 11.8-12.1 -> 19.6-19.7 fps "
     "with 100 (50: 18.4-19.2, 200: 15.3, POCO F7, Adreno 825). Read per draw "
     "(debug.xendroid.drained_submit_draws on Android).",
+    "GPU");
+
+// A9 (dfdx047/Xenolith 823363049): submission budget & command cap for Qualcomm
+// proprietary drivers (avoids kgsl ~2 s timeout and -12 ringbuffer OOM).
+DEFINE_int32(
+    vulkan_submission_gpu_budget_ms, -1,
+    "End and submit the current command buffer before its estimated GPU time "
+    "passes this many milliseconds, also while pipelines are being created "
+    "(the CPU then waits for them). Counts draws, resolves, texture loads and "
+    "uploads at the measured GPU timestamp cost per unit (2 ms/draw until "
+    "measured). Prevents kgsl ~2 s gpu timeout / VK_ERROR_DEVICE_LOST on "
+    "Qualcomm proprietary drivers. -1: 400 on Qualcomm proprietary, 0 elsewhere.",
+    "GPU");
+
+DEFINE_int32(
+    vulkan_submission_max_commands, -1,
+    "End and submit the current command buffer once it has this many draws, "
+    "resolves, texture loads and dispatches, also while pipelines are being "
+    "created. Prevents Qualcomm kgsl ringbuffer allocation failures (-12) on "
+    "fragmented 4-6 GB devices. -1: on Qualcomm proprietary 50 with <= 4.5 GB "
+    "RAM, 200 with <= 6.5 GB RAM, 0 with more; 0 on other drivers.",
     "GPU");
 
 DEFINE_int32(
@@ -869,13 +909,18 @@ void PollDebugPropertyOverrides(CommandProcessor& command_processor) {
   if (__system_property_get("debug.xendroid.uma_watch_min_kb",
                             uma_watch_min_value) > 0 &&
       uma_watch_min_value[0] >= '0' && uma_watch_min_value[0] <= '9') {
-    const int32_t min_kb = std::atoi(uma_watch_min_value);
-    if (cvars::readback_resolve_uma_read_watch_min_kb != min_kb) {
-      cvars::readback_resolve_uma_read_watch_min_kb = min_kb;
-      XELOGI(
-          "debug.xendroid.uma_watch_min_kb: "
-          "readback_resolve_uma_read_watch_min_kb = {}",
-          min_kb);
+    char* end_ptr = nullptr;
+    const long long parsed = std::strtoll(uma_watch_min_value, &end_ptr, 10);
+    if (end_ptr != uma_watch_min_value) {
+      const int32_t min_kb = static_cast<int32_t>(
+          std::clamp<long long>(parsed, 0LL, static_cast<long long>(INT32_MAX)));
+      if (cvars::readback_resolve_uma_read_watch_min_kb != min_kb) {
+        cvars::readback_resolve_uma_read_watch_min_kb = min_kb;
+        XELOGI(
+            "debug.xendroid.uma_watch_min_kb: "
+            "readback_resolve_uma_read_watch_min_kb = {}",
+            min_kb);
+      }
     }
   }
   // The shading rate of the multisampled scene draws, read per draw.
@@ -1450,6 +1495,14 @@ bool VulkanCommandProcessor::Restore(ByteStream* stream) {
   }
   msaa_4x_scene_depth_surfaces_.clear();
   draw_samples_as_pixels_coarse_ = false;
+  tiling_band_sequence_seen_ = UINT32_MAX;
+  tiling_band_rows_ = 0;
+  tiling_band_replicate_ = 0;
+  tiling_band_draw_y_offset_ = 0;
+  tiling_band_draw_expand_scissor_ = false;
+  render_target_cache_->ResetTilingBandRenderTargets();
+  render_target_cache_->SetTilingBandResolveRows(0);
+  render_target_cache_->BeginFrame();
   frame_draw_index_ = 0;
   guest_draw_count_ = 0;
   memexport_batch_ = 0;
@@ -1668,6 +1721,20 @@ bool VulkanCommandProcessor::SetupContext() {
                             : 0;
   guest_vblank_pull_enabled_ = cvars::zerofg_guest_vblank_pull;
   guest_pacing_live_ = &xe::ui::vulkan::ZeroFGGuestPacingLive();
+
+#if defined(__ANDROID__)
+  // Pin the GPU Commands thread in GuestScheduler's ADPF hint session so it
+  // stays off little cores under heavy CPU/GPU load (BUG-16).
+  if (kernel_state_ && kernel_state_->guest_scheduler()) {
+    const int32_t gpu_tid =
+        static_cast<int32_t>(xe::threading::current_thread_system_id());
+    if (gpu_tid > 0) {
+      gpu_commands_adpf_tid_ = gpu_tid;
+      kernel_state_->guest_scheduler()->cpu_tid_registry().RegisterPinnedTid(
+          gpu_tid);
+    }
+  }
+#endif
 
   // Check if debug markers should be enabled (CVAR or RenderDoc detection).
   UpdateDebugMarkersEnabled();
@@ -3114,8 +3181,44 @@ bool VulkanCommandProcessor::SetupContext() {
   zpd_host_query_pool_ = std::make_unique<VulkanZPDQueryPool>();
   EnsureZPDQueryResources();
 
-  // Per-submission GPU timestamps for the frame time breakdown diagnostics.
-  if ((cvars::log_gpu_frame_time_breakdown || IsGpuTraceBenchEnabled()) &&
+  // A9 (dfdx047/Xenolith 823363049): submission GPU time budget and command
+  // cap on Qualcomm proprietary drivers (zero overhead on Turnip / Mali).
+  {
+    const int32_t budget_ms = EffectiveSubmissionGpuBudgetMs(
+        uint32_t(device_properties.driverID),
+        cvars::vulkan_submission_gpu_budget_ms);
+    submission_gpu_budget_ns_ = uint64_t(budget_ms) * 1000000ULL;
+    // Until a submission is measured: 2 ms a draw.
+    submission_gpu_ns_per_unit_ = 2.0e6;
+    submission_gpu_budget_cuts_ = 0;
+    if (submission_gpu_budget_ns_) {
+      XELOGI("Vulkan: submissions ended at an estimated {} ms of GPU time",
+             budget_ms);
+    }
+  }
+  {
+    uint64_t ram_mb = 0;
+#if defined(__ANDROID__) || defined(__linux__)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+      ram_mb = (uint64_t(pages) * uint64_t(page_size)) >> 20;
+    }
+#endif
+    submission_max_commands_ = EffectiveSubmissionMaxCommands(
+        uint32_t(device_properties.driverID),
+        cvars::vulkan_submission_max_commands, ram_mb);
+    submission_command_cap_cuts_ = 0;
+    if (submission_max_commands_) {
+      XELOGI("Vulkan: submissions ended at {} commands (RAM={} MiB)",
+             submission_max_commands_, ram_mb);
+    }
+  }
+
+  // Per-submission GPU timestamps for frame time breakdown diagnostics,
+  // gpu_trace_bench, and the submission GPU time budget.
+  if ((cvars::log_gpu_frame_time_breakdown || IsGpuTraceBenchEnabled() ||
+       submission_gpu_budget_ns_) &&
       vulkan_device->properties().timestampPeriod > 0.0f) {
     VkQueryPoolCreateInfo timestamp_pool_create_info = {
         VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -3148,7 +3251,8 @@ bool VulkanCommandProcessor::SetupContext() {
   }
   // Per-resolve GPU timestamps, ring-buffered per submission; only meaningful
   // alongside the per-submission pair above.
-  if (frame_timestamp_mapping_ && cvars::log_gpu_frame_time_breakdown_passes) {
+  if (frame_timestamp_mapping_ && cvars::log_gpu_frame_time_breakdown &&
+      cvars::log_gpu_frame_time_breakdown_passes) {
     VkQueryPoolCreateInfo resolve_ts_pool_info = {
         VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     resolve_ts_pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -3178,7 +3282,8 @@ bool VulkanCommandProcessor::SetupContext() {
     }
   }
   // Per-render-pass timestamps, bucketed by framebuffer extent.
-  if (frame_timestamp_mapping_ && cvars::log_gpu_frame_time_breakdown_passes) {
+  if (frame_timestamp_mapping_ && cvars::log_gpu_frame_time_breakdown &&
+      cvars::log_gpu_frame_time_breakdown_passes) {
     VkQueryPoolCreateInfo pass_ts_pool_info = {
         VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     pass_ts_pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -3216,6 +3321,9 @@ bool VulkanCommandProcessor::SetupContext() {
   completion_timeline_.ClearWorkerSubmitError();
   timestamp_slot_guard_.Reset();
   current_submission_timestamp_slot_ = UINT32_MAX;
+  detail_timestamp_slot_guard_.Reset();
+  current_submission_detail_timestamp_slot_ = UINT32_MAX;
+  guest_output_probe_frames_ = 0;
   active_chunk_index_ = 0;
   current_submission_has_deferred_pipelines_ = false;
   async_worker_replay_ns_.store(0, std::memory_order_relaxed);
@@ -3268,7 +3376,24 @@ void VulkanCommandProcessor::OnResume() {
 }
 
 void VulkanCommandProcessor::ShutdownContext() {
+#if defined(__ANDROID__)
+  if (gpu_commands_adpf_tid_ > 0 && kernel_state_ &&
+      kernel_state_->guest_scheduler()) {
+    kernel_state_->guest_scheduler()->cpu_tid_registry().UnregisterTid(
+        gpu_commands_adpf_tid_);
+  }
+  gpu_commands_adpf_tid_ = 0;
+#endif
   AwaitAllQueueOperationsCompletion();
+  drained_submission_prime_.Reset();
+  tiling_band_sequence_seen_ = UINT32_MAX;
+  tiling_band_rows_ = 0;
+  tiling_band_replicate_ = 0;
+  if (render_target_cache_) {
+    render_target_cache_->ResetTilingBandRenderTargets();
+    render_target_cache_->SetTilingBandResolveRows(0);
+    render_target_cache_->BeginFrame();
+  }
   DrainSubmitWorker();
   StopSubmitWorker();
 
@@ -3302,6 +3427,8 @@ void VulkanCommandProcessor::ShutdownContext() {
   vk_submit_times_.clear();
   timestamp_slot_guard_.Reset();
   current_submission_timestamp_slot_ = UINT32_MAX;
+  detail_timestamp_slot_guard_.Reset();
+  current_submission_detail_timestamp_slot_ = UINT32_MAX;
   frame_timestamp_prev_end_ = 0;
   if (resolve_timestamp_mapping_) {
     dfn.vkUnmapMemory(device, resolve_timestamp_buffer_memory_);
@@ -3704,26 +3831,23 @@ void VulkanCommandProcessor::WriteShaderConstantsFromMem(
     uint32_t end_map_index =
         (start_index + num_registers + 3 - XE_GPU_REG_SHADER_CONSTANT_000_X) >>
         2;
+    // Tested a 64-bit word at a time (at most 5 words instead of up to 256
+    // bit tests per range; ported from dfdx047/Xenolith 620dcf597).
     if (current_constant_buffers_up_to_date_ & kFloatVertexBit) {
       uint32_t vertex_end = std::min(end_map_index, UINT32_C(256));
-      for (uint32_t i = map_index; i < vertex_end; ++i) {
-        if (current_float_constant_map_vertex_[i >> 6] &
-            (UINT64_C(1) << (i & 63))) {
-          current_constant_buffers_up_to_date_ &= ~kFloatVertexBit;
-          break;
-        }
+      if (map_index < vertex_end &&
+          xe::bit_range::AnySetInRange(current_float_constant_map_vertex_,
+                                       map_index, vertex_end - map_index)) {
+        current_constant_buffers_up_to_date_ &= ~kFloatVertexBit;
       }
     }
     if (end_map_index > 256 &&
         (current_constant_buffers_up_to_date_ & kFloatPixelBit)) {
-      for (uint32_t i = std::max(map_index, UINT32_C(256)); i < end_map_index;
-           ++i) {
-        uint32_t pixel_index = i - 256;
-        if (current_float_constant_map_pixel_[pixel_index >> 6] &
-            (UINT64_C(1) << (pixel_index & 63))) {
-          current_constant_buffers_up_to_date_ &= ~kFloatPixelBit;
-          break;
-        }
+      uint32_t pixel_first = std::max(map_index, UINT32_C(256)) - 256;
+      if (xe::bit_range::AnySetInRange(current_float_constant_map_pixel_,
+                                       pixel_first,
+                                       end_map_index - 256 - pixel_first)) {
+        current_constant_buffers_up_to_date_ &= ~kFloatPixelBit;
       }
     }
   }
@@ -5084,6 +5208,38 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   PollDebugPropertyOverrides(*this);
   PollFrameDump();
   ReassertGpuPowerControlIfDue();
+  if (render_target_cache_ &&
+      (tiling_band_rows_ != 0 || tiling_band_resolve_active())) {
+    render_target_cache_->ResetTilingBandRenderTargets();
+    render_target_cache_->SetTilingBandResolveRows(0);
+    tiling_band_rows_ = 0;
+  }
+
+#if defined(__ANDROID__)
+  // Publish the effective frame-cap deadline and keep GPU Commands pinned
+  // before CommandProcessor::FrameHintEndFrame() runs (BUG-16).
+  if (kernel_state_ && kernel_state_->guest_scheduler() &&
+      __atomic_load_n(&cvars::adpf_cpu_performance_hint, __ATOMIC_RELAXED)) {
+    auto* guest_scheduler = kernel_state_->guest_scheduler();
+    if (gpu_commands_adpf_tid_ <= 0) {
+      gpu_commands_adpf_tid_ =
+          static_cast<int32_t>(xe::threading::current_thread_system_id());
+    }
+    if (gpu_commands_adpf_tid_ > 0) {
+      guest_scheduler->cpu_tid_registry().RegisterPinnedTid(
+          gpu_commands_adpf_tid_);
+    }
+    const uint32_t active_zerofg_fps =
+        (guest_pacing_live_ &&
+         guest_pacing_live_->load(std::memory_order_relaxed))
+            ? cvars::zerofg_fps_limit
+            : 0u;
+    guest_scheduler->SetAdpfTargetFps(
+        xe::kernel::ComputeEffectiveAdpfTargetFps(
+            cvars::framerate_limit, active_zerofg_fps, GetGuestVblankRateHz(),
+            cvars::guest_display_refresh_cap));
+  }
+#endif
 
   if (cvars::vulkan_auto_vrs_thermal) {
     const uint64_t now_ms = Clock::QueryHostUptimeMillis();
@@ -5561,7 +5717,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
   auto aspect = graphics_system_->GetScaledAspectRatio();
 
-  presenter->RefreshGuestOutput(
+  const bool guest_output_refreshed = presenter->RefreshGuestOutput(
       frontbuffer_width_scaled, frontbuffer_height_scaled, aspect.first,
       aspect.second,
       [this, frontbuffer_width_scaled, frontbuffer_height_scaled,
@@ -6121,6 +6277,46 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
 
+  // B17 (dfdx047/Xenolith 25e19f1fb / DEGROUCHO/xendroid-mali 46ea903):
+  // vulkan_guest_output_probe checks whether the guest output itself is black
+  // or lost later during presentation. Runs after EndSubmission(true) so the
+  // capture submission never interleaves with ours.
+  if (guest_output_refreshed) {
+    ++guest_output_probe_frames_;
+    if (cvars::vulkan_guest_output_probe &&
+        (guest_output_probe_frames_ == 600 ||
+         guest_output_probe_frames_ == 3000)) {
+      ui::RawImage image;
+      if (presenter->CaptureGuestOutput(image) && image.width &&
+          image.height && !image.data.empty()) {
+        uint64_t sum[3] = {}, lit = 0, count = 0;
+        // Every 4th pixel of every 4th row is plenty for a mean. R8 G8 B8 X8.
+        for (uint32_t y = 0; y < image.height; y += 4) {
+          const uint8_t* row = image.data.data() + image.stride * y;
+          for (uint32_t x = 0; x < image.width; x += 4) {
+            const uint8_t* px = row + size_t(x) * 4;
+            sum[0] += px[0];
+            sum[1] += px[1];
+            sum[2] += px[2];
+            lit += (px[0] | px[1] | px[2]) > 8 ? 1 : 0;
+            ++count;
+          }
+        }
+        if (count) {
+          XELOGI(
+              "[GUEST-OUTPUT-PROBE] frame={} size={}x{} avg_rgb={},{},{} "
+              "non_black={:.1f}%",
+              guest_output_probe_frames_, image.width, image.height,
+              sum[0] / count, sum[1] / count, sum[2] / count,
+              double(lit) * 100.0 / double(count));
+        }
+      } else {
+        XELOGW("[GUEST-OUTPUT-PROBE] frame={} readback failed",
+               guest_output_probe_frames_);
+      }
+    }
+  }
+
   // Frame boundary (!submission_open_): safe point to poll and apply live
   // debug.xendroid.async_submit_worker / debug.xendroid.submit_worker_nice
   // toggles (draining before any 1 -> 0 transition), then emit swap-synced
@@ -6207,9 +6403,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 }
 
 void VulkanCommandProcessor::OnPrimaryBufferEnd() {
-  // Pump any completed resolves now since the guest is likely about to poll.
+  // Pump any completed resolves now; in strict mode only block if the guest
+  // CPU read-watch actually observed a poll (or the watch could not be armed).
   PumpQueryResolves();
-  PumpPendingRetire();
+  PumpPendingRetireIfDemanded();
 
   if (cvars::submit_on_primary_buffer_end && submission_open_ &&
       !scratch_buffer_used_ && CanEndSubmissionImmediately()) {
@@ -6966,7 +7163,8 @@ void VulkanCommandProcessor::OpenPassTimestamp(uint32_t bucket_key) {
   if (!pass_timestamp_mapping_) {
     return;
   }
-  if (current_submission_timestamp_slot_ == UINT32_MAX) {
+  if (current_submission_timestamp_slot_ == UINT32_MAX ||
+      current_submission_detail_timestamp_slot_ == UINT32_MAX) {
     ++pass_ts_dropped_;
     return;
   }
@@ -6979,7 +7177,8 @@ void VulkanCommandProcessor::OpenPassTimestamp(uint32_t bucket_key) {
     return;
   }
   const uint32_t pair =
-      current_submission_timestamp_slot_ * kPassTimestampPairsPerSubmission +
+      current_submission_detail_timestamp_slot_ *
+          kPassTimestampPairsPerSubmission +
       pass_ts_count_;
   pass_ts_keys_[pair] = bucket_key;
   deferred_command_buffer().CmdVkWriteTimestamp(
@@ -7386,6 +7585,9 @@ void VulkanCommandProcessor::EndRenderPass() {
   current_transfer_dest_view_ = VK_NULL_HANDLE;
   current_render_pass_minimal_rasterizer_discard_ = false;
   in_render_pass_ = false;
+  if (texture_cache_) {
+    texture_cache_->OnRenderPassEnded();
+  }
   ClosePassTimestamp();
 }
 
@@ -8064,11 +8266,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   {
     bool expected = false;
     if (depth_path_logged.compare_exchange_strong(expected, true)) {
-      bool unorm24 = render_target_cache_->depth_unorm24_vulkan_format_supported();
+      bool unorm24 =
+          render_target_cache_->PeekDepthUnorm24VulkanFormatSupported();
       XELOGI(
-          "Depth path: vulkan_depth_unorm24(effective)={} -> guest 24-bit depth "
-          "uses {}",
-          cvars::vulkan_depth_unorm24, unorm24 ? "native D24_UNORM_S8" : "float32 emulation");
+          "Depth path: vulkan_depth_unorm24(effective)={} "
+          "(passed_unorm24_24bit={}, passed_bit_exact_aliasing={}) -> "
+          "pure kD24S8 uses {}, kD24FS8 uses D32_SFLOAT_S8",
+          cvars::vulkan_depth_unorm24,
+          render_target_cache_->depth_unorm24_24bit_probe_passed(),
+          render_target_cache_->depth_unorm24_bit_exact_aliasing_supported(),
+          unorm24 ? "native D24_UNORM_S8" : "float32 emulation");
     }
   }
 
@@ -8382,13 +8589,43 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         return true;
       }
     }
-    apply_host_depth_polygon_offset =
-        pixel_shader && !pixel_shader->writes_depth() &&
-        render_target_cache_->GetPath() ==
-            RenderTargetCache::Path::kHostRenderTargets &&
-        draw_util::GetHostDepthPolygonOffsetIfNeeded(
-            regs, primitive_polygonal, normalized_depth_control,
-            normalized_color_mask, host_depth_polygon_offset);
+    {
+      const bool is_host_rt_path =
+          render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kHostRenderTargets;
+      // BUG-13 / BUG-21 / R2-P1-1: Never call GetDepthVulkanFormat for kD24S8
+      // unconditionally before render_target_cache_->Update() - RB_DEPTH_INFO
+      // resets to kD24S8 (0), so calling it on color-only / z_enable==0 draws
+      // or before Update()'s CreateRenderTargetBackingResources() would
+      // prematurely latch D24S8FormatLatch and bypass pre-latch kD24FS8 ->
+      // kD24S8 EDRAM overlap detection.
+      if (pixel_shader && !pixel_shader->writes_depth() && is_host_rt_path &&
+          normalized_depth_control.z_enable &&
+          draw_util::GetHostDepthPolygonOffsetIfNeeded(
+              regs, primitive_polygonal, normalized_depth_control,
+              normalized_color_mask, host_depth_polygon_offset,
+              /*force_unorm_fallback=*/true)) {
+        if (cvars::depth_bias_shader_offset) {
+          apply_host_depth_polygon_offset = true;
+        } else {
+          const bool device_depth_bias_control =
+              GetVulkanDevice()->properties().depthBiasControl;
+          const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+          const bool depth_host_is_unorm24 =
+              !device_depth_bias_control &&
+              depth_info.depth_format ==
+                  xenos::DepthRenderTargetFormat::kD24S8 &&
+              render_target_cache_->PeekDepthUnorm24ForDraw(
+                  depth_info.depth_base);
+          apply_host_depth_polygon_offset =
+              sample_locations::ShouldForceDepthBiasShaderOffsetFallback(
+                  device_depth_bias_control, depth_host_is_unorm24);
+          if (!apply_host_depth_polygon_offset) {
+            host_depth_polygon_offset = {};
+          }
+        }
+      }
+    }
 
     // Shader modifications.
     vertex_shader_modification =
@@ -8415,14 +8652,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // it translates+compiles in the background: a plain (non-tessellated,
     // non-expanded) vertex shader with static control flow and no texture fetch
     // or memory export, on a device matching the interpreter's assumptions
-    // (single shared-memory binding, full 32-bit indices). When eligible, VS
-    // translation is deferred to the background creation thread.
+    // (single shared-memory binding, full 32-bit indices - or no guest 32-bit
+    // indices read in the vertex shader). When eligible, VS translation is
+    // deferred to the background creation thread.
     use_interpreter =
         cvars::vulkan_placeholder_pipelines &&
         cvars::async_shader_vs_interpreter &&
         !vertex_shader_translation->is_translated() &&
         active_vertex_shader_ucode_address_ != 0 &&
-        device_properties.fullDrawIndexUint32 &&
+        (device_properties.fullDrawIndexUint32 ||
+         regs.Get<reg::VGT_DRAW_INITIATOR>().index_size !=
+             xenos::IndexFormat::kInt32 ||
+         primitive_processing_result.index_buffer_type !=
+             PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) &&
         SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
             device_properties.maxStorageBufferRange) == 0 &&
         primitive_processing_result.host_vertex_shader_type ==
@@ -8666,37 +8908,91 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   if (!issue_draw_pipeline_retry_) {
     tiling_band_replicate_ = 0;
   }
-  if (tiling_band_merge_active()) {
+  if (tiling_band_paused()) {
+    // BUG-06: While paused on UINT64_MAX/0xFFFFFFFF between bands, keep band
+    // state alive across inter-band resolves (EdramMode::kCopy) and end the
+    // sequence once a rasterizing draw targets non-band render targets.
+    if (!render_target_cache_->IsLastUpdateDrawingIntoTilingBandTargets()) {
+      EndTilingBandSequence(/*reset_learned_hint=*/false);
+      render_target_cache_->ResetTilingBandRenderTargets();
+      tiling_band_rows_ = 0;
+    }
+  } else if (tiling_band_merge_active()) {
+    static_assert(tiling_bands::kMergedTilingBandsHeight ==
+                      RenderTargetCache::kMergedTilingBandsHeight,
+                  "kMergedTilingBandsHeight mismatch");
     if (tiling_band_sequence_seen_ != tiling_band_sequence()) {
       tiling_band_sequence_seen_ = tiling_band_sequence();
       render_target_cache_->ResetTilingBandRenderTargets();
-      // The rows of a band - the first band's window scissor.
-      auto window_scissor_tl = regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
-      auto window_scissor_br = regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
-      tiling_band_rows_ =
-          window_scissor_br.br_y > window_scissor_tl.tl_y
-              ? window_scissor_br.br_y - window_scissor_tl.tl_y
-              : 0;
-      if (tiling_band() != 0 || window_scissor_tl.tl_y != 0 ||
-          !tiling_band_rows_ || (tiling_band_rows_ & 7) ||
-          tiling_band_rows_ * 2 > RenderTargetCache::kMergedTilingBandsHeight ||
-          render_target_cache_->GetDrawScaleX() != 1 ||
-          render_target_cache_->GetDrawScaleY() != 1) {
+      tiling_band_rows_ = 0;
+    }
+    if (tiling_band_merge_active() && tiling_band_draw_participates()) {
+      if (tiling_bands::ShouldDisableMergeForDrawScale(
+              /*draw_participates=*/true,
+              render_target_cache_->GetDrawScaleX(),
+              render_target_cache_->GetDrawScaleY())) {
         DisableTilingBandMerge();
+        render_target_cache_->ResetTilingBandRenderTargets();
+        tiling_band_rows_ = 0;
+      } else {
+        // BUG-05 + BUG-06: tiling_band_rows_ is lazily latched in
+        // CommandProcessor::PrepareTilingBandDraw() via TryLatchTilingBandRows
+        // (rejecting >= kMergedTilingBandsHeight instead of * 2 > 720, deferring
+        // preliminary 8192x8192 clears / 720p Z-prepasses / 16x16 dummies).
+        tiling_band_rows_ = tiling_band_rows();
+        bool into_band_targets = false;
+        if (tiling_band_draw_per_band_only()) {
+          // P0-1: Post-resolve draw on a target already resolved in Band 0 runs
+          // strictly per-band (no scissor expansion, no row replication, shifted
+          // by +draw_y_offset in Band >= 1).
+          render_target_cache_->NoteTilingBandDraw(
+              /*first_band=*/false, normalized_depth_control,
+              normalized_color_mask, *vertex_shader, into_band_targets);
+          if (into_band_targets && tiling_band_draw_from_later_band()) {
+            tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
+          }
+        } else {
+          tiling_band_replicate_ |= render_target_cache_->NoteTilingBandDraw(
+              tiling_band_draw_physical_band() == 0, normalized_depth_control,
+              normalized_color_mask, *vertex_shader, into_band_targets);
+          if (into_band_targets) {
+            const bool expand_ok =
+                tiling_band_draw_physical_band() == 0
+                    ? (tiling_band_resolve_y_offset() == 0)
+                    : true;
+            tiling_band_draw_expand_scissor_ = expand_ok;
+            if (tiling_band_draw_from_later_band()) {
+              tiling_band_draw_y_offset_ = int32_t(tiling_band_draw_y_offset());
+            }
+          }
+        }
       }
     }
-    bool into_band_targets = false;
-    if (tiling_band_merge_active()) {
-      tiling_band_replicate_ |= render_target_cache_->NoteTilingBandDraw(
-          tiling_band() == 0, normalized_depth_control, normalized_color_mask,
-          *vertex_shader, into_band_targets);
-    }
-    if (into_band_targets) {
-      tiling_band_draw_expand_scissor_ = true;
-      if (tiling_band_draw_from_later_band()) {
-        tiling_band_draw_y_offset_ =
-            int32_t(uint32_t(tiling_band()) * tiling_band_rows_);
-      }
+  }
+  if (cvars::merge_tiling_bands && is_rasterization_done &&
+      !tiling_band_draw_participates()) {
+    // P0-2: Track MSAA RTs written by unmerged full-height draws (>= 720 rows,
+    // e.g. Fable II R9 1120x720 Z-prepass) so NoteTilingBandDraw() does not
+    // overwrite [band_rows, 720) by replicating [0, band_rows). Also require
+    // the draw's estimated Y coverage (viewport / unclipped vertices from
+    // RenderTargetCache::Update) to reach merged_height so partial-height
+    // clear quads with unbounded scissors (e.g. Forza Horizon D1092 covering
+    // only [0, 256)) do not falsely suppress Band 0 row replication.
+    const auto ws_tl = regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
+    const auto ws_br = regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
+    const auto ss_tl = regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>();
+    const auto ss_br = regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>();
+    const auto win_off = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    const tiling_bands::EffectiveScissorY eff =
+        tiling_bands::ComputeEffectiveScissorY(
+            ws_tl.tl_y, ws_br.br_y, ws_tl.window_offset_disable != 0,
+            win_off.window_y_offset, ss_tl.tl_y, ss_br.br_y);
+    if (tiling_bands::ShouldMarkUnmergedFullscreenWrite(
+            eff.tl_y, eff.height,
+            render_target_cache_->last_update_height_used(),
+            RenderTargetCache::kMergedTilingBandsHeight)) {
+      render_target_cache_->NoteUnmergedFullscreenDraw(normalized_depth_control,
+                                                       normalized_color_mask);
     }
   }
 
@@ -9170,6 +9466,49 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       deferred_command_buffer().CmdVkSetAlphaToOneEnableEXT(VK_FALSE);
       deferred_command_buffer().CmdVkSetLogicOpEnableEXT(VK_FALSE);
       deferred_command_buffer().CmdVkSetDepthBoundsTestEnable(VK_FALSE);
+      if (GetVulkanDevice()->extensions().ext_EXT_sample_locations) {
+        sample_locations::SampleLocationsCapabilities sl_caps{};
+        sl_caps.extension_enabled = true;
+        sl_caps.variable_sample_locations =
+            device_properties.variableSampleLocations;
+        sl_caps.sample_location_sample_counts =
+            uint32_t(device_properties.sampleLocationSampleCounts);
+        sl_caps.max_grid_width =
+            device_properties.maxSampleLocationGridSize.width;
+        sl_caps.max_grid_height =
+            device_properties.maxSampleLocationGridSize.height;
+        sl_caps.coordinate_range_min =
+            device_properties.sampleLocationCoordinateRange[0];
+        sl_caps.coordinate_range_max =
+            device_properties.sampleLocationCoordinateRange[1];
+        sl_caps.sub_pixel_bits = device_properties.sampleLocationSubPixelBits;
+        const bool is_fsi =
+            render_target_cache_->GetPath() ==
+            RenderTargetCache::Path::kPixelShaderInterlock;
+        const uint32_t ras_samples =
+            uint32_t(shader_object_config.rasterization_samples);
+        const bool emulated_2x =
+            (ras_samples == 4u && shader_object_config.sample_mask == 0b1001u);
+        if (sample_locations::CanUseCustomSampleLocationsForSamples(
+                sl_caps, ras_samples, is_fsi,
+                render_target_cache_->msaa_single_sample_rasterization())) {
+          sample_locations::SampleLocation2D mapped[4] = {};
+          const uint32_t mapped_count =
+              sample_locations::BuildXenosHostSampleLocations(
+                  ras_samples, emulated_2x, sl_caps.coordinate_range_min,
+                  sl_caps.coordinate_range_max, mapped);
+          VkSampleLocationEXT vk_locs[4] = {};
+          for (uint32_t i = 0; i < mapped_count; ++i) {
+            vk_locs[i] = {mapped[i].x, mapped[i].y};
+          }
+          deferred_command_buffer().CmdVkSetSampleLocationsEnableEXT(VK_TRUE);
+          deferred_command_buffer().CmdVkSetSampleLocationsEXT(
+              shader_object_config.rasterization_samples, mapped_count,
+              vk_locs);
+        } else {
+          deferred_command_buffer().CmdVkSetSampleLocationsEnableEXT(VK_FALSE);
+        }
+      }
       current_guest_graphics_pipeline_ = nullptr;
       current_guest_graphics_pipeline_handle_ = VK_NULL_HANDLE;
       current_guest_graphics_pipeline_replay_wait_ms_ = 0;
@@ -9369,15 +9708,42 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // Whether to load the guest 32-bit (usually big-endian) vertex index
   // indirectly in the vertex shader if full 32-bit indices are not supported by
   // the host. Compute memexport shaders always read their DMA indices via
-  // vertex_index_load_address when indexed.
+  // vertex_index_load_address when indexed. The tessellation vertex shaders
+  // (control point indices, adaptive edge factors) can load them too, with the
+  // shared memory in a single binding (dfdx047/Xenolith 5472a3b79).
   bool shader_32bit_index_dma =
       ((!device_properties.fullDrawIndexUint32 &&
         vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32 &&
-        primitive_processing_result.host_vertex_shader_type ==
-            Shader::HostVertexShaderType::kVertex) ||
+        (primitive_processing_result.host_vertex_shader_type ==
+             Shader::HostVertexShaderType::kVertex ||
+         (Shader::IsHostVertexShaderTypeDomain(
+              primitive_processing_result.host_vertex_shader_type) &&
+          SpirvShaderTranslator::GetSharedMemoryStorageBufferCountLog2(
+              device_properties.maxStorageBufferRange) == 0))) ||
        memexport_vs_compute) &&
       primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA;
+  if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32 &&
+      primitive_processing_result.index_buffer_type ==
+          PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
+      !memexport_vs_compute) {
+    static uint32_t logged_32bit_dma = 0;
+    if (logged_32bit_dma < 4) {
+      ++logged_32bit_dma;
+      XELOGI(
+          "Guest 32-bit index draw from shared memory: frame {}, {} indices "
+          "at 0x{:08X}, guest prim {} host prim {} host VS type {}, endian "
+          "{}, {}",
+          frame_current_, primitive_processing_result.host_draw_vertex_count,
+          primitive_processing_result.guest_index_base,
+          uint32_t(primitive_processing_result.guest_primitive_type),
+          uint32_t(primitive_processing_result.host_primitive_type),
+          uint32_t(primitive_processing_result.host_vertex_shader_type),
+          uint32_t(primitive_processing_result.host_shader_index_endian),
+          shader_32bit_index_dma ? "loaded in the vertex shader"
+                                 : "raw host index buffer");
+    }
+  }
 
   // Update system constants before uploading them.
   UpdateSystemConstantValues(
@@ -10152,6 +10518,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       return false;
     }
   }
+  if (texture_cache_) {
+    texture_cache_->CommitPendingResolveDestSampleReads();
+  }
 
   // Track for device-lost diagnostics.
   ++submission_in_progress_.draw_count;
@@ -10408,17 +10777,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                  uint32_t(std::max(0.0f, dynamic_viewport_.y +
                                              std::abs(dynamic_viewport_.height))));
   }
-  uint32_t submission_draws =
-      uint32_t(std::max(cvars::vulkan_mid_frame_submission_draws, 0));
-  if (cvars::vulkan_drained_submission_draws > 0 &&
-      GetCurrentSubmission() < drained_submission_ + 16) {
-    // Right after the GPU was drained: it waits for this submission.
-    const uint32_t drained_draws =
-        uint32_t(cvars::vulkan_drained_submission_draws);
-    submission_draws = submission_draws
-                           ? std::min(submission_draws, drained_draws)
-                           : drained_draws;
-  }
+  const uint32_t submission_draws =
+      drained_submission_prime_.EffectiveSubmissionDrawLimit(
+          GetCurrentSubmission(), cvars::vulkan_mid_frame_submission_draws,
+          cvars::vulkan_drained_submission_draws);
+  EndSubmissionIfTooLarge();
   if (submission_draws && draws_since_submission_ >= submission_draws &&
       submission_open_ && !scratch_buffer_used_ &&
       CanEndSubmissionImmediately()) {
@@ -10428,6 +10791,98 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   }
 
   return true;
+}
+
+double VulkanCommandProcessor::SubmissionWorkUnits(const SubmissionWork& work,
+                                                   uint32_t draws) {
+  return ComputeSubmissionWorkUnits(draws, work.resolves, work.texture_loads,
+                                    work.texture_load_texels,
+                                    work.upload_bytes);
+}
+
+void VulkanCommandProcessor::UpdateSubmissionGpuCost(
+    const SubmissionWork& work, uint64_t exec_ns) {
+  const double units = SubmissionWorkUnits(work, work.draws);
+  submission_gpu_ns_per_unit_ =
+      UpdateSubmissionGpuNsPerUnit(submission_gpu_ns_per_unit_, units, exec_ns);
+}
+
+void VulkanCommandProcessor::EndSubmissionIfTooLarge() {
+  if ((!submission_gpu_budget_ns_ && !submission_max_commands_) ||
+      !submission_open_ || scratch_buffer_used_) {
+    return;
+  }
+  const char* reason = nullptr;
+  uint64_t cuts = 0;
+  if (submission_max_commands_ &&
+      draws_since_submission_ + submission_work_.resolves +
+              submission_work_.texture_loads +
+              submission_in_progress_.dispatch_count >=
+          submission_max_commands_) {
+    reason = "vulkan_submission_max_commands";
+    cuts = ++submission_command_cap_cuts_;
+  } else if (submission_gpu_budget_ns_) {
+    if (SubmissionWorkUnits(submission_work_, draws_since_submission_) *
+            submission_gpu_ns_per_unit_ >=
+        double(submission_gpu_budget_ns_)) {
+      reason = "vulkan_submission_gpu_budget_ms";
+      cuts = ++submission_gpu_budget_cuts_;
+    }
+  }
+  if (!reason) {
+    return;
+  }
+  // 1, 2, 4, 8... so it is seen without a line for every cut.
+  if (!(cuts & (cuts - 1))) {
+    XELOGI(
+        "Vulkan: submission {} ended by {} ({} so far): {} draws, {} "
+        "resolves, {} texture loads, {} dispatches, estimated {:.0f} ms of "
+        "GPU time at {:.3f} ms a unit",
+        GetCurrentSubmission(), reason, cuts, draws_since_submission_,
+        submission_work_.resolves, submission_work_.texture_loads,
+        submission_in_progress_.dispatch_count,
+        SubmissionWorkUnits(submission_work_, draws_since_submission_) *
+            submission_gpu_ns_per_unit_ * 1e-6,
+        submission_gpu_ns_per_unit_ * 1e-6);
+  }
+  if (!CanEndSubmissionImmediately()) {
+    pipeline_cache_->AwaitPipelineCompletion();
+  }
+  EndSubmission(false);
+}
+
+void VulkanCommandProcessor::ConsumeSubmissionGpuTimes() {
+  const uint64_t completed = GetCompletedSubmission();
+  bool timestamps_invalidated = false;
+  while (!vk_submit_times_.empty() &&
+         vk_submit_times_.front().submission <= completed) {
+    const SubmitTimeRecord& record = vk_submit_times_.front();
+    if (record.timestamp_slot != UINT32_MAX && frame_timestamp_mapping_) {
+      const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+      if (!timestamps_invalidated) {
+        // The readback memory type is not guaranteed to be host-coherent.
+        VkMappedMemoryRange invalidate_range = {
+            VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        invalidate_range.memory = frame_timestamp_buffer_memory_;
+        invalidate_range.offset = 0;
+        invalidate_range.size = VK_WHOLE_SIZE;
+        vulkan_device->functions().vkInvalidateMappedMemoryRanges(
+            vulkan_device->device(), 1, &invalidate_range);
+        timestamps_invalidated = true;
+      }
+      const uint64_t ts_top =
+          frame_timestamp_mapping_[record.timestamp_slot * 2];
+      const uint64_t ts_bottom =
+          frame_timestamp_mapping_[record.timestamp_slot * 2 + 1];
+      if (ts_bottom > ts_top && submission_gpu_budget_ns_) {
+        UpdateSubmissionGpuCost(
+            record.work,
+            uint64_t(double(ts_bottom - ts_top) *
+                     double(vulkan_device->properties().timestampPeriod)));
+      }
+    }
+    vk_submit_times_.pop_front();
+  }
 }
 
 void VulkanCommandProcessor::MaybeSplitSubmissionForRenderPasses() {
@@ -10698,9 +11153,96 @@ bool VulkanCommandProcessor::RewriteMsaa4xSurfaceInfoForDraw(
   }
   // Over EDRAM 2x MSAA surfaces of the same pitch own, the 2x surface twice
   // as wide (vulkan_samples_as_pixels_2x) - 2 vertical samples per pixel at
-  // both 4x and 2x.
+  // both 4x and 2x. Also enable automatically for provable D3D9 4x-quad clear
+  // draws (single kRectangleList unconditionally overwriting bound targets with
+  // no textures/position/kill/depth-write/poly-offset, e.g. RoF 560x720 and
+  // 480x720 clears, GTA IV 1280x256/208 depth clears) to avoid 2x->1x->2x
+  // ownership transfers (BUG-22).
+  bool is_single_rect_clear = false;
+  if (!pixel_shader_coarse && !pa_su_sc_mode_cntl.poly_offset_front_enable &&
+      !pa_su_sc_mode_cntl.poly_offset_back_enable &&
+      (!pixel_shader || (pixel_shader_simple && !pixel_shader->kills_pixels() &&
+                         !pixel_shader->writes_depth()))) {
+    const auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+    if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kRectangleList &&
+        vgt_draw_initiator.num_indices == 3) {
+      const auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+      draw_replace::DrawReplaceCommonState common;
+      common.pixel_shader_kills = pixel_shader && pixel_shader->kills_pixels();
+      common.has_pixel_shader = pixel_shader != nullptr;
+      common.alpha_test_enable = rb_colorcontrol.alpha_test_enable != 0;
+      common.alpha_func_is_always =
+          rb_colorcontrol.alpha_func == xenos::CompareFunction::kAlways;
+      common.alpha_to_mask_enable = rb_colorcontrol.alpha_to_mask_enable != 0;
+      if (draw_replace::CanDrawUnconditionallyReplacePixels(common)) {
+        const auto depth_control = regs.Get<reg::RB_DEPTHCONTROL>();
+        const auto rb_stencilrefmask = regs.Get<reg::RB_STENCILREFMASK>();
+        const auto rb_stencilrefmask_bf =
+            regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+        draw_replace::DepthStencilReplaceState ds;
+        ds.z_enable = depth_control.z_enable != 0;
+        ds.z_write_enable = depth_control.z_write_enable != 0;
+        ds.zfunc_is_always =
+            depth_control.zfunc == xenos::CompareFunction::kAlways;
+        ds.stencil_enable = depth_control.stencil_enable != 0;
+        ds.stencilfunc_is_always =
+            depth_control.stencilfunc == xenos::CompareFunction::kAlways;
+        ds.stencilzpass_is_replace =
+            depth_control.stencilzpass == xenos::StencilOp::kReplace;
+        ds.stencilzfail_is_replace =
+            depth_control.stencilzfail == xenos::StencilOp::kReplace;
+        ds.stencil_write_mask = uint8_t(rb_stencilrefmask.stencilwritemask);
+        ds.backface_enable = depth_control.backface_enable != 0;
+        ds.stencilfunc_bf_is_always =
+            depth_control.stencilfunc_bf == xenos::CompareFunction::kAlways;
+        ds.stencilzpass_bf_is_replace =
+            depth_control.stencilzpass_bf == xenos::StencilOp::kReplace;
+        ds.stencilzfail_bf_is_replace =
+            depth_control.stencilzfail_bf == xenos::StencilOp::kReplace;
+        ds.stencil_write_mask_bf =
+            uint8_t(rb_stencilrefmask_bf.stencilwritemask);
+        const uint8_t depth_aspects =
+            draw_replace::EvaluateDepthStencilReplaceAspects(common, ds);
+        const bool depth_ok =
+            (!depth_control.z_enable ||
+             (depth_aspects & draw_replace::kDepthReplaceDepthBit) != 0) &&
+            (!depth_control.stencil_enable ||
+             (depth_aspects & draw_replace::kDepthReplaceStencilBit) != 0);
+        bool color_ok = true;
+        for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+          if (((color_mask >> (4 * i)) & 0xFu) == 0) {
+            continue;
+          }
+          const auto blend = regs.Get<reg::RB_BLENDCONTROL>(
+              reg::RB_BLENDCONTROL::rt_register_indices[i]);
+          draw_replace::ColorReplaceState color_state;
+          color_state.normalized_color_mask = color_mask;
+          color_state.color_rt_index = i;
+          color_state.color_srcblend_is_one =
+              blend.color_srcblend == xenos::BlendFactor::kOne;
+          color_state.color_destblend_is_zero =
+              blend.color_destblend == xenos::BlendFactor::kZero;
+          color_state.color_comb_is_add =
+              blend.color_comb_fcn == xenos::BlendOp::kAdd;
+          color_state.alpha_srcblend_is_one =
+              blend.alpha_srcblend == xenos::BlendFactor::kOne;
+          color_state.alpha_destblend_is_zero =
+              blend.alpha_destblend == xenos::BlendFactor::kZero;
+          color_state.alpha_comb_is_add =
+              blend.alpha_comb_fcn == xenos::BlendOp::kAdd;
+          if (!draw_replace::DoesDrawReplaceColorTarget(common, color_state)) {
+            color_ok = false;
+            break;
+          }
+        }
+        is_single_rect_clear =
+            depth_ok && color_ok && (depth_aspects != 0 || color_mask != 0);
+      }
+    }
+  }
   bool keep_vertical_samples = false;
-  if (cvars::vulkan_samples_as_pixels_2x) {
+  if (!pixel_shader_coarse &&
+      (cvars::vulkan_samples_as_pixels_2x || is_single_rect_clear)) {
     const uint32_t pitch_tiles_at_32bpp =
         ((uint32_t(surface_info.surface_pitch) << 1) +
          (xenos::kEdramTileWidthSamples - 1)) /
@@ -10729,7 +11271,9 @@ bool VulkanCommandProcessor::RewriteMsaa4xSurfaceInfoForDraw(
                        .color_base);
       }
     }
-    keep_vertical_samples = bases_checked && all_owned_by_2x;
+    keep_vertical_samples = draw_replace::ShouldKeepVerticalSamplesFor4xDraw(
+        cvars::vulkan_samples_as_pixels_2x, pixel_shader_coarse,
+        is_single_rect_clear, bases_checked != 0 && all_owned_by_2x);
   }
   // The same EDRAM tiles as the 1x surface twice as wide (and tall): 2
   // horizontal samples per pixel at 4x, 1 at 1x.
@@ -10766,7 +11310,8 @@ bool VulkanCommandProcessor::IssueCopy() {
   // Turnip implies is ~free here).
   uint32_t resolve_ts_pair = UINT32_MAX;
   if (resolve_timestamp_mapping_) {
-    if (current_submission_timestamp_slot_ == UINT32_MAX) {
+    if (current_submission_timestamp_slot_ == UINT32_MAX ||
+        current_submission_detail_timestamp_slot_ == UINT32_MAX) {
       ++vk_frame_sync_stats_.resolve_ts_dropped;
     } else {
       if (resolve_ts_submission_ != GetCurrentSubmission()) {
@@ -10775,7 +11320,7 @@ bool VulkanCommandProcessor::IssueCopy() {
       }
       if (resolve_ts_count_ < kResolveTimestampPairsPerSubmission) {
         resolve_ts_pair =
-            current_submission_timestamp_slot_ *
+            current_submission_detail_timestamp_slot_ *
                 kResolveTimestampPairsPerSubmission +
             resolve_ts_count_;
         deferred_command_buffer().CmdVkWriteTimestamp(
@@ -10792,16 +11337,42 @@ bool VulkanCommandProcessor::IssueCopy() {
   uint32_t written_address = 0, written_length = 0;
   reg::RB_COPY_DEST_INFO copy_dest_info = {};
   bool is_scaled = false;
-  // merge_tiling_bands: a later band is resolved from its rows.
+  // Flush any pending lazy 64-bit bin_select commit before querying the band.
+  CommitPendingBinSelectIfDirty();
+  // merge_tiling_bands: a later band is resolved from its physical Y rows
+  // (also honored while paused on UINT64_MAX/0xFFFFFFFF between bands, and even
+  // when every scene draw of the later band was skipped as kEarlierBand).
+  const uint32_t resolve_y_offset = tiling_band_resolve_y_offset();
   render_target_cache_->SetTilingBandResolveRows(
-      tiling_band_merge_active() && tiling_band() > 0 &&
-              tiling_band_sequence_seen_ == tiling_band_sequence()
-          ? uint32_t(tiling_band()) * tiling_band_rows_
+      tiling_band_resolve_active() &&
+              tiling_band_sequence_seen_ == tiling_band_sequence() &&
+              tiling_band_rows_ > 0 && resolve_y_offset > 0 &&
+              resolve_y_offset < RenderTargetCache::kMergedTilingBandsHeight
+          ? resolve_y_offset
           : 0);
   const bool resolve_succeeded = render_target_cache_->Resolve(
       *memory_, *shared_memory_, *texture_cache_, written_address,
       written_length, &copy_dest_info, &is_scaled);
   render_target_cache_->SetTilingBandResolveRows(0);
+  // P0-1: Record EDRAM targets resolved in Band 0 (only after band_rows has
+  // latched so pre-latch fullscreen resolves like Fable II R9 are excluded).
+  if (resolve_succeeded && tiling_band_resolve_active() &&
+      tiling_band_sequence_seen_ == tiling_band_sequence() &&
+      tiling_band_rows_ > 0 && resolve_y_offset == 0) {
+    const RegisterFile& regs = *register_file_;
+    const auto rb_copy_control = regs.Get<reg::RB_COPY_CONTROL>();
+    if (rb_copy_control.copy_src_select < xenos::kMaxColorRenderTargets) {
+      const auto color_info = regs.Get<reg::RB_COLOR_INFO>(
+          reg::RB_COLOR_INFO::rt_register_indices
+              [rb_copy_control.copy_src_select]);
+      MarkTilingBand0ResolvedTarget(/*is_depth=*/false, color_info.color_base);
+    }
+    if (rb_copy_control.copy_src_select >= xenos::kMaxColorRenderTargets ||
+        rb_copy_control.depth_clear_enable) {
+      const auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+      MarkTilingBand0ResolvedTarget(/*is_depth=*/true, depth_info.depth_base);
+    }
+  }
   if (resolve_ts_pair != UINT32_MAX) {
     // Always write all three of an opened resolve - a WAIT_BIT results copy
     // over an unwritten query would hang the GPU. Without a copy end marked
@@ -10898,27 +11469,30 @@ bool VulkanCommandProcessor::IssueCopy() {
       // DecideResolveHostCopy already handled kFast/kAll). If a prior CPU write
       // cleared notify_on_read, TryArmResolveReadWatch re-arms and returns
       // rearmed=true so this resolve still seeds guest RAM asynchronously.
-      // Arm read-watching down to min(uma_unread_min_bytes, 64 KB) so CPU-read
-      // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps) are
-      // detected and synced, while unread skipping and force_reseed gating stay
-      // strictly at written_length >= uma_unread_min_bytes (256 KB default) so
-      // < 256 KB targets (e.g. Forza Horizon 16 KB decal tiles and NFS:MW
-      // auto-exposure) never unread-skip or trigger wasted synchronous
-      // force_reseed pipeline drains.
+      // Arm read-watching, periodic probe demotion, force_reseed tracking, and
+      // proven-unread skipping starting at uma_arm_min_bytes (64 KiB default;
+      // raising readback_resolve_uma_read_watch_min_kb raises the threshold
+      // without silent 64 KiB clamping or uint32_t overflow, P1-4) so CPU-read
+      // scratch bakes >= 64 KB (e.g. FIFA 19 #163 128x128 DXT4_5 lightmaps,
+      // Fable II R22 216 KB) are detected, protected across aspect/format
+      // transitions via force_reseed, and synced, while proven unread
+      // [64, 256) KB targets (e.g. Fable II's 11 unread mip/aux targets
+      // totaling ~1,336 KB/fr) skip redundant async copies. Targets < 64 KB
+      // (e.g. Forza Horizon 16 KB decal tiles and NFS:MW auto-exposure) remain
+      // below uma_arm_min_bytes and never unread-skip or trigger wasted
+      // synchronous force_reseed pipeline drains.
       // Unseen aspect/format transitions (depth <-> color or color A -> color B
       // on a reused scratch buffer, #163) and stale cross-scene reuse
       // (>= kUmaReadbackStaleFrameGap frames) set force_reseed so unread
       // skipping never leaves stale bytes in guest RAM, while up to 8
       // steady-state per-frame recurring signatures stay warm with 0
       // reseeds/frame (Forza Horizon #65).
-      const uint32_t uma_unread_min_bytes =
-          uint32_t(
-              std::max(cvars::readback_resolve_uma_read_watch_min_kb, 0)) *
-          1024u;
       const uint32_t uma_arm_min_bytes =
-          std::min(uma_unread_min_bytes, uint32_t(64u * 1024u));
+          draw_cuts::ComputeUmaReadWatchMinBytes(
+              cvars::readback_resolve_uma_read_watch_min_kb);
       const bool force_reseed =
-          (mapped_sync_readback || written_length >= uma_unread_min_bytes)
+          draw_cuts::ShouldTrackUmaForceReseed(
+              mapped_sync_readback, written_length, uma_arm_min_bytes)
               ? uma_readback_recent_sigs_[resolve_key].RecordAndShouldReseed(
                     resolve_sig, frame_current_)
               : false;
@@ -10939,7 +11513,8 @@ bool VulkanCommandProcessor::IssueCopy() {
         const draw_cuts::UmaReadWatchDecision rw_decision =
             draw_cuts::EvaluateUmaReadWatch(
                 rw, aspect, raw_page_read, frame_current_,
-                written_length >= uma_unread_min_bytes);
+                draw_cuts::IsUmaReadWatchProbeEligible(written_length,
+                                                       uma_arm_min_bytes));
         cpu_read_observed = rw_decision.cpu_read_observed;
         if (rw_decision.clear_and_rearm) {
           ClearResolvePagesRead(written_address, written_length);
@@ -10947,8 +11522,9 @@ bool VulkanCommandProcessor::IssueCopy() {
                                                        written_length, false,
                                                        true);
         }
-        if (written_length >= uma_unread_min_bytes && !first_watched &&
-            !rearmed && !force_reseed && prev_write && !cpu_read_observed) {
+        if (draw_cuts::ShouldSkipUnreadUmaResolve(
+                written_length, uma_arm_min_bytes, first_watched, rearmed,
+                force_reseed, prev_write != 0, cpu_read_observed)) {
           ++vk_frame_sync_stats_.rb_uma_unread;
           if (cvars::readback_resolve_uma_unread_traffic) {
             uma_unread_traffic_buffer_.resize(written_length);
@@ -10985,7 +11561,8 @@ bool VulkanCommandProcessor::IssueCopy() {
             VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED, false);
         SubmitBarriers(true);
-        if (!AwaitAllQueueOperationsCompletion()) {
+        if (!AwaitAllQueueOperationsCompletion(
+                /*prime_drained_submissions=*/false)) {
           XELOGE("VulkanCommandProcessor: uma resolve readback drain failed");
           PopDebugMarker();
           return true;
@@ -11104,7 +11681,8 @@ bool VulkanCommandProcessor::IssueCopy() {
       if (stall_after_copy) {
         // host_buffer_ is HOST_COHERENT, so waiting makes the copy visible to
         // the guest CPU before a later read races it.
-        if (!AwaitAllQueueOperationsCompletion()) {
+        if (!AwaitAllQueueOperationsCompletion(
+                /*prime_drained_submissions=*/false)) {
           XELOGE(
               "VulkanCommandProcessor: Failed to complete queue operations for "
               "resolve sync");
@@ -11483,7 +12061,8 @@ bool VulkanCommandProcessor::IssueCopy() {
     if (stall_after_copy) {
       // host_buffer_ is HOST_COHERENT, so waiting makes the copy visible to the
       // guest CPU before a later read races it.
-      if (!AwaitAllQueueOperationsCompletion()) {
+      if (!AwaitAllQueueOperationsCompletion(
+              /*prime_drained_submissions=*/false)) {
         XELOGE(
             "VulkanCommandProcessor: Failed to complete queue operations for "
             "scaled resolve sync");
@@ -12201,6 +12780,9 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
             double(GetVulkanDevice()->properties().timestampPeriod);
         if (ts_bottom > ts_top) {
           const uint64_t exec_ns = uint64_t((ts_bottom - ts_top) * period_ns);
+          if (submission_gpu_budget_ns_) {
+            UpdateSubmissionGpuCost(record.work, exec_ns);
+          }
           vk_frame_sync_stats_.gpu_exec_ns += exec_ns;
           xe::internal::last_bench_gpu_exec_ns().fetch_add(
               exec_ns, std::memory_order_relaxed);
@@ -12332,6 +12914,9 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
     }
   } else {
     completion_timeline_.AwaitSubmissionAndUpdateCompleted(await_submission);
+    if (frame_timestamp_mapping_) {
+      ConsumeSubmissionGpuTimes();
+    }
   }
 
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
@@ -12539,15 +13124,27 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     in_render_pass_ = false;
     ClosePrePassSpliceSegment();
     current_shader_objects_bound_ = false;
-    // Acquire a timestamp ring slot only if the 32-slot query/readback ring
-    // has not wrapped onto an in-flight or unread submission.
+    // Acquire a timestamp ring slot only if the 128-slot frame query/readback
+    // ring has not wrapped onto an in-flight or unread submission. The 32-slot
+    // resolve/pass diagnostic rings are guarded separately via
+    // detail_timestamp_slot_guard_.
     if (frame_timestamp_mapping_) {
       const uint64_t oldest_unread =
           vk_submit_times_.empty() ? 0u : vk_submit_times_.front().submission;
       current_submission_timestamp_slot_ = timestamp_slot_guard_.TryAcquireSlot(
           GetCurrentSubmission(), GetCompletedSubmission(), oldest_unread);
+      if (current_submission_timestamp_slot_ != UINT32_MAX &&
+          (resolve_timestamp_mapping_ || pass_timestamp_mapping_)) {
+        current_submission_detail_timestamp_slot_ =
+            detail_timestamp_slot_guard_.TryAcquireSlot(
+                GetCurrentSubmission(), GetCompletedSubmission(),
+                oldest_unread);
+      } else {
+        current_submission_detail_timestamp_slot_ = UINT32_MAX;
+      }
     } else {
       current_submission_timestamp_slot_ = UINT32_MAX;
+      current_submission_detail_timestamp_slot_ = UINT32_MAX;
     }
     // Fresh deferred command buffer: abandon any open pass-timestamp pair
     // without emitting an end (it would land in the new, unrelated buffer).
@@ -12697,6 +13294,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
     texture_cache_->BeginFrame();
 
+    render_target_cache_->BeginFrame();
     render_target_cache_->EdramTraceBeginFrame();
   }
 
@@ -12889,24 +13487,34 @@ bool VulkanCommandProcessor::EnsureSubmissionResourcesLockedOrOwned(
 void VulkanCommandProcessor::CaptureTimestampSnapshotOnRecorder(
     uint64_t submission_index, bool setup_has_commands,
     submit_worker::SubmitTimestampSnapshot& snapshot_out) {
-  static_assert(kFrameTimestampSlots == kResolveTimestampRingSubmissions &&
-                    kFrameTimestampSlots == kPassTimestampRingSubmissions,
-                "Timestamp rings must share slot count for unified guard");
+  static_assert(kResolveTimestampRingSubmissions ==
+                    kPassTimestampRingSubmissions,
+                "Resolve and pass timestamp rings must share slot count for "
+                "detail_timestamp_slot_guard_");
+  static_assert(kFrameTimestampSlots >= kResolveTimestampRingSubmissions,
+                "Frame timestamp ring must be at least as deep as detail "
+                "timestamp rings");
   snapshot_out = submit_worker::SubmitTimestampSnapshot{};
   const uint32_t slot = current_submission_timestamp_slot_;
   current_submission_timestamp_slot_ = UINT32_MAX;
+  const uint32_t detail_slot = current_submission_detail_timestamp_slot_;
+  current_submission_detail_timestamp_slot_ = UINT32_MAX;
   if (!frame_timestamp_mapping_ || slot == UINT32_MAX) {
     return;
   }
   timestamp_slot_guard_.CommitSlot(slot, submission_index);
   snapshot_out.fs_timestamp_slot = slot;
+  if (detail_slot == UINT32_MAX) {
+    return;
+  }
+  detail_timestamp_slot_guard_.CommitSlot(detail_slot, submission_index);
   if (resolve_timestamp_mapping_) {
     snapshot_out.reset_resolve_timestamps = true;
-    snapshot_out.resolve_ring_slot = slot;
+    snapshot_out.resolve_ring_slot = detail_slot;
   }
   if (pass_timestamp_mapping_) {
     snapshot_out.reset_pass_timestamps = true;
-    snapshot_out.pass_ring_slot = slot;
+    snapshot_out.pass_ring_slot = detail_slot;
   }
   if (setup_has_commands && pass_timestamp_mapping_ &&
       pass_ts_open_pair_ == UINT32_MAX) {
@@ -12916,7 +13524,7 @@ void VulkanCommandProcessor::CaptureTimestampSnapshotOnRecorder(
     }
     if (pass_ts_count_ < kPassTimestampPairsPerSubmission) {
       const uint32_t setup_pair =
-          slot * kPassTimestampPairsPerSubmission + pass_ts_count_;
+          detail_slot * kPassTimestampPairsPerSubmission + pass_ts_count_;
       pass_ts_keys_[setup_pair] =
           MakeMiscTimestampKey(MiscTimestampKind::kSetupCommands, 0);
       pass_ts_draws_[setup_pair] = 0;
@@ -13423,7 +14031,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       draws_since_submission_ = 0;
       render_passes_since_submission_ = 0;
       vk_frame_sync_stats_.submissions++;
-      if (cvars::log_gpu_frame_time_breakdown) {
+      if (cvars::log_gpu_frame_time_breakdown || frame_timestamp_mapping_) {
         vk_submit_times_.push_back(
             {submission_index, FrameStatsNow(),
              chunk.timestamps.fs_timestamp_slot,
@@ -13460,7 +14068,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
 
       PumpQueryResolves();
-      PumpPendingRetire();
+      PumpPendingRetireIfDemanded();
     } else {
       // Synchronous path (vulkan_async_submit_worker == false):
       // Submit sparse binds earlier, before executing the deferred command
@@ -13709,7 +14317,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       draws_since_submission_ = 0;
       render_passes_since_submission_ = 0;
       vk_frame_sync_stats_.submissions++;
-      if (cvars::log_gpu_frame_time_breakdown) {
+      if (cvars::log_gpu_frame_time_breakdown || frame_timestamp_mapping_) {
         vk_submit_times_.push_back(
             {submission_index, FrameStatsNow(), ts.fs_timestamp_slot,
              ts.resolve_ts_base, ts.resolve_ts_count, ts.pass_ts_base,
@@ -13719,9 +14327,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       }
 
       // Process any ZPD resolves that completed with this submission.
-      // Block if strict mode has a pending result waiting on the guest sentinel.
+      // Only block if strict mode observed a guest CPU read on the watched
+      // report page (or the read-watch could not be armed).
       PumpQueryResolves();
-      PumpPendingRetire();
+      PumpPendingRetireIfDemanded();
     }
   } else if (is_swap && async_submit_worker_active_) {
     // Even if the swap submission was already closed earlier, ensure all
@@ -13969,15 +14578,18 @@ void VulkanCommandProcessor::UpdateDynamicState(
   scissor_rect.offset.y = int32_t(scissor.offset[1]);
   scissor_rect.extent.width = scissor.extent[0];
   scissor_rect.extent.height = scissor.extent[1];
-  // merge_tiling_bands: a scissor covering the whole band covers the whole
-  // screen (the other bands' draws of the same geometry aren't executed).
-  if (tiling_band_draw_expand_scissor_) {
-    if (scissor_rect.offset.y == 0 &&
-        scissor_rect.extent.height >= tiling_band_rows_) {
-      scissor_rect.extent.height = RenderTargetCache::kMergedTilingBandsHeight;
-    } else {
-      scissor_rect.offset.y += tiling_band_draw_y_offset_;
-    }
+  // merge_tiling_bands: a scissor covering the whole band covers the remaining
+  // screen from draw_y_offset down (expand=true); post-resolve per-band draws
+  // (expand=false, draw_y_offset>0) shift and clamp strictly to their band.
+  if (tiling_band_draw_expand_scissor_ || tiling_band_draw_y_offset_) {
+    const tiling_bands::AdjustedScissorY adjusted =
+        tiling_bands::AdjustMergedBandScissorY(
+            scissor_rect.offset.y, scissor_rect.extent.height,
+            tiling_band_rows_, tiling_band_draw_y_offset_,
+            RenderTargetCache::kMergedTilingBandsHeight,
+            tiling_band_draw_expand_scissor_);
+    scissor_rect.offset.y = adjusted.offset_y;
+    scissor_rect.extent.height = adjusted.extent_height;
   }
   SetScissor(scissor_rect);
 

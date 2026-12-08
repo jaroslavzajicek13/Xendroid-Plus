@@ -1568,6 +1568,16 @@ Value* HIRBuilder::IsNan(Value* value) {
   return i->dest;
 }
 
+Value* HIRBuilder::IsUnordered(Value* value1, Value* value2) {
+  ASSERT_TYPES_EQUAL(value1, value2);
+  assert_true(value1->type == FLOAT32_TYPE || value1->type == FLOAT64_TYPE);
+  Instr* i = AppendInstr(OPCODE_IS_UNORDERED_info, 0, AllocValue(INT8_TYPE));
+  i->set_src1(value1);
+  i->set_src2(value2);
+  i->src3.value = NULL;
+  return i->dest;
+}
+
 Value* HIRBuilder::CompareXX(const OpcodeInfo& opcode, Value* value1,
                              Value* value2) {
   ASSERT_TYPES_EQUAL(value1, value2);
@@ -2092,6 +2102,30 @@ Value* HIRBuilder::VectorShr(Value* value1, Value* value2, TypeName part_type) {
       AppendInstr(OPCODE_VECTOR_SHR_info, part_type, AllocValue(value1->type));
   i->set_src1(value1);
   i->set_src2(value2);
+  i->src3.value = NULL;
+  return i->dest;
+}
+
+Value* HIRBuilder::VectorShlBits(Value* value, Value* counts) {
+  ASSERT_VECTOR_TYPE(value);
+  ASSERT_VECTOR_TYPE(counts);
+
+  Instr* i =
+      AppendInstr(OPCODE_VECTOR_SHL_BITS_info, 0, AllocValue(VEC128_TYPE));
+  i->set_src1(value);
+  i->set_src2(counts);
+  i->src3.value = NULL;
+  return i->dest;
+}
+
+Value* HIRBuilder::VectorShrBits(Value* value, Value* counts) {
+  ASSERT_VECTOR_TYPE(value);
+  ASSERT_VECTOR_TYPE(counts);
+
+  Instr* i =
+      AppendInstr(OPCODE_VECTOR_SHR_BITS_info, 0, AllocValue(VEC128_TYPE));
+  i->set_src1(value);
+  i->set_src2(counts);
   i->src3.value = NULL;
   return i->dest;
 }

@@ -47,7 +47,13 @@ inline const std::vector<CvarAlias>& GetCvarAliases() {
       {"notification_sound_path", "*", "achievement_sound_path", "*"},
       {"vsync", "true", "guest_display_refresh_cap", "true"},
       {"vsync", "false", "guest_display_refresh_cap", "false"},
-#if XE_PLATFORM_WIN32
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+      // "any" names the Android backends (the factories would otherwise pick
+      // the first registered one, which for audio is nop).
+      {"gpu", "any", "gpu", "vulkan"},
+      {"apu", "any", "apu", "aaudio"},
+      {"hid", "any", "hid", "android"},
+#elif XE_PLATFORM_WIN32
       {"gpu", "any", "gpu", "d3d12"},
       {"apu", "any", "apu", "xaudio2"},
       {"hid", "any", "hid", "sdl"},
@@ -294,7 +300,11 @@ inline const std::map<std::string, std::vector<std::string>>&
 GetKnownEnumOptions() {
   static const std::map<std::string, std::vector<std::string>> options = []() {
     std::map<std::string, std::vector<std::string>> m = {
-#if XE_PLATFORM_WIN32
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+        {"gpu", {"vulkan", "null"}},
+        {"apu", {"aaudio", "opensles", "nop"}},
+        {"hid", {"android", "nop"}},
+#elif XE_PLATFORM_WIN32
         {"gpu", {"d3d12", "vulkan", "null"}},
         {"apu", {"xaudio2", "sdl", "nop"}},
         {"hid", {"sdl", "nop"}},

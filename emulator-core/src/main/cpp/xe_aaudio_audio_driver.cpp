@@ -8,6 +8,7 @@
  */
 #include "xe_aaudio_audio_driver.h"
 #include "audio_runtime.h"
+#include "xe_aaudio_stall_watchdog.h"
 #include "xe_wave5_perf_logic.h"
 
 #include <algorithm>
@@ -16,6 +17,10 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #include "xenia/apu/apu_flags.h"
 #include "xenia/apu/conversion.h"
@@ -112,8 +117,12 @@ bool AAudioAudioDriver::Initialize() {
 bool AAudioAudioDriver::BuildStream() {
   // Open on the current default device (no setDeviceId); fall back to SHARED if
   // the new device won't grant an exclusive MMAP stream.
-  const aaudio_sharing_mode_t modes[] = {AAUDIO_SHARING_MODE_EXCLUSIVE,
-                                         AAUDIO_SHARING_MODE_SHARED};
+  // After an exclusive stream stalled, shared (through the mixer) first.
+  const aaudio_sharing_mode_t modes[] = {
+      prefer_shared_ ? AAUDIO_SHARING_MODE_SHARED
+                     : AAUDIO_SHARING_MODE_EXCLUSIVE,
+      prefer_shared_ ? AAUDIO_SHARING_MODE_EXCLUSIVE
+                     : AAUDIO_SHARING_MODE_SHARED};
   for (aaudio_sharing_mode_t mode : modes) {
     aaudio_result_t result = AAudio_createStreamBuilder(&builder_);
     if (result != AAUDIO_OK) {
@@ -147,6 +156,8 @@ bool AAudioAudioDriver::BuildStream() {
 
     // Publish active_stream_ and request a smooth fade-in BEFORE starting the
     // stream so any immediate callback or error callback sees valid state.
+    stream_exclusive_.store(mode == AAUDIO_SHARING_MODE_EXCLUSIVE,
+                            std::memory_order_release);
     active_stream_.store(stream_, std::memory_order_release);
     fade_request_.store(true, std::memory_order_release);
 
@@ -200,6 +211,7 @@ bool AAudioAudioDriver::BuildStream() {
 
 void AAudioAudioDriver::Pause() {
   std::unique_lock<std::mutex> stream_guard(stream_mutex_);
+  paused_.store(true, std::memory_order_release);
   if (stream_initialized_ && stream_) {
     AAudioStream_requestPause(stream_);
   }
@@ -207,6 +219,7 @@ void AAudioAudioDriver::Pause() {
 
 void AAudioAudioDriver::Resume() {
   std::unique_lock<std::mutex> stream_guard(stream_mutex_);
+  paused_.store(false, std::memory_order_release);
   // Resuming at the rate the drained queue asked for would play slow; the
   // next callback starts the rate over and smoothly fades in over ~6 ms.
   rate_reset_.store(true, std::memory_order_release);
@@ -310,7 +323,19 @@ aaudio_data_callback_result_t AAudioAudioDriver::AudioCallback(
     driver->stat_unexpected_frames_.store(numFrames, std::memory_order_relaxed);
   }
 
+  // debug.xendroid.aaudio_stall: a device whose stream stops calling back,
+  // as far as the guest and the stall check can tell - silence, nothing
+  // consumed, nothing counted. 1 - exclusive streams only, 2 - every stream.
+  const uint32_t inject = driver->inject_stall_.load(std::memory_order_relaxed);
+  if (inject == 2 || (inject == 1 && driver->stream_exclusive_.load(
+                                         std::memory_order_acquire))) {
+    std::memset(audioData, 0,
+                size_t(numFrames) * host_frame_channels_ * sizeof(float));
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
+
   driver->stat_callbacks_.fetch_add(1, std::memory_order_relaxed);
+  driver->callback_seq_.fetch_add(1, std::memory_order_relaxed);
 
   if (driver->rate_reset_.exchange(false, std::memory_order_acquire)) {
     driver->rate_ = 1.0f;
@@ -504,72 +529,159 @@ void AAudioAudioDriver::AudioErrorCallback(
   driver->recovery_cv_.notify_one();
 }
 
-void AAudioAudioDriver::DrainWhileDisconnectedLocked(uint32_t max_blocks) {
+void AAudioAudioDriver::DrainWhileDisconnectedLocked(uint32_t periods) {
   // Called ONLY under stream_mutex_ when stream_initialized_ == false (so no
   // AAudio callback thread exists), preserving single-consumer ring_read_ safety.
-  uint32_t r = ring_read_.load(std::memory_order_relaxed);
-  const uint32_t w = ring_write_.load(std::memory_order_acquire);
-  const uint32_t avail = w - r;
-  const uint32_t to_drain = std::min(avail, max_blocks);
-  if (to_drain > 0) {
-    ring_read_.store(r + to_drain, std::memory_order_release);
-    semaphore_->Release(static_cast<int>(to_drain), nullptr);
+  const SilentDrainResult drained = DrainRingAndGrantCredits(
+      ring_read_, ring_write_, periods,
+      [this]() { return semaphore_->Release(1, nullptr); });
+  silence_played_ += drained.played;
+  silence_gaps_ += drained.gaps;
+  silence_granted_ += drained.granted;
+}
+
+void AAudioAudioDriver::CloseStreamLocked() {
+  active_stream_.store(nullptr, std::memory_order_release);
+  if (stream_) {
+    AAudioStream_requestStop(stream_);
+    AAudioStream_close(stream_);
+    stream_ = nullptr;
   }
+  if (builder_) {
+    AAudioStreamBuilder_delete(builder_);
+    builder_ = nullptr;
+  }
+  stream_initialized_ = false;
 }
 
 void AAudioAudioDriver::RecoveryThreadMain() {
-  bool retry_pending = false;
-  // Blocks produced per 50 ms retry tick (~9 blocks at 48 kHz / 256 samples).
-  const uint32_t blocks_per_retry_tick =
-      std::max<uint32_t>(1u, (frame_frequency_ / 20u) / channel_samples_);
+  using Clock = std::chrono::steady_clock;
+  const auto steady_us = [](Clock::time_point tp) -> uint64_t {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            tp.time_since_epoch())
+            .count());
+  };
+
+  const Clock::time_point start = Clock::now();
+  AAudioStallWatchdog watchdog(frame_frequency_, channel_samples_,
+                               callback_seq_.load(std::memory_order_relaxed),
+                               steady_us(start));
+  Clock::time_point stats_last = start;
+  Clock::time_point inject_polled{};
 
   for (;;) {
+    bool restart = false;
     {
       std::unique_lock<std::mutex> lk(recovery_mutex_);
       auto wake = [this] { return restart_requested_ || recovery_quit_; };
-      if (retry_pending) {
-        recovery_cv_.wait_for(lk, std::chrono::milliseconds(50), wake);
-      } else {
-        recovery_cv_.wait_for(lk, std::chrono::milliseconds(kStatsIntervalMs),
-                              wake);
-      }
+      recovery_cv_.wait_for(
+          lk, std::chrono::milliseconds(watchdog.WaitIntervalMs()), wake);
       if (recovery_quit_) {
         return;
       }
-      if (!restart_requested_ && !retry_pending) {
-        lk.unlock();
-        const uint32_t fresh_xruns = PublishXRuns();
-        if (cvars::apu_aaudio_adaptive_buffer) {
-          AdaptBuffer(fresh_xruns);
-        }
-        if (cvars::apu_aaudio_log_stats) {
-          LogAndResetStats();
-        }
-        if (cvars::apu_audio_sanity_log &&
-            sanity_ready_.exchange(false, std::memory_order_acquire)) {
-          XELOGI(
-              "AudioSanity: rms={:.3f} peak={:.3f} silence_ms={} clipped={} "
-              "concealed={} xruns={} nans={}",
-              double(sanity_rms_milli_.load(std::memory_order_relaxed)) / 1000.0,
-              double(sanity_peak_milli_.load(std::memory_order_relaxed)) / 1000.0,
-              sanity_silence_ms_.load(std::memory_order_relaxed),
-              sanity_clipped_.load(std::memory_order_relaxed),
-              ae::RunStats().concealed.load(std::memory_order_relaxed),
-              xruns_published_,
-              sanity_nans_.load(std::memory_order_relaxed));
-        }
-        continue;
-      }
-      // Clear BEFORE RestartStream so a new error arriving on the freshly built
-      // stream during or immediately after BuildStream is never swallowed!
+      // Cleared BEFORE RestartStream so a new error arriving on the freshly
+      // built stream during or immediately after BuildStream is never
+      // swallowed!
+      restart = restart_requested_;
       restart_requested_ = false;
     }
-    PublishXRuns();
-    retry_pending = !RestartStream();
-    if (retry_pending) {
-      std::unique_lock<std::mutex> stream_guard(stream_mutex_);
-      if (!stream_initialized_) {
-        DrainWhileDisconnectedLocked(blocks_per_retry_tick);
+    const Clock::time_point now = Clock::now();
+    const uint64_t now_us = steady_us(now);
+    const bool paused = paused_.load(std::memory_order_acquire);
+#if defined(__ANDROID__)
+    if (now - inject_polled >= std::chrono::seconds(1)) {
+      inject_polled = now;
+      char value[PROP_VALUE_MAX] = {};
+      __system_property_get("debug.xendroid.aaudio_stall", value);
+      const uint32_t inject =
+          (value[0] == '1' || value[0] == '2') ? uint32_t(value[0] - '0') : 0;
+      if (inject != inject_stall_.load(std::memory_order_relaxed)) {
+        inject_stall_.store(inject, std::memory_order_relaxed);
+        XELOGW("debug.xendroid.aaudio_stall = {}", inject);
+      }
+    }
+#endif
+
+    if (restart) {
+      PublishXRuns();
+      const bool opened = RestartStream();
+      watchdog.OnErrorRestartCompleted(
+          opened, callback_seq_.load(std::memory_order_relaxed), now_us);
+      continue;
+    }
+
+    if (watchdog.disconnected()) {
+      {
+        std::unique_lock<std::mutex> stream_guard(stream_mutex_);
+        const uint32_t periods = watchdog.ConsumeSilentDrainPeriods(
+            now_us, stream_initialized_, paused, kRingCapacity);
+        if (periods > 0) {
+          DrainWhileDisconnectedLocked(periods);
+        }
+      }
+      if (watchdog.ShouldAttemptRebuild(now_us, paused)) {
+        if (watchdog.consecutive_stalls() > 0) {
+          XELOGI(
+              "AAudio: paced in silence: {} blocks played, {} gaps, {} "
+              "credits to the guest",
+              silence_played_, silence_gaps_, silence_granted_);
+        }
+        silence_played_ = silence_gaps_ = silence_granted_ = 0;
+        const bool opened = RestartStream();
+        watchdog.OnDisconnectedRebuildAttempted(
+            opened, callback_seq_.load(std::memory_order_relaxed), now_us);
+      }
+      continue;
+    }
+
+    // A stream is open: is it calling back?
+    const uint64_t seq = callback_seq_.load(std::memory_order_relaxed);
+    const bool was_exclusive =
+        stream_exclusive_.load(std::memory_order_relaxed);
+    const AAudioStallWatchdog::StallDecision stall =
+        watchdog.CheckConnectedStream(seq, paused, was_exclusive, now_us);
+    if (stall.stalled) {
+      bool closed_exclusive = false;
+      {
+        std::unique_lock<std::mutex> stream_guard(stream_mutex_);
+        closed_exclusive = stream_exclusive_.load(std::memory_order_relaxed);
+        CloseStreamLocked();
+        // An exclusive stream that stops is the device's low-latency path
+        // failing; the next one goes through the mixer.
+        if (closed_exclusive || watchdog.prefer_shared()) {
+          prefer_shared_ = true;
+        }
+      }
+      XELOGW(
+          "AAudio: {} stream made no callback in {} ms ({} in a row); "
+          "pacing the guest's audio in silence, next stream in {} ms",
+          closed_exclusive ? "exclusive" : "shared", stall.elapsed_ms,
+          stall.consecutive_stalls, stall.retry_delay_ms);
+      continue;
+    }
+
+    if (now - stats_last >= std::chrono::milliseconds(kStatsIntervalMs)) {
+      stats_last = now;
+      const uint32_t fresh_xruns = PublishXRuns();
+      if (cvars::apu_aaudio_adaptive_buffer) {
+        AdaptBuffer(fresh_xruns);
+      }
+      if (cvars::apu_aaudio_log_stats) {
+        LogAndResetStats();
+      }
+      if (cvars::apu_audio_sanity_log &&
+          sanity_ready_.exchange(false, std::memory_order_acquire)) {
+        XELOGI(
+            "AudioSanity: rms={:.3f} peak={:.3f} silence_ms={} clipped={} "
+            "concealed={} xruns={} nans={}",
+            double(sanity_rms_milli_.load(std::memory_order_relaxed)) / 1000.0,
+            double(sanity_peak_milli_.load(std::memory_order_relaxed)) / 1000.0,
+            sanity_silence_ms_.load(std::memory_order_relaxed),
+            sanity_clipped_.load(std::memory_order_relaxed),
+            ae::RunStats().concealed.load(std::memory_order_relaxed),
+            xruns_published_,
+            sanity_nans_.load(std::memory_order_relaxed));
       }
     }
   }
@@ -606,17 +718,7 @@ void AAudioAudioDriver::AdaptBuffer(uint32_t fresh_xruns) {
 bool AAudioAudioDriver::RestartStream() {
   std::unique_lock<std::mutex> stream_guard(stream_mutex_);
   XELOGW("AAudio: rebuilding stream on the current default output device");
-  active_stream_.store(nullptr, std::memory_order_release);
-  if (stream_) {
-    AAudioStream_requestStop(stream_);
-    AAudioStream_close(stream_);
-    stream_ = nullptr;
-  }
-  if (builder_) {
-    AAudioStreamBuilder_delete(builder_);
-    builder_ = nullptr;
-  }
-  stream_initialized_ = false;
+  CloseStreamLocked();
 
   if (shutting_down_.load(std::memory_order_acquire)) {
     return true;
@@ -657,19 +759,7 @@ void AAudioAudioDriver::Shutdown() {
 
   {
     std::unique_lock<std::mutex> stream_guard(stream_mutex_);
-    active_stream_.store(nullptr, std::memory_order_release);
-    if (stream_) {
-      AAudioStream_requestStop(stream_);
-      AAudioStream_close(stream_);
-      stream_ = nullptr;
-    }
-
-    if (builder_) {
-      AAudioStreamBuilder_delete(builder_);
-      builder_ = nullptr;
-    }
-
-    stream_initialized_ = false;
+    CloseStreamLocked();
   }
 
   ring_write_.store(0, std::memory_order_relaxed);

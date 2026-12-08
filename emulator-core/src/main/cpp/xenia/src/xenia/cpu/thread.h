@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_THREAD_H_
 #define XENIA_CPU_THREAD_H_
 
+#include "xenia/base/platform.h"
 #include "xenia/base/threading.h"
 
 #include <cstdint>
@@ -25,8 +26,8 @@ class Thread {
   Thread();
   ~Thread();
 
-  static bool IsInThread();
-  static Thread* GetCurrentThread();
+  XE_NOINLINE static bool IsInThread();
+  XE_NOINLINE static Thread* GetCurrentThread();
   static uint32_t GetCurrentThreadId();
   ThreadState* thread_state() const { return thread_state_; }
 

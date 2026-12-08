@@ -13,6 +13,9 @@ import java.nio.file.Files
  */
 object ShaderCaches {
     private val titlePattern = Regex("[0-9A-F]{8}")
+    private val cacheFileTitle = Regex("^([0-9A-F]{8})\\.")
+    /** 4 GiB soft cap across all titles' shader/pipeline caches to prevent unbounded storage growth. */
+    const val DEFAULT_BUDGET_BYTES: Long = 4L * 1024L * 1024L * 1024L
 
     /** The core's cache root (xendroid_emu.cpp): <storage root>/cache, or Storage|cache_root,
      *  a relative one under the storage root. */
@@ -30,7 +33,7 @@ object ShaderCaches {
         val shaders = File(cacheRoot, "shaders")
         return listOf("shareable", "local").flatMap { folder ->
             File(shaders, folder).listFiles().orEmpty().filter { file ->
-                file.name.startsWith("$id.") && !Files.isSymbolicLink(file.toPath()) && file.isFile
+                file.name.startsWith("$id.", ignoreCase = true) && !Files.isSymbolicLink(file.toPath()) && file.isFile
             }
         }.sortedBy { it.path }
     }
@@ -48,6 +51,82 @@ object ShaderCaches {
                 bytes += size
             } else {
                 failed++
+            }
+        }
+        return Cleared(removed, bytes, failed)
+    }
+
+    /**
+     * Refreshes `lastModified` on all regular (non-symlink) shader/pipeline cache files for
+     * [titleId] when launching it (Guard D2), so a warm cache that is only read on boot does not
+     * look cold to subsequent [trimToBudget] LRU runs. Returns the number of files touched.
+     */
+    fun touchTitle(cacheRoot: File, titleId: String?, nowMs: Long = System.currentTimeMillis()): Int {
+        val id = titleId?.uppercase()?.takeIf { titlePattern.matches(it) } ?: return 0
+        var touched = 0
+        for (file in files(cacheRoot, id)) {
+            if (file.setLastModified(nowMs)) touched++
+        }
+        return touched
+    }
+
+    /**
+     * Launch-time cache maintenance (Guard D2): refreshes `lastModified` on [launchTitleId]'s
+     * cache files and evicts older titles to stay within [budgetBytes]. When [launchTitleId] is
+     * unknown (null, malformed, or `00000000`), skips eviction altogether so the launching
+     * title's own warm cache can never be evicted unprotected.
+     */
+    fun trimForLaunch(
+        cacheRoot: File,
+        launchTitleId: String?,
+        budgetBytes: Long = DEFAULT_BUDGET_BYTES,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Cleared {
+        val id = launchTitleId?.trim()?.uppercase()
+            ?.takeIf { titlePattern.matches(it) && it != "00000000" }
+            ?: return Cleared(0, 0, 0)
+        touchTitle(cacheRoot, id, nowMs)
+        return trimToBudget(cacheRoot, budgetBytes, keepTitleId = id)
+    }
+
+    /**
+     * Evicts the least-recently-modified titles' shader/pipeline caches until total size under
+     * `<cacheRoot>/shaders/{shareable,local}` fits within [budgetBytes]. Never touches guest cache
+     * partitions (`cache0`/`cache1`/`vfs_cache`), saves, symlinks, or [keepTitleId].
+     */
+    fun trimToBudget(cacheRoot: File, budgetBytes: Long = DEFAULT_BUDGET_BYTES, keepTitleId: String? = null): Cleared {
+        if (budgetBytes < 0L) return Cleared(0, 0, 0)
+        val keep = keepTitleId?.uppercase()?.takeIf { titlePattern.matches(it) }
+        val shaders = File(cacheRoot, "shaders")
+        val byTitle = LinkedHashMap<String, MutableList<File>>()
+        for (folder in listOf("shareable", "local")) {
+            for (file in File(shaders, folder).listFiles().orEmpty()) {
+                if (Files.isSymbolicLink(file.toPath()) || !file.isFile) continue
+                val id = cacheFileTitle.find(file.name.uppercase())?.groupValues?.get(1) ?: continue
+                byTitle.getOrPut(id) { ArrayList() }.add(file)
+            }
+        }
+        var totalBytes = byTitle.values.sumOf { group -> group.sumOf(File::length) }
+        if (totalBytes <= budgetBytes) return Cleared(0, 0, 0)
+
+        val candidates = byTitle.entries
+            .filter { it.key != keep }
+            .sortedBy { entry -> entry.value.maxOfOrNull(File::lastModified) ?: 0L }
+
+        var removed = 0
+        var bytes = 0L
+        var failed = 0
+        for ((_, group) in candidates) {
+            if (totalBytes <= budgetBytes) break
+            for (file in group) {
+                val size = file.length()
+                if (file.delete()) {
+                    removed++
+                    bytes += size
+                    totalBytes -= size
+                } else {
+                    failed++
+                }
             }
         }
         return Cleared(removed, bytes, failed)

@@ -14,6 +14,9 @@
 #include <climits>
 #include <cstdint>
 
+#include "xenia/gpu/tiling_band_merge_logic.h"
+#include "xenia/gpu/vulkan/in_pass_resolve_logic.h"
+
 namespace xe {
 namespace gpu {
 namespace vulkan {
@@ -540,6 +543,7 @@ inline GrowBarrierPlan ResolveGrowBarrierStates(
 #ifndef XENIA_GPU_VULKAN_RESOLVE_OPTS_PURE_LOGIC_ONLY
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -549,6 +553,7 @@ inline GrowBarrierPlan ResolveGrowBarrierStates(
 #include "xenia/base/hash.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/render_target_cache.h"
+#include "xenia/gpu/vulkan/d24s8_precision_probe.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache_file.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/gpu/vulkan/vulkan_texture_cache.h"
@@ -743,28 +748,39 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   }
 
   // merge_tiling_bands (CommandProcessor::OnBinSelectWritten): the
-  // multisampled render targets the first band draws into, and the rows of the
-  // band being resolved below the first one - the resolves read them there.
-  void ResetTilingBandRenderTargets() {
-    tiling_band_color_key_ = 0;
-    tiling_band_depth_key_ = 0;
+  // multisampled render targets (depth + up to 4 color MRTs) the first band
+  // draws into, and the rows of the band being resolved below the first one -
+  // the resolves read them there.
+  void BeginFrame() override {
+    RenderTargetCache::BeginFrame();
+    tiling_band_fullscreen_written_rts_.Reset();
   }
+  void ResetTilingBandRenderTargets() { tiling_band_targets_.Reset(); }
+  // P0-2: Records MSAA (>= 2x) RTs written by unmerged full-height draws
+  // (>= 720 rows, e.g. Fable II R9 Z-prepass) so NoteTilingBandDraw() will not
+  // overwrite [band_rows, 720) via row replication.
+  void NoteUnmergedFullscreenDraw(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                  uint32_t normalized_color_mask);
   void SetTilingBandResolveRows(uint32_t rows) {
     tiling_band_resolve_rows_ = rows;
   }
+  // Returns whether the last Update()'s bound depth or color0..3 targets match
+  // any tracked tiling-band render target (used while paused on UINT64_MAX).
+  bool IsLastUpdateDrawingIntoTilingBandTargets() const;
   // For the draw just updated: while drawing the first band, records its
-  // multisampled render targets not recorded yet (returned - 1 color, 2 depth -
-  // to be replicated before the draw, unless the draw replaces all of their
-  // screen); whether it draws into the recorded ones.
+  // multisampled render targets not recorded yet (returns a 5-bit mask:
+  // bit 0 = depth rts[0], bits 1..4 = color0..3 rts[1..4] to be replicated
+  // before the draw, unless the draw replaces all of their screen); sets
+  // |into_band_targets_out| when drawing into any recorded target.
   uint32_t NoteTilingBandDraw(bool first_band,
                               reg::RB_DEPTHCONTROL normalized_depth_control,
                               uint32_t normalized_color_mask,
                               const Shader& vertex_shader,
                               bool& into_band_targets_out);
   // Copies the first band_rows rows of the render targets of the last update
-  // (1 color, 2 depth) into the rows below them - each band starts with what
-  // the first one starts with. Records the barriers and the copies, ending the
-  // render pass.
+  // (bit 0 = depth, bits 1..4 = color0..3) into the rows below them - each band
+  // starts with what the first one starts with. Records the barriers and the
+  // copies, ending the render pass.
   void ReplicateTilingBandRows(uint32_t render_targets, uint32_t band_rows);
   VkRenderPass last_update_render_pass() const {
     return last_update_render_pass_;
@@ -849,12 +865,53 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
            !cvars::snorm16_render_target_full_range;
   }
 
+  bool SupportsPartialDepthStencilTransferSkip() const override { return true; }
+
+  bool EvaluateDepthUnorm24VulkanFormatCandidate() const {
+    return ShouldUseDepthUnorm24VulkanFormat(
+        depth_unorm24_vulkan_format_supported_,
+        depth_unorm24_bit_exact_aliasing_supported_,
+        cvars::vulkan_depth_unorm24,
+        depth_float24_convert_in_pixel_shader_ ||
+            cvars::depth_float24_convert_in_pixel_shader,
+        depth_unorm24_aliasing_detected_.load(std::memory_order_acquire));
+  }
+
+  // Non-latching query for diagnostic logs / post-latch warning checks so a
+  // draw-0 log line never commits the session format before the first kD24S8
+  // attachment, render pass, transfer shader, or pipeline is created.
+  bool PeekDepthUnorm24VulkanFormatSupported() const {
+    return depth_unorm24_d24s8_format_latch_.PeekOrEvaluate(
+        EvaluateDepthUnorm24VulkanFormatCandidate());
+  }
+
+  // Non-latching pre-Update query for IssueDraw's shader depth-bias fallback
+  // (BUG-13 / BUG-21 / R2-P1-1): evaluates whether guest kD24S8 will use
+  // native VK_FORMAT_D24_UNORM_S8_UINT without latching D24S8FormatLatch
+  // before RenderTargetCache::Update() creates the depth RT. When unlocked and
+  // passed_bit_exact_aliasing is false, also checks kD24FS8 EDRAM overlap so
+  // the depth-bias decision agrees with CreateRenderTargetBackingResources().
+  bool PeekDepthUnorm24ForDraw(uint32_t depth_base_tiles) const;
+
   bool depth_unorm24_vulkan_format_supported() const {
-    // The device-support half is cached at Initialize; the cvar is read live so
-    // vulkan_depth_unorm24 can be overridden per-game (the per-game config loads
-    // before any guest depth render target is created). false forces the
-    // float32 depth-emulation path.
-    return depth_unorm24_vulkan_format_supported_ && cvars::vulkan_depth_unorm24;
+    // BUG-13 / P1-6: Atomically latch the session-wide kD24S8 host format on
+    // the very first format commitment (RT creation, render pass, transfer
+    // shader, or async pipeline compile) via a single atomic<int8_t> CAS so
+    // the GPU thread and async pipeline workers never disagree or suffer ARM64
+    // store reordering (zero VUID drift). Before first commitment, per-game
+    // cvars (loaded after Initialize() and before frame 0) and pre-latch EDRAM
+    // overlap detection are evaluated live.
+    return depth_unorm24_d24s8_format_latch_.LatchOrGet(
+        EvaluateDepthUnorm24VulkanFormatCandidate());
+  }
+  bool IsDepthUnorm24Supported() const {
+    return depth_unorm24_vulkan_format_supported();
+  }
+  bool depth_unorm24_24bit_probe_passed() const {
+    return depth_unorm24_vulkan_format_supported_;
+  }
+  bool depth_unorm24_bit_exact_aliasing_supported() const {
+    return depth_unorm24_bit_exact_aliasing_supported_;
   }
   bool depth_float24_round() const { return depth_float24_round_; }
   bool depth_float24_convert_in_pixel_shader() const {
@@ -1109,8 +1166,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     // Full color into a k_10_11_11 texture, storing the expansion to 16 bits
     // per component its upload makes (float sources only).
     kFullColor32bppR11G11B10,
+    // BUG-15: 64bpp fast and full color resolves storing directly into the
+    // R32G32_UINT (rg32ui) alias of 64bpp destination textures.
+    kFastColor64bpp,
+    kFullColor64bpp,
   };
-  static constexpr size_t kDirectHostResolveTextureKindCount = 4;
+  static constexpr size_t kDirectHostResolveTextureKindCount = 6;
   static const DirectHostResolveShaderCode kDirectHostResolveTextureShaders
       [kDirectHostResolveTextureKindCount][kDirectHostResolveMsaaCount]
       [kDirectHostResolveSourceUintCount];
@@ -1162,12 +1223,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // pass.
   RenderPassKey last_update_render_pass_key_;
 
-  // merge_tiling_bands.
+  // merge_tiling_bands (BUG-07: depth + all 4 color MRTs).
   uint32_t GetTilingBandSourceTileOffset(RenderTargetKey key) const;
   void ReplicateTilingBandRenderTargetRows(RenderTarget* render_target,
                                            uint32_t band_rows);
-  uint32_t tiling_band_color_key_ = 0;
-  uint32_t tiling_band_depth_key_ = 0;
+  tiling_bands::TilingBandTargetTracker tiling_band_targets_;
+  tiling_bands::TilingBandFullscreenRtTracker
+      tiling_band_fullscreen_written_rts_;
   uint32_t tiling_band_resolve_rows_ = 0;
   VkRenderPass last_update_render_pass_ = VK_NULL_HANDLE;
   // The pitch is not used on the fragment shader interlock path.
@@ -1185,7 +1247,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint64_t inpass_store_refused_ = 0;
   uint64_t inpass_refuse_pitch_ = 0;
   uint64_t inpass_refuse_format_ = 0;
+  uint64_t inpass_refuse_endian_ = 0;
   uint64_t inpass_refuse_bounds_ = 0;
+  uint64_t inpass_refuse_hazard_ = 0;
   uint64_t inpass_format_hist_[16] = {};
   static constexpr uint32_t kInPassRejectReasons = 24;
   const char* inpass_reject_reasons_[kInPassRejectReasons] = {};
@@ -1516,12 +1580,19 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     kColorAndHostDepthCopyToDepth,
     kDepthAndHostDepthCopyToDepth,
 
+    // Single-pass stencil-only modes (VK_EXT_shader_stencil_export) used when
+    // the triggering draw unconditionally overwrites depth but preserves
+    // stencil (BUG-22).
+    kColorToStencil,
+    kDepthToStencil,
+
     kCount,
   };
 
   enum class TransferOutput {
     kColor,
     kDepth,
+    kStencil,
     kStencilBit,
   };
 
@@ -1849,7 +1920,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   static TransferMode GetTransferMode(bool is_stencil_bit_pass,
                                       bool dest_is_depth, bool source_is_depth,
                                       bool has_host_depth_source,
-                                      bool host_depth_source_is_copy);
+                                      bool host_depth_source_is_copy,
+                                      bool stencil_only = false);
 
   // Do ownership transfers for render targets - each render target / vector may
   // be null / empty in case there's nothing to do for them.
@@ -1957,7 +2029,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Direct host resolve source layouts already logged (VkDirectResolve).
   std::unordered_set<uint64_t> direct_resolves_logged_;
 
+  // BUG-13: Split probe results: genuine 24-bit UNORM ({0..4, 6..7}) vs
+  // bit-exact aliasing (index 5 = 0x800000).
   bool depth_unorm24_vulkan_format_supported_ = false;
+  bool depth_unorm24_bit_exact_aliasing_supported_ = false;
+  std::atomic<bool> depth_unorm24_aliasing_detected_{false};
+  std::atomic<bool> depth_unorm24_aliasing_warned_{false};
+  D24S8FormatLatch depth_unorm24_d24s8_format_latch_;
   bool depth_float24_round_ = false;
   bool depth_float24_convert_in_pixel_shader_ = false;
 

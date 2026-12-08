@@ -18,6 +18,9 @@ namespace backend {
 
 struct MachineInfo {
   bool supports_extended_load_store;
+  // COMPARE_EQ, COMPARE_SLT and COMPARE_SGT of floats are false when either
+  // operand is a NaN, and IS_UNORDERED is implemented (XeniOS 380ba70e4).
+  bool supports_ordered_float_compare = false;
 
   struct RegisterSet {
     enum Types {

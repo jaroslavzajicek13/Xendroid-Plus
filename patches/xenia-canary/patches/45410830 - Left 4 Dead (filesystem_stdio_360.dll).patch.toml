@@ -1,0 +1,16 @@
+title_name = "Left 4 Dead"
+title_id = "45410830"
+hash = "EA9448F42E1B5E98" # filesystem_stdio_360.dll
+
+[[patch]]
+    name = "Fix install-to-cache queue race"
+    desc = "On first boot the game copies left4dead/zip0.360.zip from the disc to cache: with a reader and a writer thread sharing two buffer queues. A push unlocks the queue before it signals the auto-reset event, and a pop that finds the queue non-empty clears that event, so a pop that slips in between leaves the event signaled with the queue empty. The next pop waits, wakes at once and dequeues a null node (load at 82BB2708). With zar reads as fast as cache writes the two threads meet every chunk. After the wait, check the queue again instead of assuming it holds a node."
+    author = "Xenolith"
+    is_enabled = true
+
+    [[patch.be32]]
+        address = 0x82bb2628 # b 0x82BB2634 -> b 0x82BB25BC (recheck after waiting, free-buffer queue)
+        value = 0x4bffff94
+    [[patch.be32]]
+        address = 0x82bb26f0 # b 0x82BB26FC -> b 0x82BB2684 (recheck after waiting, filled-buffer queue)
+        value = 0x4bffff94

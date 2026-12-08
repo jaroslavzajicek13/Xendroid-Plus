@@ -3,7 +3,9 @@ package xendroid.compose.ui.library
 import android.os.SystemClock
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +62,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,18 +78,23 @@ import xendroid.compose.ui.design.LocalXdNavigator
 import xendroid.compose.ui.design.PadButton
 import xendroid.compose.ui.design.WithCoverColors
 import xendroid.compose.ui.design.Xd
+import xendroid.compose.ui.design.XdArea
 import xendroid.compose.ui.design.XdButton
 import xendroid.compose.ui.design.XdButtonKind
 import xendroid.compose.ui.design.XdEmpty
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdIconButton
 import xendroid.compose.ui.design.XdIcons
+import xendroid.compose.ui.design.XdMotion
 import xendroid.compose.ui.design.XdSearchField
 import xendroid.compose.ui.design.XdSheet
 import xendroid.compose.ui.design.XdStatusPill
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.GameCover
+import xendroid.compose.ui.design.focusRing
+import xendroid.compose.ui.design.horizontalScrollFade
 import xendroid.compose.ui.design.rememberCoverColors
+import xendroid.compose.ui.design.rememberReducedMotion
 import kotlin.math.abs
 
 /** The controller tabs: recents, favourites, everything, then each collection. */
@@ -145,6 +156,7 @@ fun LibraryController(
         val c = Xd.colors
         CFrame(
             art = art?.model,
+            area = XdArea.GAMES,
             hints = listOf(
                 XdHint(if (swap) "B" else "A", stringResource(R.string.lib_play)) { game?.let(onPlay) },
                 XdHint("X", stringResource(R.string.xd_lib_sheet)) { game?.let(onOpen) },
@@ -168,23 +180,35 @@ fun LibraryController(
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val portrait = maxHeight > maxWidth
                 Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    val tabScroll = rememberScrollState()
+                    val guideDesc = stringResource(R.string.xd_hint_menu)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(start = 16.dp, end = 16.dp, top = 12.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ButtonGlyph("LB")
-                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            Modifier.weight(1f).horizontalScrollFade(tabScroll).horizontalScroll(tabScroll),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
                             for (t in tabs) Blade(tabTitle(t), t == current) { onTab(t) }
                         }
                         ButtonGlyph("RB")
                         XdIconButton(XdIcons.search, stringResource(R.string.lib_search), { searching = true })
                         if (onMenu != null) XdIconButton(XdIcons.more, stringResource(R.string.lib_more), onMenu)
+                        val profileShape = RoundedCornerShape(50)
                         Row(
-                            Modifier.clip(RoundedCornerShape(50)).clickable { openGuide() }.padding(horizontal = 4.dp, vertical = 2.dp),
+                            Modifier
+                                .heightIn(min = 38.dp)
+                                .focusRing(profileShape)
+                                .clip(profileShape)
+                                .clickable(role = Role.Button) { openGuide() }
+                                .semantics { contentDescription = guideDesc }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Box(Modifier.size(28.dp).clip(CircleShape).background(c.s3), contentAlignment = Alignment.Center) {
                                 Icon(XdIcons.user, null, Modifier.size(16.dp), tint = c.fg2)
                             }
-                            if (!portrait) Text(gamertag ?: nav.gamertag.orEmpty(), style = XdText.labelSm, color = c.fg2, maxLines = 1)
+                            if (!portrait) Text(gamertag ?: nav.gamertag.orEmpty(), style = XdText.labelSm, color = c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center) {
@@ -209,21 +233,28 @@ fun LibraryController(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Blade(text: String, selected: Boolean, onClick: () -> Unit) {
     val c = Xd.colors
+    val inView = remember { BringIntoViewRequester() }
+    LaunchedEffect(selected) { if (selected) { withFrameNanos { }; inView.bringIntoView() } }
     Box(
-        Modifier.height(34.dp).clip(RoundedCornerShape(8.dp)).clickable(role = Role.Tab, onClick = onClick)
+        Modifier
+            .bringIntoViewRequester(inView)
+            .heightIn(min = 38.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Tab, onClick = onClick)
             .semantics { this.selected = selected }
             .drawWithContent {
                 drawContent()
                 if (selected) drawRect(c.acc, topLeft = androidx.compose.ui.geometry.Offset(12.dp.toPx(), size.height - 5.dp.toPx()),
                     size = androidx.compose.ui.geometry.Size(size.width - 24.dp.toPx(), 3.dp.toPx()))
             }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text.uppercase(), style = XdText.blade, color = if (selected) c.fg else c.fg3, maxLines = 1)
+        Text(text.uppercase(), style = XdText.blade, color = if (selected) c.fg else c.fg3, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -241,9 +272,14 @@ private fun Carousel(
     onOpen: (Game) -> Unit,
 ) {
     val c = Xd.colors
+    val reduced = rememberReducedMotion()
     val itemW = if (portrait) 240.dp else 178.dp
     val step = itemW - (if (portrait) 72.dp else 44.dp)
-    val animated by animateFloatAsState(index.toFloat(), tween(420), label = "carousel")
+    val animated by animateFloatAsState(
+        index.toFloat(),
+        animationSpec = if (reduced) snap() else tween(XdMotion.CAROUSEL_MS),
+        label = "carousel",
+    )
     val repeat = remember { NavRepeat() }
     var focused by remember { mutableStateOf(false) }
     val stepPx = with(LocalDensity.current) { step.toPx() }
@@ -291,7 +327,7 @@ private fun Carousel(
                         alpha = 1f - 0.5f * distance
                     }
                     .clip(RoundedCornerShape(14.dp))
-                    .then(if (on) Modifier.border(if (focused) 3.dp else 3.dp, if (focused) c.fg else c.acc, RoundedCornerShape(14.dp)) else Modifier)
+                    .then(if (on) Modifier.border(3.dp, if (focused) c.fg else c.acc, RoundedCornerShape(14.dp)) else Modifier)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
                         if (on) onOpen(g) else onIndex(i)
                     },

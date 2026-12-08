@@ -38,7 +38,7 @@ void XEvent::Initialize(bool manual_reset, bool initial_state) {
                             ? X_DISPATCHER_FLAGS::DISPATCHER_MANUAL_RESET_EVENT
                             : X_DISPATCHER_FLAGS::DISPATCHER_AUTO_RESET_EVENT;
   kevent->header.signal_state = initial_state ? 1 : 0;
-  host_signaled_ = initial_state;
+  coop_state_.ResetTo(manual_reset, initial_state);
 
   if (manual_reset) {
     event_ = xe::threading::Event::CreateManualResetEvent(initial_state);
@@ -66,7 +66,7 @@ void XEvent::InitializeNative(void* native_ptr,
   }
 
   bool initial_state = header->signal_state ? true : false;
-  host_signaled_ = initial_state;
+  coop_state_.ResetTo(manual_reset_, initial_state);
   if (manual_reset_) {
     event_ = xe::threading::Event::CreateManualResetEvent(initial_state);
   } else {
@@ -112,6 +112,96 @@ void XEvent::RecordSetter() {
   }
 }
 
+void XEvent::SyncHostEventLocked() {
+  if (!event_) {
+    return;
+  }
+  switch (coop_state_.OnSyncHostEventForWaiter()) {
+    case XEventCooperativeState::HostEventSyncOp::kSet:
+      event_->Set();
+      break;
+    case XEventCooperativeState::HostEventSyncOp::kReset:
+      event_->Reset();
+      break;
+    case XEventCooperativeState::HostEventSyncOp::kNone:
+      break;
+  }
+}
+
+void XEvent::BeginHostWait() {
+  host_waiter_count_.fetch_add(1, std::memory_order_acq_rel);
+  auto global_lock = global_critical_region_.Acquire();
+  SyncHostEventLocked();
+}
+
+void XEvent::EndHostWait() {
+  host_waiter_count_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void XEvent::SyncFromHostEventAfterDirectSignal() {
+  bool wake = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (!event_) {
+      return;
+    }
+    const auto [type, state] = event_->Query();
+    (void)type;
+    const bool signaled = state != 0;
+    coop_state_.host_event_synced = true;
+    if (signaled && !coop_state_.host_signaled) {
+      if (guest_object()) {
+        memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+            ->header.signal_state = 1;
+      }
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnSet(waiter_count);
+      if (action.bump_pulse_epoch) {
+        pulse_epoch_.fetch_add(1);
+      }
+      wake = true;
+    }
+  }
+  if (wake) {
+    WakeCooperativeWaiters();
+  }
+}
+
+XObject::CooperativePollResult XEvent::TryCooperativePoll() {
+  bool wake_next = false;
+  CooperativePollResult result = CooperativePollResult::kUseHostWait;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    const uint32_t host_waiters =
+        host_waiter_count_.load(std::memory_order_acquire);
+    XThread* self = XThread::GetCurrentFiberThread();
+    const bool caller_in_waiters =
+        self && self->cooperative_wait_object() == this;
+    const auto action = coop_state_.TryCooperativePollLocked(
+        GuestScheduler::enabled(), host_waiters, waiters_.Count(),
+        caller_in_waiters);
+    if (action.outcome ==
+        XEventCooperativeState::CooperativePollOutcome::kUseHostWait) {
+      SyncHostEventLocked();
+      return CooperativePollResult::kUseHostWait;
+    }
+    if (action.outcome ==
+        XEventCooperativeState::CooperativePollOutcome::kNotSignaled) {
+      return CooperativePollResult::kNotSignaled;
+    }
+    if (action.clear_guest_signal && guest_object()) {
+      memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+          ->header.signal_state = 0;
+    }
+    wake_next = action.wake_next_waiter;
+    result = CooperativePollResult::kAcquired;
+  }
+  if (wake_next) {
+    WakeCooperativeWaiters();
+  }
+  return result;
+}
+
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
   set_priority_increment(priority_increment);
   RecordSetter();
@@ -122,9 +212,21 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
     auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
     old_signal_state = kevent->header.signal_state;
     kevent->header.signal_state = 1;
-    host_signaled_ = true;
-    event_->Set();
-    if (manual_reset_) {
+    const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+    const auto action = coop_state_.OnSet(waiter_count);
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
+    if (action.signal_host_event) {
+      if (elide_host_event) {
+        coop_state_.host_event_synced = false;
+      } else {
+        event_->Set();
+        coop_state_.host_event_synced = true;
+      }
+    }
+    if (action.bump_pulse_epoch) {
       // Releases every waiter parked right now, even if the event is reset
       // before they run. Must follow signal_state under global_lock and precede
       // the wake below.
@@ -141,21 +243,41 @@ int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
   auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
   // KePulseEvent returns the pre-pulse signal state.
   int32_t old_signal_state;
-  // A parked cooperative waiter re-polls only after a host pulse has already
-  // reset the event, so every pulse would be lost. Deliver as a set the first
-  // waiter consumes, which for an auto-reset event with a waiter is exactly
-  // pulse semantics.
-  if (!manual_reset_ && waiters_.HasWaiters()) {
-    return Set(priority_increment, wait);
-  }
   {
+    // Check cooperative waiters inside global_critical_region_ to eliminate
+    // the TOCTOU window where an auto-reset pulse could drop its signal while
+    // a waiter is entering or leaving the cooperative wait queue.
     auto global_lock = global_critical_region_.Acquire();
     old_signal_state = kevent->header.signal_state;
-    event_->Pulse();
-    // Pulse leaves the event reset after releasing waiters.
-    kevent->header.signal_state = 0;
-    host_signaled_ = false;
-    if (manual_reset_) {
+    const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+    const auto action = coop_state_.OnPulse(waiter_count);
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
+    if (action.set_guest_signaled) {
+      kevent->header.signal_state = 1;
+      if (action.signal_host_event) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
+      }
+    } else {
+      if (action.pulse_host_event) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Pulse();
+          coop_state_.host_event_synced = true;
+        }
+      }
+      // Pulse leaves the event reset after releasing waiters.
+      kevent->header.signal_state = 0;
+    }
+    if (action.bump_pulse_epoch) {
       // Releases every waiter parked right now. Must follow signal_state under
       // global_lock and precede the wake below.
       pulse_epoch_.fetch_add(1);
@@ -170,19 +292,65 @@ int32_t XEvent::Reset() {
   // KeResetEvent returns the signal state from before.
   auto* kevent = memory()->TranslateVirtual<X_KEVENT*>(guest_object());
   const int32_t old_signal_state = kevent->header.signal_state;
-  kevent->header.signal_state = 0;
-  host_signaled_ = false;
-  event_->Reset();
+  const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+  const auto action = coop_state_.OnReset(waiter_count);
+  if (action.clear_guest_signal) {
+    kevent->header.signal_state = 0;
+  }
+  if (action.reset_host_event) {
+    if (XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire))) {
+      coop_state_.host_event_synced = false;
+    } else {
+      event_->Reset();
+      coop_state_.host_event_synced = true;
+    }
+  }
   return old_signal_state;
 }
 
 void XEvent::WaitCallback() {
   // Auto-reset events atomically clear on successful wait; manual stay set.
   if (!manual_reset_) {
-    auto global_lock = global_critical_region_.Acquire();
-    memory()->TranslateVirtual<X_KEVENT*>(guest_object())->header.signal_state =
-        0;
-    host_signaled_ = false;
+    bool wake_next = false;
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      XThread* self = XThread::GetCurrentFiberThread();
+      const bool caller_in_waiters =
+          self && self->cooperative_wait_object() == this;
+      const bool os_event_still_signaled =
+          event_ && event_->Query().state != 0;
+      const auto action = coop_state_.OnHostAutoResetConsumed(
+          waiters_.Count(), caller_in_waiters, os_event_still_signaled);
+      const bool elide_host_event =
+          XEventCooperativeState::ShouldElideHostEventSyscall(
+              GuestScheduler::enabled(),
+              host_waiter_count_.load(std::memory_order_acquire));
+      if (action.set_guest_signal) {
+        if (guest_object()) {
+          memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+              ->header.signal_state = 1;
+        }
+      } else if (action.clear_guest_signal) {
+        if (guest_object()) {
+          memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+              ->header.signal_state = 0;
+        }
+      }
+      if (action.resync_host_event_set) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else if (event_) {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
+      }
+      wake_next = action.wake_next_waiter;
+    }
+    if (wake_next) {
+      WakeCooperativeWaiters();
+    }
   }
 }
 
@@ -198,20 +366,43 @@ void XEvent::SyncFromGuest() {
       return;
     }
     const bool guest_signaled = kevent->header.signal_state ? true : false;
-    if (guest_signaled == host_signaled_) {
+    if (guest_signaled == coop_state_.host_signaled) {
       return;
     }
-    host_signaled_ = guest_signaled;
+    const bool elide_host_event =
+        XEventCooperativeState::ShouldElideHostEventSyscall(
+            GuestScheduler::enabled(),
+            host_waiter_count_.load(std::memory_order_acquire));
     if (guest_signaled) {
-      event_->Set();
-      if (manual_reset_) {
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnSet(waiter_count);
+      if (action.signal_host_event) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Set();
+          coop_state_.host_event_synced = true;
+        }
+      }
+      if (action.bump_pulse_epoch) {
         // Releases every parked cooperative waiter even if the event is reset
         // before it runs; mirrors Set()/Pulse() ordering under global_lock.
         pulse_epoch_.fetch_add(1);
       }
       wake_waiters = true;
     } else {
-      event_->Reset();
+      const size_t waiter_count = !manual_reset_ ? waiters_.Count() : 0;
+      const auto action = coop_state_.OnReset(waiter_count);
+      if (action.kept_for_waiter) {
+        kevent->header.signal_state = 1;
+      } else if (action.reset_host_event) {
+        if (elide_host_event) {
+          coop_state_.host_event_synced = false;
+        } else {
+          event_->Reset();
+          coop_state_.host_event_synced = true;
+        }
+      }
     }
   }
   if (wake_waiters) {
@@ -221,7 +412,35 @@ void XEvent::SyncFromGuest() {
 
 void XEvent::CooperativeWaitBegin(XThread* thread) { waiters_.Add(thread); }
 
-void XEvent::CooperativeWaitEnd(XThread* thread) { waiters_.Remove(thread); }
+void XEvent::CooperativeWaitEnd(XThread* thread) {
+  waiters_.Remove(thread);
+  if (manual_reset_) {
+    return;
+  }
+  bool wake_next = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    const auto action = coop_state_.OnCooperativeWaitEnd(waiters_.Count());
+    if (action.clear_guest_signal && guest_object()) {
+      memory()->TranslateVirtual<X_KEVENT*>(guest_object())
+          ->header.signal_state = 0;
+    }
+    if (action.reset_host_event) {
+      if (XEventCooperativeState::ShouldElideHostEventSyscall(
+              GuestScheduler::enabled(),
+              host_waiter_count_.load(std::memory_order_acquire))) {
+        coop_state_.host_event_synced = false;
+      } else if (event_) {
+        event_->Reset();
+        coop_state_.host_event_synced = true;
+      }
+    }
+    wake_next = action.wake_next_waiter;
+  }
+  if (wake_next) {
+    WakeCooperativeWaiters();
+  }
+}
 
 // An auto-reset set with a parked waiter belongs to the front of the queue.
 // NT wakes the first waiter directly, so a later poller must not steal it.
@@ -229,6 +448,15 @@ bool XEvent::CooperativeMayAcquire(XThread* thread) {
   return manual_reset_ || waiters_.MayAcquire(thread);
 }
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
+  auto global_lock = global_critical_region_.Acquire();
+  if (XEventCooperativeState::ShouldElideHostEventSyscall(
+          GuestScheduler::enabled(),
+          host_waiter_count_.load(std::memory_order_acquire))) {
+    *out_type = manual_reset_ ? 0u : 1u;
+    *out_state = coop_state_.host_signaled ? 1u : 0u;
+    return;
+  }
+  SyncHostEventLocked();
   auto [type, state] = event_->Query();
 
   *out_type = type;
@@ -243,20 +471,27 @@ bool XEvent::Save(ByteStream* stream) {
   }
 
   bool signaled = false;
-  if (event_) {
-    auto result =
-        xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-    if (result == xe::threading::WaitResult::kSuccess) {
-      signaled = true;
-    } else if (result == xe::threading::WaitResult::kTimeout) {
-      signaled = false;
-    } else {
-      assert_always();
-    }
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (!coop_state_.host_event_synced ||
+        coop_state_.pending_cooperative_wakes > 0) {
+      signaled = coop_state_.host_signaled ||
+                 coop_state_.pending_cooperative_wakes > 0;
+    } else if (event_) {
+      auto result = xe::threading::Wait(event_.get(), false,
+                                        std::chrono::milliseconds(0));
+      if (result == xe::threading::WaitResult::kSuccess) {
+        signaled = true;
+      } else if (result == xe::threading::WaitResult::kTimeout) {
+        signaled = false;
+      } else {
+        assert_always();
+      }
 
-    if (signaled) {
-      // Restore the event in-case it's an auto-reset.
-      event_->Set();
+      if (signaled) {
+        // Restore the event in-case it's an auto-reset.
+        event_->Set();
+      }
     }
   }
 
@@ -285,7 +520,7 @@ object_ref<XEvent> XEvent::Restore(KernelState* kernel_state,
   if (signaled) {
     evt->event_->Set();
   }
-  evt->host_signaled_ = signaled;
+  evt->coop_state_.ResetTo(evt->manual_reset_, signaled);
 
   return object_ref<XEvent>(evt);
 }

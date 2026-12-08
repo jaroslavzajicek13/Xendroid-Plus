@@ -4,6 +4,9 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,12 +51,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -62,6 +72,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -72,8 +83,87 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import xendroid.compose.R
+
+/**
+ * Subtle edge fade for horizontally scrolling strips (tabs, chips, breadcrumbs) whenever content
+ * extends past the viewport. Uses an offscreen compositing layer only while overflow exists.
+ */
+fun Modifier.horizontalScrollFade(state: ScrollState, edgeWidth: Dp = XdSize.scrollFade): Modifier =
+    this
+        .graphicsLayer {
+            compositingStrategy = if (state.canScrollBackward || state.canScrollForward) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .drawWithContent {
+            drawContent()
+            val rtl = layoutDirection == LayoutDirection.Rtl
+            val fadeLeft = if (rtl) state.canScrollForward else state.canScrollBackward
+            val fadeRight = if (rtl) state.canScrollBackward else state.canScrollForward
+            if (!fadeLeft && !fadeRight) return@drawWithContent
+            val edge = edgeWidth.toPx().coerceAtMost(size.width / 3f)
+            if (edge <= 0f) return@drawWithContent
+            if (fadeLeft) {
+                drawRect(
+                    brush = Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), startX = 0f, endX = edge),
+                    topLeft = Offset.Zero,
+                    size = Size(edge, size.height),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+            if (fadeRight) {
+                drawRect(
+                    brush = Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - edge, endX = size.width),
+                    topLeft = Offset(size.width - edge, 0f),
+                    size = Size(edge, size.height),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        }
+
+/**
+ * Subtle top/bottom fade for vertically scrolling rails and sidebars when items extend beyond the
+ * visible height, signalling scrollability without adding noisy scrollbars.
+ */
+fun Modifier.verticalScrollFade(state: ScrollState, edgeWidth: Dp = XdSize.scrollFade): Modifier =
+    this
+        .graphicsLayer {
+            compositingStrategy = if (state.canScrollBackward || state.canScrollForward) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .drawWithContent {
+            drawContent()
+            val fadeTop = state.canScrollBackward
+            val fadeBottom = state.canScrollForward
+            if (!fadeTop && !fadeBottom) return@drawWithContent
+            val edge = edgeWidth.toPx().coerceAtMost(size.height / 3f)
+            if (edge <= 0f) return@drawWithContent
+            if (fadeTop) {
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(Color.Transparent, Color.Black), startY = 0f, endY = edge),
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, edge),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+            if (fadeBottom) {
+                drawRect(
+                    brush = Brush.verticalGradient(listOf(Color.Black, Color.Transparent), startY = size.height - edge, endY = size.height),
+                    topLeft = Offset(0f, size.height - edge),
+                    size = Size(size.width, edge),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+        }
 
 /** A 2 dp ring in the accent while the element has key/controller focus (never on touch). */
 fun Modifier.focusRing(shape: Shape, color: Color? = null, width: Dp = 2.dp): Modifier = composed {
@@ -102,10 +192,10 @@ fun XdButton(
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val (bg, fg) = when (kind) {
-        XdButtonKind.PRIMARY -> c.acc to c.onAcc
+        XdButtonKind.PRIMARY -> (if (pressed) lerp(c.acc, Color.Black, 0.14f) else c.acc) to c.onAcc
         XdButtonKind.SECONDARY -> (if (pressed) c.s4 else c.s3) to c.fg
         XdButtonKind.GHOST -> (if (pressed) c.s2 else Color.Transparent) to c.fg
-        XdButtonKind.DANGER -> c.nothing.copy(alpha = 0.22f) to c.dangerText
+        XdButtonKind.DANGER -> c.nothing.copy(alpha = if (pressed) 0.34f else 0.22f) to c.dangerText
     }
     val height = when (size) {
         XdButtonSize.SM -> if (c.controller) 36.dp else 32.dp
@@ -124,7 +214,7 @@ fun XdButton(
             // An accent ring would vanish on the accent fill of a primary button.
             .focusRing(shape, color = if (kind == XdButtonKind.PRIMARY) c.fg else null)
             .defaultMinSize(minHeight = height)
-            .height(height)
+            .heightIn(min = height)
             // Apply alpha before background/clip so disabled buttons dim their fill too, and paint
             // the shaped background outside the clip+clickable coordinator (Android 16 HWUI).
             .alpha(if (enabled) 1f else 0.42f)
@@ -132,7 +222,7 @@ fun XdButton(
             .then(if (kind == XdButtonKind.GHOST) Modifier.border(1.dp, c.line2, shape) else Modifier)
             .clip(shape)
             .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = pad),
+            .padding(horizontal = pad, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(if (size == XdButtonSize.SM) 6.dp else 8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -167,7 +257,7 @@ fun XdIconButton(
             .alpha(if (enabled) 1f else 0.42f),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, null, Modifier.size(20.dp), tint = tint ?: if (on) Color(0xFFF3CF55) else c.fg2)
+        Icon(icon, null, Modifier.size(20.dp), tint = tint ?: if (on) c.favorite else c.fg2)
     }
 }
 
@@ -186,18 +276,18 @@ fun XdChip(
     Row(
         modifier
             .focusRing(shape)
-            .height(if (c.controller) 34.dp else 30.dp)
+            .heightIn(min = if (c.controller) 36.dp else 32.dp)
             .clip(shape)
             .background(if (selected) c.acc.copy(alpha = 0.2f).compositeOver(c.solid(c.s2)) else c.s2)
             .then(if (selected) Modifier.border(1.dp, c.acc.copy(alpha = 0.55f), shape) else Modifier)
             .clickable(role = Role.Tab, onClick = onClick)
             .semantics { this.selected = selected }
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) Icon(icon, null, Modifier.size(15.dp), tint = if (selected) c.acc else c.fg3)
-        Text(text, style = XdText.chip, color = if (selected) c.fg else c.fg2, maxLines = 1)
+        Text(text, style = XdText.chip, color = if (selected) c.fg else c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (count != null) Text(count.toString(), style = XdText.monoNum, color = if (selected) c.acc else c.fg3)
     }
 }
@@ -232,18 +322,18 @@ fun <T> XdSegmented(
             Box(
                 Modifier
                     .focusRing(shape)
-                    .height(if (compact) 26.dp else if (c.controller) 34.dp else 30.dp)
+                    .heightIn(min = if (compact) 28.dp else if (c.controller) 36.dp else 32.dp)
                     .clip(shape)
                     .background(if (on) (if (accent) c.acc else c.s4) else Color.Transparent)
                     .clickable(enabled = enabled, role = Role.RadioButton) { onSelect(value) }
                     .semantics { this.selected = on }
-                    .padding(horizontal = if (compact) 8.dp else 11.dp),
+                    .padding(horizontal = if (compact) 8.dp else 11.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         label, style = XdText.chip.copy(fontSize = if (compact) 12.sp else 12.5.sp),
-                        color = if (on) (if (accent) c.onAcc else c.fg) else c.fg2, maxLines = 1,
+                        color = if (on) (if (accent) c.onAcc else c.fg) else c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     counts?.getOrNull(i)?.let { n ->
                         Text(n.toString(), style = XdText.monoNum, maxLines = 1,
@@ -265,9 +355,12 @@ fun XdSwitch(
     contentDescription: String? = null,
 ) {
     val c = Xd.colors
-    val track by animateColorAsState(if (checked) c.acc else c.s4, label = "track")
-    val thumb by animateColorAsState(if (checked) c.onAcc else Color(0xFFCFD8D2), label = "thumb")
-    val x by animateDpAsState(if (checked) 21.dp else 3.dp, label = "x")
+    val reduced = rememberReducedMotion()
+    val colorSpec = if (reduced) snap<Color>() else tween(XdMotion.FAST_MS)
+    val dpSpec = if (reduced) snap<Dp>() else tween(XdMotion.FAST_MS)
+    val track by animateColorAsState(if (checked) c.acc else c.s4, animationSpec = colorSpec, label = "track")
+    val thumb by animateColorAsState(if (checked) c.onAcc else Color(0xFFCFD8D2), animationSpec = colorSpec, label = "thumb")
+    val x by animateDpAsState(if (checked) 21.dp else 3.dp, animationSpec = dpSpec, label = "x")
     val shape = RoundedCornerShape(50)
     Box(
         modifier
@@ -298,13 +391,14 @@ fun XdSearchField(
     val c = Xd.colors
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(12.dp)
+    val clearLabel = stringResource(R.string.xd_clear)
     Row(
         modifier
-            .height(height)
+            .heightIn(min = height)
             .clip(shape)
             .background(c.s2)
             .then(if (focused) Modifier.border(1.5.dp, c.acc, shape) else Modifier)
-            .padding(horizontal = 12.dp),
+            .padding(start = 12.dp, end = if (value.isNotEmpty()) 4.dp else 12.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -322,7 +416,17 @@ fun XdSearchField(
             )
         }
         if (value.isNotEmpty()) {
-            Icon(XdIcons.x, null, Modifier.size(16.dp).clip(CircleShape).clickable { onValueChange("") }, tint = c.fg3)
+            Box(
+                Modifier
+                    .size(32.dp)
+                    .focusRing(CircleShape)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button) { onValueChange("") }
+                    .semantics { contentDescription = clearLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(XdIcons.x, null, Modifier.size(16.dp), tint = c.fg2)
+            }
         }
     }
 }
@@ -345,15 +449,15 @@ fun XdTextInput(
     Box(
         modifier
             .widthIn(max = width)
-            .height(34.dp)
+            .heightIn(min = 36.dp)
             .clip(shape)
             .background(c.s3)
             .then(if (focused) Modifier.border(1.5.dp, c.acc, shape) else Modifier)
-            .padding(horizontal = 11.dp)
+            .padding(horizontal = 11.dp, vertical = 6.dp)
             .alpha(if (enabled) 1f else 0.4f),
         contentAlignment = Alignment.CenterStart,
     ) {
-        if (value.isEmpty()) Text(placeholder, style = style, color = c.fg3, maxLines = 1)
+        if (value.isEmpty()) Text(placeholder, style = style, color = c.fg3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         BasicTextField(
             value = value, onValueChange = onValueChange, singleLine = true, enabled = enabled,
             textStyle = style.copy(color = c.fg), cursorBrush = SolidColor(c.acc),
@@ -430,12 +534,12 @@ fun <T> XdSelect(
             Modifier
                 .focusRing(shape)
                 .widthIn(max = maxWidth)
-                .height(if (c.controller) 38.dp else 34.dp)
+                .heightIn(min = if (c.controller) 38.dp else 36.dp)
                 .clip(shape)
                 .background(c.s3)
                 .clickable(enabled = enabled, role = Role.DropdownList) { open = true }
                 .alpha(if (enabled) 1f else 0.4f)
-                .padding(start = 12.dp, end = 8.dp),
+                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -466,26 +570,44 @@ fun XdStepper(
     canPrevious: Boolean = true,
     canNext: Boolean = true,
     minLabelWidth: Dp = 64.dp,
+    maxLabelWidth: Dp = 152.dp,
 ) {
     val c = Xd.colors
+    val prevDesc = stringResource(R.string.xd_step_previous)
+    val nextDesc = stringResource(R.string.xd_step_next)
     Row(
         modifier.clip(RoundedCornerShape(10.dp)).background(c.s3).padding(2.dp).alpha(if (enabled) 1f else 0.4f),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        StepArrow(XdIcons.chevL, enabled && canPrevious, onPrevious)
-        Text(label, style = XdText.labelSm, color = c.fg, textAlign = TextAlign.Center, maxLines = 1,
-            modifier = Modifier.widthIn(min = minLabelWidth))
-        StepArrow(XdIcons.chevR, enabled && canNext, onNext)
+        StepArrow(XdIcons.chevL, prevDesc, enabled && canPrevious, onPrevious)
+        Text(
+            label,
+            style = XdText.labelSm.copy(fontFeatureSettings = "tnum"),
+            color = c.fg,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(min = minLabelWidth, max = maxLabelWidth).padding(horizontal = 4.dp),
+        )
+        StepArrow(XdIcons.chevR, nextDesc, enabled && canNext, onNext)
     }
 }
 
 @Composable
-private fun StepArrow(icon: ImageVector, enabled: Boolean, onClick: () -> Unit) {
+private fun StepArrow(icon: ImageVector, description: String, enabled: Boolean, onClick: () -> Unit) {
     val c = Xd.colors
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
     val shape = RoundedCornerShape(8.dp)
     Box(
-        Modifier.focusRing(shape).size(30.dp).clip(shape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier
+            .focusRing(shape)
+            .size(34.dp)
+            .clip(shape)
+            .background(if (pressed) c.s4 else Color.Transparent)
+            .clickable(interactionSource = source, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description }
             .alpha(if (enabled) 1f else 0.35f),
         contentAlignment = Alignment.Center,
     ) { Icon(icon, null, Modifier.size(16.dp), tint = c.fg2) }
@@ -522,8 +644,9 @@ fun XdSlider(
 /** A horizontally scrolling row of chips (the library filters). */
 @Composable
 fun XdChipRow(modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(0.dp), content: @Composable RowScope.() -> Unit) {
+    val scroll = rememberScrollState()
     Row(
-        modifier.horizontalScroll(rememberScrollState()).padding(contentPadding),
+        modifier.horizontalScrollFade(scroll).horizontalScroll(scroll).padding(contentPadding),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,

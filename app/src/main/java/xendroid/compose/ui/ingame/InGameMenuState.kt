@@ -226,10 +226,17 @@ data class InGameMenuState(
     }
 
     val selected: Int
-        get() = if (confirmingQuit) confirmationSelection else if (logPicker) logSelection else selections[page.ordinal]
+        get() = when {
+            confirmingQuit -> confirmationSelection.coerceIn(0, 1)
+            logPicker -> logSelection.coerceIn(0, logCount.coerceAtLeast(0) + 1)
+            else -> {
+                val maxIdx = (actions().size - 1).coerceAtLeast(0)
+                selections[page.ordinal].coerceIn(0, maxIdx)
+            }
+        }
 
     val count: Int
-        get() = if (confirmingQuit) 2 else if (logPicker) logCount + 2 else actions().size
+        get() = if (confirmingQuit) 2 else if (logPicker) (logCount.coerceAtLeast(0) + 2) else actions().size
 
     val action: InGameAction?
         get() = if (confirmingQuit || logPicker) null else actions().getOrNull(selected)
@@ -242,19 +249,28 @@ data class InGameMenuState(
     fun changePage(delta: Int): InGameMenuState {
         if (confirmingQuit || logPicker) return this
         val pages = InGamePage.entries
-        return copy(page = pages[(page.ordinal + delta + pages.size) % pages.size], chip = 0)
+        return copy(page = pages[Math.floorMod(page.ordinal + delta, pages.size)], chip = 0)
+    }
+
+    /** Switches directly to [target] unless a modal sub-view (quit confirm or log picker) is active. */
+    fun goToPage(target: InGamePage): InGameMenuState {
+        if (confirmingQuit || logPicker) return this
+        return copy(page = target, chip = 0)
     }
 
     fun select(index: Int): InGameMenuState {
         if (confirmingQuit) return copy(confirmationSelection = index.coerceIn(0, 1))
-        if (logPicker) return copy(logSelection = index.coerceIn(0, logCount + 1))
+        if (logPicker) return copy(logSelection = index.coerceIn(0, (logCount.coerceAtLeast(0) + 1)))
         val next = selections.toMutableList()
         next[page.ordinal] = index.coerceIn(0, (count - 1).coerceAtLeast(0))
         return copy(selections = next, chip = if (next[page.ordinal] == selected) chip else 0)
     }
 
-    fun move(delta: Int): InGameMenuState =
-        select((selected + delta % count + count) % count)
+    fun move(delta: Int): InGameMenuState {
+        val n = count
+        if (n <= 0) return this
+        return select(Math.floorMod(selected + delta, n))
+    }
 
     /** A [RowKind.MULTI] row: the controller's cursor to the chip beside ([size] chips in the row). */
     fun moveChip(delta: Int, size: Int): InGameMenuState =
@@ -263,6 +279,6 @@ data class InGameMenuState(
     fun askToQuit(): InGameMenuState = copy(confirmingQuit = true, confirmationSelection = 0)
 
     fun cancelQuit(): InGameMenuState = copy(confirmingQuit = false)
-    fun showLogs(count: Int): InGameMenuState = copy(logPicker = true, logCount = count, logSelection = 0)
+    fun showLogs(count: Int): InGameMenuState = copy(logPicker = true, logCount = count.coerceAtLeast(0), logSelection = 0)
     fun closeLogs(): InGameMenuState = copy(logPicker = false)
 }

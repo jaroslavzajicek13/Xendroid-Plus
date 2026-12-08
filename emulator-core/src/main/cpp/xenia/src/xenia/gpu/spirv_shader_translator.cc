@@ -1944,46 +1944,56 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(
 
   spv::Id const_int_8 = builder_->makeIntConstant(8);
 
-  // Push the count to the loop count stack - move XYZ to YZW and set X to the
-  // new iteration count (swizzling the way glslang does it for similar GLSL).
-  spv::Id loop_count_stack_old =
-      builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
   spv::Id loop_count_new =
       builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, loop_constant,
                             const_int_0_, const_int_8);
-  id_vector_temp_.clear();
-  id_vector_temp_.push_back(loop_count_new);
-  for (unsigned int i = 0; i < 3; ++i) {
-    id_vector_temp_.push_back(
-        builder_->createCompositeExtract(loop_count_stack_old, type_uint_, i));
-  }
-  builder_->createStore(
-      builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
-      var_main_loop_count_);
 
-  // Push aL - keep the same value as in the previous loop if repeating, or the
-  // new one otherwise.
-  spv::Id address_relative_stack_old =
-      builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
-  id_vector_temp_.clear();
-  if (instr.is_repeat) {
-    id_vector_temp_.emplace_back();
-  } else {
-    id_vector_temp_.push_back(builder_->createUnaryOp(
-        spv::OpBitcast, type_int_,
-        builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
-                              loop_constant, const_int_8, const_int_8)));
-  }
-  for (unsigned int i = 0; i < 3; ++i) {
-    id_vector_temp_.push_back(builder_->createCompositeExtract(
-        address_relative_stack_old, type_int_, i));
-  }
-  if (instr.is_repeat) {
-    id_vector_temp_[0] = id_vector_temp_[1];
-  }
-  builder_->createStore(
-      builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
-      var_main_loop_address_);
+  // Pushes the loop state. Called only once the loop is entered (count not
+  // zero), as the DXBC translator does: the skip label is past the loop end,
+  // the only place that pops, so a push before the skip left the zero count on
+  // top of the stack - an enclosing loop's end then decremented it to
+  // 0xFFFFFFFF and kept iterating (GPU hang / DEVICE_LOST), with the skipped
+  // loop's aL. Ported from dfdx047/Xenolith 25e19f1fb / TheCafeGuy/XDroid360
+  // 6e75cb2e2.
+  auto push_loop_state = [&]() {
+    // Push the count to the loop count stack - move XYZ to YZW and set X to the
+    // new iteration count (swizzling the way glslang does it for similar GLSL).
+    spv::Id loop_count_stack_old =
+        builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(loop_count_new);
+    for (unsigned int i = 0; i < 3; ++i) {
+      id_vector_temp_.push_back(builder_->createCompositeExtract(
+          loop_count_stack_old, type_uint_, i));
+    }
+    builder_->createStore(
+        builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
+        var_main_loop_count_);
+
+    // Push aL - keep the same value as in the previous loop if repeating, or the
+    // new one otherwise.
+    spv::Id address_relative_stack_old =
+        builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
+    id_vector_temp_.clear();
+    if (instr.is_repeat) {
+      id_vector_temp_.emplace_back();
+    } else {
+      id_vector_temp_.push_back(builder_->createUnaryOp(
+          spv::OpBitcast, type_int_,
+          builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                                loop_constant, const_int_8, const_int_8)));
+    }
+    for (unsigned int i = 0; i < 3; ++i) {
+      id_vector_temp_.push_back(builder_->createCompositeExtract(
+          address_relative_stack_old, type_int_, i));
+    }
+    if (instr.is_repeat) {
+      id_vector_temp_[0] = id_vector_temp_[1];
+    }
+    builder_->createStore(
+        builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
+        var_main_loop_address_);
+  };
 
   // Break (jump to the skip label) if the loop counter is 0 (since the
   // condition is checked in the end).
@@ -2013,6 +2023,9 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(
         var_main_forward_target_);
     builder_->createBranch(main_segment_merge_);
     builder_->setBuildPoint(&body_block);
+    // Entered (count not zero): push here, inside the segment that ran the
+    // loop start, before the segment closes (XDroid360 6e75cb2e2).
+    push_loop_state();
     CloseForwardSegment();
     // Enter the loop unless skipped (the target is then the skip address) or
     // a jump to a later label was taken earlier.
@@ -2049,6 +2062,8 @@ void SpirvShaderTranslator::ProcessLoopStartInstruction(
       builder_->getBuildPoint()->getId());
   builder_->createBranch(main_loop_continue_);
   builder_->setBuildPoint(&body_block);
+  // Entered (count not zero) - see push_loop_state (XDroid360 6e75cb2e2).
+  push_loop_state();
 }
 
 void SpirvShaderTranslator::ProcessLoopEndInstruction(
@@ -5007,56 +5022,62 @@ void SpirvShaderTranslator::StructuredLoopStart(
                            spv::NoPrecision);
   spv::Id const_int_8 = builder_->makeIntConstant(8);
 
-  // Push the count (same as the program counter switch path).
-  spv::Id loop_count_stack_old =
-      builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
   spv::Id loop_count_new =
       builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, loop_constant,
                             const_int_0_, const_int_8);
-  id_vector_temp_.clear();
-  id_vector_temp_.push_back(loop_count_new);
-  for (unsigned int i = 0; i < 3; ++i) {
-    id_vector_temp_.push_back(
-        builder_->createCompositeExtract(loop_count_stack_old, type_uint_, i));
+  spv::Id loop_count_zero = builder_->createBinOp(
+      spv::OpIEqual, type_bool_, loop_count_new, const_uint_0_);
+  SpirvBuilder::IfBuilder if_loop_count_zero(
+      loop_count_zero, spv::SelectionControlMaskNone, *builder_);
+  {
+    // A zero count skips the loop without pushing count/aL onto the stacks,
+    // matching ProcessLoopStartInstruction and DXBC (XDroid360 6e75cb2e2).
+    auto skip_reach_it = var_forward_reach_.find(instr.loop_skip_address);
+    if (skip_reach_it != var_forward_reach_.end()) {
+      builder_->createStore(builder_->makeBoolConstant(true),
+                            skip_reach_it->second);
+    }
+    builder_->createStore(builder_->makeBoolConstant(false),
+                          var_forward_active_);
   }
-  builder_->createStore(
-      builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
-      var_main_loop_count_);
+  if_loop_count_zero.makeBeginElse();
+  {
+    // Entered (count not zero): push the count and aL onto the loop stacks.
+    spv::Id loop_count_stack_old =
+        builder_->createLoad(var_main_loop_count_, spv::NoPrecision);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(loop_count_new);
+    for (unsigned int i = 0; i < 3; ++i) {
+      id_vector_temp_.push_back(builder_->createCompositeExtract(
+          loop_count_stack_old, type_uint_, i));
+    }
+    builder_->createStore(
+        builder_->createCompositeConstruct(type_uint4_, id_vector_temp_),
+        var_main_loop_count_);
 
-  // Push aL.
-  spv::Id address_relative_stack_old =
-      builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
-  id_vector_temp_.clear();
-  if (instr.is_repeat) {
-    id_vector_temp_.emplace_back();
-  } else {
-    id_vector_temp_.push_back(builder_->createUnaryOp(
-        spv::OpBitcast, type_int_,
-        builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
-                              loop_constant, const_int_8, const_int_8)));
+    spv::Id address_relative_stack_old =
+        builder_->createLoad(var_main_loop_address_, spv::NoPrecision);
+    id_vector_temp_.clear();
+    if (instr.is_repeat) {
+      id_vector_temp_.emplace_back();
+    } else {
+      id_vector_temp_.push_back(builder_->createUnaryOp(
+          spv::OpBitcast, type_int_,
+          builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_,
+                                loop_constant, const_int_8, const_int_8)));
+    }
+    for (unsigned int i = 0; i < 3; ++i) {
+      id_vector_temp_.push_back(builder_->createCompositeExtract(
+          address_relative_stack_old, type_int_, i));
+    }
+    if (instr.is_repeat) {
+      id_vector_temp_[0] = id_vector_temp_[1];
+    }
+    builder_->createStore(
+        builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
+        var_main_loop_address_);
   }
-  for (unsigned int i = 0; i < 3; ++i) {
-    id_vector_temp_.push_back(builder_->createCompositeExtract(
-        address_relative_stack_old, type_int_, i));
-  }
-  if (instr.is_repeat) {
-    id_vector_temp_[0] = id_vector_temp_[1];
-  }
-  builder_->createStore(
-      builder_->createCompositeConstruct(type_int4_, id_vector_temp_),
-      var_main_loop_address_);
-
-  // A zero count skips the loop, like a jump to the skip label (not popping,
-  // as with the program counter switch).
-  std::vector<std::pair<spv::Id, bool>> skip_stores;
-  auto skip_reach_it = var_forward_reach_.find(instr.loop_skip_address);
-  if (skip_reach_it != var_forward_reach_.end()) {
-    skip_stores.emplace_back(skip_reach_it->second, true);
-  }
-  skip_stores.emplace_back(var_forward_active_, false);
-  StoreBoolsIf(builder_->createBinOp(spv::OpIEqual, type_bool_,
-                                     loop_count_new, const_uint_0_),
-               skip_stores);
+  if_loop_count_zero.makeEndIf();
   CloseForwardSection();
 
   // The host loop. Its body is guarded, so it also runs (and leaves at once)

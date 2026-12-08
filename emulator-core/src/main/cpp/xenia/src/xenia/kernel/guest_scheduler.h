@@ -19,8 +19,11 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <unordered_set>
 #include <vector>
+
+#include "xenia/kernel/guest_scheduler_wave_c_logic.h"
 
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 #include "xenia/base/threading.h"
@@ -281,6 +284,24 @@ class InterruptibleIdleWaiter {
   bool signaled_ = false;
 };
 
+#include "xenia/kernel/guest_scheduler_wave_c_logic.h"
+
+// #187: Returns the target dispatch CPU for a fiber during migration or
+// wake/repoll. While host_cpu_pin_depth > 0, the fiber stays pinned on
+// current_cpu so its host TLS pointer (tpidr_el0) cannot change across a
+// blocking call.
+inline constexpr int SelectPinnedTargetCpu(uint32_t host_cpu_pin_depth,
+                                           int current_cpu,
+                                           int affinity_cpu) noexcept {
+  return (host_cpu_pin_depth > 0 && current_cpu >= 0) ? current_cpu
+                                                      : affinity_cpu;
+}
+
+inline constexpr bool ShouldDeferCpuMigration(
+    uint32_t host_cpu_pin_depth) noexcept {
+  return host_cpu_pin_depth > 0;
+}
+
 #if !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)
 
 // Cooperative, in-kernel scheduler for guest threads.
@@ -335,6 +356,12 @@ class GuestScheduler {
   // dispatch loop only does once the old CPU dequeues it.
   void MigrateForAffinity(XThread* thread);
 
+  // Pins/unpins a fiber to its current dispatch CPU across blocking/wait
+  // scopes (#187). On unpin to depth 0, schedules or performs pending migration
+  // if guest affinity moved while pinned.
+  void PushHostCpuPin(XThread* thread);
+  void PopHostCpuPin(XThread* thread);
+
   // Yields from a spin loop. On a fiber this hands the dispatch thread to the
   // next ready fiber, since a co-resident holder can only run if we yield.
   // Off the fiber path it yields (or briefly sleeps) the host thread.
@@ -382,7 +409,7 @@ class GuestScheduler {
 
   // True inside a call posted by PostHostCall, so on a shared I/O worker
   // rather than a guest thread.
-  static bool CurrentThreadIsBlockingCallWorker();
+  XE_NOINLINE static bool CurrentThreadIsBlockingCallWorker();
 
   // Dispatch thread index a guest CPU maps to, for co-residency checks.
   int DispatchCpuOf(uint8_t guest_cpu) const;
@@ -441,6 +468,13 @@ class GuestScheduler {
   // (Crysis 3's workers), and each round trip takes lock_ four times.
   bool YieldExecution();
 
+  // Fast-path check for NtYieldExecution_entry before constructing
+  // ScopedCheckpointYield or doing extra TLS lookups. Returns true iff nothing
+  // else is runnable on this dispatch CPU and no APC/preempt/sleep/pause needs
+  // the slow path, so the caller can return X_STATUS_NO_YIELD_PERFORMED.
+  bool TryFastNoYieldExecution(XThread* self,
+                               bool kernel_apc_deliverable) const;
+
   // Parks the running guest fiber on its CPU's blocked list and yields. Returns
   // once the dispatcher re-readies it so the wait can re-poll. A single-object
   // wait on an epoch-bumping type is re-readied only when the epoch moves past
@@ -478,8 +512,16 @@ class GuestScheduler {
   const GuestCpuTidRegistry& cpu_tid_registry() const {
     return cpu_tid_registry_;
   }
+  void SetAdpfTargetFps(uint32_t target_fps) {
+    adpf_target_fps_.store(target_fps, std::memory_order_relaxed);
+  }
+  uint32_t adpf_target_fps() const {
+    return adpf_target_fps_.load(std::memory_order_relaxed);
+  }
   void TickAdpfHint(bool enabled, uint64_t frame_duration_ns) {
-    adpf_session_.OnFrameTick(enabled, frame_duration_ns, cpu_tid_registry_);
+    adpf_session_.OnFrameTick(
+        enabled, frame_duration_ns, cpu_tid_registry_,
+        adpf_target_fps_.load(std::memory_order_relaxed));
   }
 
  private:
@@ -503,15 +545,20 @@ class GuestScheduler {
   // blocked fibers are intrusive FIFOs linked through
   // XThread::scheduler_links().ready_next (a thread is in at most one list).
   struct Cpu {
-    // Ready fibers by priority level, ready_summary flagging the non-empty
-    // levels so the highest ready priority is one bit scan away.
+    // Ready fibers by priority level, yield_fast.ready_summary flagging the
+    // non-empty levels so the highest ready priority is one bit scan away.
     XThread* ready_head[32] = {};
     XThread* ready_tail[32] = {};
-    // Atomic only so YieldCurrentThread's fast path can test it without
-    // taking lock_; every mutation still happens under the lock, so relaxed
-    // ordering is enough. A stale zero there costs one skipped yield, which
-    // the next call or the quantum watchdog picks up.
-    std::atomic<uint32_t> ready_summary{0};
+    // Packed lock-free view published to PPCContext::yield_fast_state while a
+    // fiber executes on this CPU so A64 JIT inline NtYieldExecution can test
+    // ready_summary and repoll_now without leaving JIT. Every mutation of
+    // ready_summary still happens under lock_.
+    struct alignas(8) YieldFastState {
+      std::atomic<uint32_t> ready_summary{0};
+      std::atomic<uint8_t> repoll_now{0};
+      uint8_t reserved[3] = {};
+    };
+    YieldFastState yield_fast;
     // The fiber currently running on this CPU, for the preemption check.
     XThread* current_thread = nullptr;
     // Set under lock_ by a voluntary yield, so the next DequeueReady prefers
@@ -535,9 +582,6 @@ class GuestScheduler {
     // Raw-tick end of the running fiber's slice, stamped by SwitchTo and
     // compared by the watchdog. Guarded by lock_.
     uint64_t quantum_deadline_tick = 0;
-    // Makes RunLoop re-poll blocked waiters now instead of on the backoff
-    // timer. Set by WakeAll, consumed lock-free by RunLoop.
-    std::atomic<bool> repoll_now{false};
     // True while RunLoop sleeps in a ready_event wait. Wakers skip the
     // SetEvent syscall otherwise, a busy dispatch thread re-checks its queues
     // anyway. RunLoop re-checks them after setting this, so a wake that only
@@ -616,15 +660,15 @@ class GuestScheduler {
   // Clears one priority bit of a CPU's ready summary. Callers hold lock_; the
   // atomic exists only for the lock-free test in YieldCurrentThread.
   static void ClearReadyLevel(Cpu& cpu, int level) {
-    cpu.ready_summary.store(
-        cpu.ready_summary.load(std::memory_order_relaxed) &
+    cpu.yield_fast.ready_summary.store(
+        cpu.yield_fast.ready_summary.load(std::memory_order_relaxed) &
             ~(uint32_t(1) << level),
         std::memory_order_relaxed);
   }
   // Out-of-line so the yield fast path stays a single relaxed bool load.
   void ReportGlobalLockHazard();
-  // Signals both ready_event and idle_waiter (if a Delay(0) fiber is parked
-  // inside IdleWaitOnFiber) on |cpu_index|.
+  // Signals idle_waiter (if a Delay(0) fiber is parked inside
+  // IdleWaitOnFiber) OR ready_event on |cpu_index|, never latching both.
   void WakeCpu(int cpu_index);
   // Counts and reports one starvation promotion on |cpu_index|.
   void NoteStarvation(int cpu_index, XThread* runner, XThread* victim,
@@ -653,6 +697,11 @@ class GuestScheduler {
   static constexpr uint32_t kNoProgressReportTicks = 2000;  // ~2 s
   WatchdogProgressState watchdog_progress_{};
   void ReportNoProgress();
+  // debug.xendroid.sched_dump (Android, dfdx047/Xenolith 0085d3b71): value
+  // last acted on.
+  uint64_t sched_dump_polled_ms_ = 0;
+  std::string sched_dump_value_;
+  bool sched_dump_seen_ = false;
   WatchdogTickInput SampleWatchdogInput() const;
   bool IsPausedOrInitialPrecompiling() const;
 
@@ -787,6 +836,7 @@ class GuestScheduler {
 
   GuestCpuTidRegistry cpu_tid_registry_;
   CpuPerformanceHintSession adpf_session_;
+  std::atomic<uint32_t> adpf_target_fps_{0};
 };
 
 #endif  // !defined(XENIA_KERNEL_GUEST_SCHEDULER_PURE_LOGIC_ONLY)

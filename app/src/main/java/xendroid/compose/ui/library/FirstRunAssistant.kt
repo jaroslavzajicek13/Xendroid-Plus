@@ -2,7 +2,9 @@ package xendroid.compose.ui.library
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,12 +19,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,6 +36,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -80,11 +86,14 @@ import xendroid.compose.ui.design.XdButtonSize
 import xendroid.compose.ui.design.XdCard
 import xendroid.compose.ui.design.XdDialogEdgeToEdge
 import xendroid.compose.ui.design.XdIcons
+import xendroid.compose.ui.design.XdLayout
 import xendroid.compose.ui.design.XdLogo
 import xendroid.compose.ui.design.XdNote
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.XdTextInput
 import xendroid.compose.ui.design.focusRing
+import xendroid.compose.ui.design.horizontalScrollFade
+import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.profile.ProfileAvatar
 import xendroid.compose.ui.settings.InputModeOption
 import xendroid.compose.ui.settings.SettingLevelOption
@@ -171,8 +180,10 @@ fun FirstRunAssistant(
                     }
                 }
             }
+            val railW = XdLayout.controllerSidebarWidthDp(maxWidth.value).coerceAtMost(260f).dp
             if (wide) Row(Modifier.fillMaxSize()) {
-                StepRail(step, onStep, Modifier.width(250.dp).fillMaxHeight())
+                StepRail(step, onStep, Modifier.width(railW).fillMaxHeight())
+                VerticalDivider(thickness = 1.dp, color = c.line)
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     body(Modifier.weight(1f).fillMaxWidth())
                     footer()
@@ -199,7 +210,8 @@ private fun stepTitle(step: FirstRunStep): String = stringResource(when (step) {
 @Composable
 private fun StepRail(current: FirstRunStep, onStep: (FirstRunStep) -> Unit, modifier: Modifier) {
     val c = Xd.colors
-    Column(modifier.background(c.s1).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 22.dp),
+    val railScroll = rememberScrollState()
+    Column(modifier.background(c.s1).verticalScrollFade(railScroll).verticalScroll(railScroll).padding(horizontal = 18.dp, vertical = 22.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         XdLogo(40.dp)
         Text(stringResource(R.string.app_name), style = XdText.h2, color = c.fg, modifier = Modifier.padding(top = 12.dp))
@@ -208,16 +220,26 @@ private fun StepRail(current: FirstRunStep, onStep: (FirstRunStep) -> Unit, modi
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StepItem(s: FirstRunStep, current: FirstRunStep, onStep: (FirstRunStep) -> Unit, compact: Boolean = false) {
     val c = Xd.colors
     val done = s.ordinal < current.ordinal
     val on = s == current
     val shape = RoundedCornerShape(10.dp)
+    val inView = remember { BringIntoViewRequester() }
+    LaunchedEffect(on) { if (on) { withFrameNanos { }; inView.bringIntoView() } }
     Row(
-        Modifier.then(if (compact) Modifier else Modifier.fillMaxWidth()).focusRing(shape).clip(shape)
-            .background(if (on) c.s3 else Color.Transparent)
-            .clickable(role = Role.Tab) { onStep(s) }.semantics { selected = on }
+        Modifier
+            .bringIntoViewRequester(inView)
+            .then(if (compact) Modifier else Modifier.fillMaxWidth())
+            .heightIn(min = 42.dp)
+            .focusRing(shape)
+            .clip(shape)
+            .background(if (on) c.acc.copy(alpha = 0.14f) else Color.Transparent)
+            .then(if (on) Modifier.border(1.dp, c.acc.copy(alpha = 0.42f), shape) else Modifier)
+            .clickable(role = Role.Tab) { onStep(s) }
+            .semantics { selected = on }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -225,7 +247,7 @@ private fun StepItem(s: FirstRunStep, current: FirstRunStep, onStep: (FirstRunSt
             if (done) Icon(XdIcons.check, null, Modifier.size(14.dp), tint = c.onAcc)
             else Text("${s.ordinal + 1}", style = XdText.monoNum, color = if (on) c.onAcc else c.fg2)
         }
-        Text(stepTitle(s), style = XdText.labelSm, color = if (on) c.fg else c.fg2, maxLines = 1)
+        Text(stepTitle(s), style = XdText.labelSm, color = if (on) c.fg else c.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -233,14 +255,17 @@ private fun StepItem(s: FirstRunStep, current: FirstRunStep, onStep: (FirstRunSt
 @Composable
 private fun StepStrip(current: FirstRunStep, onStep: (FirstRunStep) -> Unit) {
     val c = Xd.colors
+    val stripScroll = rememberScrollState()
     Column(Modifier.fillMaxWidth().background(c.s1)) {
         Row(Modifier.padding(start = 20.dp, top = 16.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             XdLogo(28.dp)
             Text(stringResource(R.string.app_name), style = XdText.label, color = c.fg)
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScrollFade(stripScroll).horizontalScroll(stripScroll).padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             FirstRunStep.entries.forEach { s -> StepItem(s, current, onStep, compact = true) }
         }
         HorizontalDivider(thickness = 1.dp, color = c.line)
@@ -287,15 +312,35 @@ private fun GamesStep(folderReady: Boolean, folders: List<String>, gamesFound: I
         return
     }
     XdCard(Modifier.fillMaxWidth()) {
-        folders.forEach { folder ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(XdIcons.folder, null, Modifier.size(20.dp), tint = c.fg3)
-                Text(displayPath(folder), style = XdText.label, color = c.fg, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (onChangeFolder != null) {
-                    XdButton(stringResource(R.string.xd_fd_change), { onChangeFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
-                }
-                if (onRemoveFolder != null) {
-                    XdButton(stringResource(R.string.common_remove), { onRemoveFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val narrow = maxWidth < 420.dp
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                folders.forEach { folder ->
+                    if (narrow) {
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Icon(XdIcons.folder, null, Modifier.size(20.dp), tint = c.fg3)
+                                Text(displayPath(folder), style = XdText.label, color = c.fg, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            }
+                            if (onChangeFolder != null || onRemoveFolder != null) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (onChangeFolder != null) XdButton(stringResource(R.string.xd_fd_change), { onChangeFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
+                                    if (onRemoveFolder != null) XdButton(stringResource(R.string.common_remove), { onRemoveFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
+                                }
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(XdIcons.folder, null, Modifier.size(20.dp), tint = c.fg3)
+                            Text(displayPath(folder), style = XdText.label, color = c.fg, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            if (onChangeFolder != null) {
+                                XdButton(stringResource(R.string.xd_fd_change), { onChangeFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
+                            }
+                            if (onRemoveFolder != null) {
+                                XdButton(stringResource(R.string.common_remove), { onRemoveFolder(folder) }, kind = XdButtonKind.GHOST, size = XdButtonSize.SM)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -312,9 +357,12 @@ private fun GamesStep(folderReady: Boolean, folders: List<String>, gamesFound: I
             }
             XdButton(stringResource(R.string.xd_fr_add_folder), onChooseFolder, kind = XdButtonKind.GHOST, size = XdButtonSize.SM, icon = XdIcons.plus)
         }
-        if (covers.isNotEmpty() && !scanning) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            covers.take(10).forEach { art ->
-                AsyncImage(art, null, Modifier.width(54.dp).aspectRatio(0.75f).clip(RoundedCornerShape(7.dp)), contentScale = ContentScale.Crop)
+        if (covers.isNotEmpty() && !scanning) {
+            val coverScroll = rememberScrollState()
+            Row(Modifier.horizontalScrollFade(coverScroll).horizontalScroll(coverScroll), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                covers.take(10).forEach { art ->
+                    AsyncImage(art, null, Modifier.width(54.dp).aspectRatio(0.75f).clip(RoundedCornerShape(7.dp)), contentScale = ContentScale.Crop)
+                }
             }
         }
     }

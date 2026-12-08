@@ -1,0 +1,19 @@
+title_name = "Minecraft: Story Mode - Season Two"
+title_id = "584114C6" # TT-2246
+hash = "AECA7CA5C3F5023A" # default.xex in the game package (launched by 443607DF's disc default.xex)
+
+[[patch]]
+    name = "Fix 768x1 LUT texture fill overrun"
+    desc = "8225CB50 creates a 768x1 LINEAR A8R8G8B8 texture (0xC00 bytes) but fills it through XGAddress2DTiledOffset (82255E68), whose offsets span ~96 KB. The writes run over the physical pages allocated before it, which in Xenia hold a D3D command buffer (IB at 1FC93000 fails to execute every frame). Fill linearly instead: the index is already in r3 before each call."
+    author = "Xenolith"
+    is_enabled = true
+
+    [[patch.be32]]
+        address = 0x8225d920 # bl 0x82255E68 -> nop (texel x-2)
+        value = 0x60000000
+    [[patch.be32]]
+        address = 0x8225d948 # bl 0x82255E68 -> nop (texel x-1)
+        value = 0x60000000
+    [[patch.be32]]
+        address = 0x8225d970 # bl 0x82255E68 -> nop (texel x)
+        value = 0x60000000

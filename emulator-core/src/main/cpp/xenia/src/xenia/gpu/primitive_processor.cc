@@ -12,6 +12,9 @@
 #include <cstring>
 
 #include "xenia/base/assert.h"
+#if XE_ARCH_ARM64
+#include "xenia/base/arm64_simd.h"
+#endif
 #include "xenia/base/byte_order.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -628,14 +631,33 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
           }
           break;
         case xenos::PrimitiveType::kLineLoop:
-          // Plus 1 element (if there's anything to draw) in the strip, still
-          // auto-indexed, but the added excess index should be treated as 0 by
-          // the vertex shaders.
+          // Plus 1 element (if there's anything to draw) in the strip, which
+          // must be vertex 0. The DXBC translator maps the excess index to 0
+          // (line_loop_closing_index), but the SPIR-V one never did, so on
+          // Vulkan the closing segment went to vertex N, past the loop. Draw
+          // the strip through a converted index buffer ending in 0 instead,
+          // which is correct with either translator (auto-indexed counts fit
+          // 16 bits, and primitive reset is off here). Ported from
+          // dfdx047/Xenolith 25e19f1fb / TheCafeGuy/XDroid360 6e75cb2e2.
           assert_true(host_primitive_type == xenos::PrimitiveType::kLineStrip);
           cacheable.host_draw_vertex_count =
               GetLineLoopStripIndexCount(cacheable.host_draw_vertex_count);
           if (cacheable.host_draw_vertex_count) {
             line_loop_closing_index = cacheable.host_draw_vertex_count - 1;
+            cacheable.index_buffer_type =
+                ProcessedIndexBufferType::kHostConverted;
+            auto host_indices = reinterpret_cast<uint16_t*>(
+                RequestHostConvertedIndexBufferForCurrentFrame(
+                    xenos::IndexFormat::kInt16,
+                    cacheable.host_draw_vertex_count, false, 0,
+                    cacheable.host_index_buffer_handle));
+            if (!host_indices) {
+              return false;
+            }
+            for (uint32_t i = 0; i < line_loop_closing_index; ++i) {
+              host_indices[i] = uint16_t(i);
+            }
+            host_indices[line_loop_closing_index] = 0;
           }
           break;
         case xenos::PrimitiveType::kQuadList:
@@ -1138,6 +1160,10 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
 
 bool PrimitiveProcessor::IsResetUsed(const uint16_t* source, uint32_t count,
                                      uint16_t reset_index_guest_endian) {
+#if XE_ARCH_ARM64
+  // 64 bytes per test (dfdx047/Xenolith e4e7bf341).
+  return xe::arm64::AnyEqualU16(source, count, reset_index_guest_endian);
+#else
 #if XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE
   while (count && (reinterpret_cast<uintptr_t>(source) &
                    (XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE - 1))) {
@@ -1158,12 +1184,6 @@ bool PrimitiveProcessor::IsResetUsed(const uint16_t* source, uint32_t count,
               _mm_cmpeq_epi16(source_simd, reset_index_guest_endian_simd))) {
         return true;
       }
-#elif XE_ARCH_ARM64
-      uint64x1_t is_any = vreinterpret_u64_u32(vqmovn_u64(vreinterpretq_u64_u16(
-          vceqq_u16(source_simd, reset_index_guest_endian_simd))));
-      if (*reinterpret_cast<const uint64_t*>(&is_any)) {
-        return true;
-      }
 #else
 #error SIMD 16-bit IsResetUsed not implemented.
 #endif  // XE_ARCH
@@ -1176,6 +1196,7 @@ bool PrimitiveProcessor::IsResetUsed(const uint16_t* source, uint32_t count,
     }
   }
   return false;
+#endif  // XE_ARCH_ARM64
 }
 
 void PrimitiveProcessor::Get16BitResetIndexUsage(
@@ -1268,6 +1289,11 @@ bool PrimitiveProcessor::IsResetUsed(const uint32_t* source, uint32_t count,
                                      uint32_t low_bits_mask_guest_endian) {
   // The Xbox 360's GPU only uses the low 24 bits of the index - masking before
   // comparing.
+#if XE_ARCH_ARM64
+  // 64 bytes per test (dfdx047/Xenolith e4e7bf341).
+  return xe::arm64::AnyEqualMaskedU32(source, count, reset_index_guest_endian,
+                                      low_bits_mask_guest_endian);
+#else
 #if XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE
   while (count && (reinterpret_cast<uintptr_t>(source) &
                    (XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE - 1))) {
@@ -1292,13 +1318,6 @@ bool PrimitiveProcessor::IsResetUsed(const uint32_t* source, uint32_t count,
               _mm_cmpeq_epi32(source_simd, reset_index_guest_endian_simd))) {
         return true;
       }
-#elif XE_ARCH_ARM64
-      source_simd = vandq_u32(source_simd, low_bits_mask_guest_endian_simd);
-      uint64x1_t is_any = vreinterpret_u64_u32(vqmovn_u64(vreinterpretq_u64_u32(
-          vceqq_u32(source_simd, reset_index_guest_endian_simd))));
-      if (*reinterpret_cast<const uint64_t*>(&is_any)) {
-        return true;
-      }
 #else
 #error SIMD 32-bit IsResetUsed not implemented.
 #endif  // XE_ARCH
@@ -1312,6 +1331,7 @@ bool PrimitiveProcessor::IsResetUsed(const uint32_t* source, uint32_t count,
     }
   }
   return false;
+#endif  // XE_ARCH_ARM64
 }
 
 void PrimitiveProcessor::ReplaceResetIndex16To16(
@@ -1488,12 +1508,18 @@ uint32_t PrimitiveProcessor::GetMultiPrimitiveHostIndexCountAndRanges(
   uint32_t guest_index_offset = 0;
   for (;;) {
     uint32_t guest_primitive_offset = guest_index_offset;
+#if XE_ARCH_ARM64
+    guest_index_offset += uint32_t(xe::arm64::FindFirstEqualU16(
+        source + guest_index_offset, source_index_count - guest_index_offset,
+        reset_index_guest_endian));
+#else
     while (guest_index_offset < source_index_count) {
       if (source[guest_index_offset] == reset_index_guest_endian) {
         break;
       }
       ++guest_index_offset;
     }
+#endif  // XE_ARCH_ARM64
     // Reset encountered or end of the index buffer - add the range.
     uint32_t guest_primitive_index_count =
         guest_index_offset - guest_primitive_offset;
@@ -1866,6 +1892,9 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
 void PrimitiveProcessor::ByteSwap16Indices(uint16_t* dest,
                                            const uint16_t* source,
                                            uint32_t count) {
+#if XE_ARCH_ARM64
+  xe::arm64::CopyAndSwap<2>(dest, source, count);
+#else
 #if XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE
   while (count && (reinterpret_cast<uintptr_t>(source) &
                    (XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE - 1))) {
@@ -1883,8 +1912,6 @@ void PrimitiveProcessor::ByteSwap16Indices(uint16_t* dest,
       source += kSimdVectorU16Elements;
 #if XE_ARCH_AMD64
       vec = _mm_shuffle_epi8(vec, swap_mask);
-#elif XE_ARCH_ARM64
-      vec = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(vec)));
 #endif
       StoreUnalignedVectorU16(dest, vec);
       dest += kSimdVectorU16Elements;
@@ -1894,6 +1921,7 @@ void PrimitiveProcessor::ByteSwap16Indices(uint16_t* dest,
   while (count--) {
     *(dest++) = xe::byte_swap(*(source++));
   }
+#endif  // XE_ARCH_ARM64
 }
 
 bool PrimitiveProcessor::TryPreswap16BitIndices(uint32_t guest_index_base,

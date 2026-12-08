@@ -1,0 +1,176 @@
+# lfs/lfd/stfs/stfd keep every bit, signaling NaNs and denormals included,
+# whichever register bank does the byte swap. Also guest addresses whose
+# register has stale upper bits.
+
+test_fpls_lfs_snan:
+  #_ MEMORY_IN 10001000 7F800001
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0x7FF0000020000000
+
+test_fpls_lfs_qnan_payload:
+  #_ MEMORY_IN 10001000 FFC00001
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0xFFF8000020000000
+
+test_fpls_lfs_normal:
+  #_ MEMORY_IN 10001000 C0400000
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0xC008000000000000
+
+test_fpls_lfs_denormal:
+  #_ MEMORY_IN 10001000 00000001
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0x36A0000000000000
+
+test_fpls_lfs_denormal_after_vmx:
+  #_ MEMORY_IN 10001000 80000001
+  #_ REGISTER_IN r4 0x10001000
+  vaddfp v3, v1, v2
+  lfs f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0xB6A0000000000000
+
+test_fpls_lfsx:
+  #_ MEMORY_IN 10001010 3F800000
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0x10
+  lfsx f3, r4, r5
+  blr
+  #_ REGISTER_OUT f3 0x3FF0000000000000
+
+test_fpls_lfs_then_fadd:
+  #_ MEMORY_IN 10001000 3FC00000
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  fadd f4, f3, f3
+  blr
+  #_ REGISTER_OUT f3 0x3FF8000000000000
+  #_ REGISTER_OUT f4 0x4008000000000000
+
+test_fpls_lfd_snan:
+  #_ MEMORY_IN 10001000 7FF0000000000001
+  #_ REGISTER_IN r4 0x10001000
+  lfd f3, 0(r4)
+  blr
+  #_ REGISTER_OUT f3 0x7FF0000000000001
+
+test_fpls_lfd_normal:
+  #_ MEMORY_IN 10001008 400921FB54442D18
+  #_ REGISTER_IN r4 0x10001000
+  lfd f3, 8(r4)
+  blr
+  #_ REGISTER_OUT f3 0x400921FB54442D18
+
+test_fpls_lfdx:
+  #_ MEMORY_IN 10001018 8000000000000001
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0x18
+  lfdx f3, r4, r5
+  blr
+  #_ REGISTER_OUT f3 0x8000000000000001
+
+test_fpls_stfs_snan:
+  #_ MEMORY_IN 10001000 00000000
+  #_ REGISTER_IN f3 0x7FF0000020000000
+  #_ REGISTER_IN r4 0x10001000
+  stfs f3, 0(r4)
+  blr
+  #_ MEMORY_OUT 10001000 7F800001
+
+test_fpls_stfs_normal:
+  #_ MEMORY_IN 10001000 00000000
+  #_ REGISTER_IN f3 0xC008000000000000
+  #_ REGISTER_IN r4 0x10001000
+  stfs f3, 0(r4)
+  blr
+  #_ MEMORY_OUT 10001000 C0400000
+
+test_fpls_stfs_denormal:
+  #_ MEMORY_IN 10001000 00000000
+  #_ REGISTER_IN f3 0x36A0000000000000
+  #_ REGISTER_IN r4 0x10001000
+  stfs f3, 0(r4)
+  blr
+  #_ MEMORY_OUT 10001000 00000001
+
+test_fpls_stfs_denormal_after_vmx:
+  #_ MEMORY_IN 10001000 00000000
+  #_ REGISTER_IN f3 0xB6A0000000000000
+  #_ REGISTER_IN r4 0x10001000
+  vaddfp v3, v1, v2
+  stfs f3, 0(r4)
+  blr
+  #_ MEMORY_OUT 10001000 80000001
+
+test_fpls_stfsx:
+  #_ MEMORY_IN 10001010 00000000
+  #_ REGISTER_IN f3 0x3FF0000000000000
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0x10
+  stfsx f3, r4, r5
+  blr
+  #_ MEMORY_OUT 10001010 3F800000
+
+test_fpls_stfd_snan:
+  #_ MEMORY_IN 10001000 0000000000000000
+  #_ REGISTER_IN f3 0x7FF0000000000001
+  #_ REGISTER_IN r4 0x10001000
+  stfd f3, 0(r4)
+  blr
+  #_ MEMORY_OUT 10001000 7FF0000000000001
+
+test_fpls_stfdx:
+  #_ MEMORY_IN 10001018 0000000000000000
+  #_ REGISTER_IN f3 0x400921FB54442D18
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0x18
+  stfdx f3, r4, r5
+  blr
+  #_ MEMORY_OUT 10001018 400921FB54442D18
+
+test_fpls_lfs_stfs_roundtrip:
+  #_ MEMORY_IN 10001000 7F800001 00000000
+  #_ REGISTER_IN r4 0x10001000
+  lfs f3, 0(r4)
+  stfs f3, 4(r4)
+  blr
+  #_ REGISTER_OUT f3 0x7FF0000020000000
+  #_ MEMORY_OUT 10001004 7F800001
+
+test_fpls_lfd_stfd_roundtrip:
+  #_ MEMORY_IN 10001000 FFF0000000000001 0000000000000000
+  #_ REGISTER_IN r4 0x10001000
+  lfd f3, 0(r4)
+  stfd f3, 8(r4)
+  blr
+  #_ MEMORY_OUT 10001008 FFF0000000000001
+
+test_fpls_stale_upper_bits:
+  #_ MEMORY_IN 10001000 11223344 00000000 00000000
+  #_ REGISTER_IN r4 0xFFFFFFFF10001000
+  #_ REGISTER_IN r6 0xA5A5A5A5
+  lwzx r5, 0, r4
+  stwx r6, 0, r4
+  lbzx r7, 0, r4
+  blr
+  #_ REGISTER_OUT r5 0x0000000011223344
+  #_ REGISTER_OUT r7 0x00000000000000A5
+  #_ MEMORY_OUT 10001000 A5A5A5A5
+
+test_fpls_stale_upper_bits_fp:
+  #_ MEMORY_IN 10001000 3F800000 00000000
+  #_ REGISTER_IN r5 0x8000000010001000
+  lfsx f3, 0, r5
+  stfsx f3, 0, r5
+  lfdx f4, 0, r5
+  blr
+  #_ REGISTER_OUT f3 0x3FF0000000000000
+  #_ REGISTER_OUT f4 0x3F80000000000000

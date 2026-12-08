@@ -273,6 +273,36 @@ void test_cache_partitions_and_utility_drive_remount(
   expect(vfs.ResolvePath("cache:\\shader_table.bin") == nullptr,
          "formatting Cache0 emptied title cache: folder");
 
+  // Guard D7: atomic SaveCacheHeader must not leave a stray .tmp sidecar.
+  auto tmp_header_path = header_path;
+  tmp_header_path += ".tmp";
+  expect(std::filesystem::exists(header_path) &&
+             !std::filesystem::exists(tmp_header_path),
+         "atomic SaveCacheHeader wrote header cleanly with no leftover .tmp");
+
+  // Guard D5 / A5: XMountUtilityDrive opens the raw cache partition as its
+  // volume root (FILE_DIRECTORY_FILE on a file) to verify the formatted
+  // cluster size (a mismatch forces a reformat on every mount).
+  File* volume = nullptr;
+  action = FileAction::kDoesNotExist;
+  expect(vfs.OpenFile(nullptr, "\\Device\\Harddisk0\\Cache0\\",
+                      FileDisposition::kOpen, FileAccess::kFileReadData, true,
+                      false, &volume, &action) == X_STATUS_SUCCESS &&
+             volume->entry() == cache0_part &&
+             volume->entry()->sectors_per_allocation_unit() == 8,
+         "open the formatted Cache0 as a directory, reporting its cluster size");
+  volume->Destroy();
+
+  // Guard D5: opening an actual directory with is_non_directory=true must
+  // still be rejected with X_STATUS_FILE_IS_A_DIRECTORY.
+  File* dir_as_file = nullptr;
+  action = FileAction::kDoesNotExist;
+  expect(vfs.OpenFile(nullptr, "\\CACHE", FileDisposition::kOpen,
+                      FileAccess::kFileReadData, false, true, &dir_as_file,
+                      &action) == X_STATUS_FILE_IS_A_DIRECTORY &&
+             dir_as_file == nullptr,
+         "opening a directory with is_non_directory still returns FILE_IS_A_DIRECTORY");
+
   // Reload header into a fresh NullDevice (simulating RelaunchTitle / next
   // boot) and verify both Partition0 table and Cache0 cluster size persist.
   auto next_raw =
@@ -294,6 +324,123 @@ void test_cache_partitions_and_utility_drive_remount(
   next_p0->Destroy();
 }
 
+void test_host_path_invalid_and_prelinked_cache_relink(
+    const std::filesystem::path& scratch) {
+  using namespace xe;
+  using namespace xe::vfs;
+
+  // #195 (2A): HostPathDevice::Initialize() on an invalid/uncreatable path
+  // must return false cleanly without throwing std::filesystem::filesystem_error.
+  const auto blocking_file = scratch / "not_a_directory_marker";
+  {
+    FILE* f = std::fopen(blocking_file.string().c_str(), "wb");
+    expect(f != nullptr, "create regular-file marker");
+    if (f) {
+      std::fputc('x', f);
+      std::fclose(f);
+    }
+  }
+  bool threw = false;
+  bool init_ok = true;
+  try {
+    auto invalid_dev = std::make_unique<HostPathDevice>(
+        "\\MU", blocking_file / "mu_child", false);
+    init_ok = invalid_dev->Initialize();
+  } catch (...) {
+    threw = true;
+  }
+  expect(!threw && !init_ok,
+         "HostPathDevice::Initialize() on invalid child path returns false "
+         "without throwing");
+
+  bool file_as_dir_ok = true;
+  try {
+    auto file_dev =
+        std::make_unique<HostPathDevice>("\\DEVKIT", blocking_file, false);
+    file_as_dir_ok = file_dev->Initialize();
+  } catch (...) {
+    threw = true;
+  }
+  expect(!threw && !file_as_dir_ok,
+         "HostPathDevice::Initialize() on regular file returns false without "
+         "throwing");
+
+  // #195 (2C): Pre-linked cache: -> \Device\cache0 works immediately without
+  // XMountUtilityDrive, and allows clean relink to \Device\cache0 / \Device\cache1.
+  const auto cache_dir = scratch / "prelinked_cache";
+  VirtualFileSystem vfs;
+  auto cache_dev = std::make_unique<HostPathDevice>("\\CACHE", cache_dir, false);
+  expect(cache_dev->Initialize(), "initialize prelinked \\CACHE device");
+  expect(vfs.RegisterDevice(std::move(cache_dev)), "register prelinked \\CACHE");
+  expect(vfs.RegisterSymbolicLink("\\Device\\cache0", "\\CACHE"),
+         "link \\Device\\cache0 -> \\CACHE");
+  expect(vfs.RegisterSymbolicLink("\\Device\\cache1", "\\CACHE"),
+         "link \\Device\\cache1 -> \\CACHE");
+  expect(vfs.RegisterSymbolicLink("cache:", "\\Device\\cache0"),
+         "pre-link cache: -> \\Device\\cache0");
+
+  // Direct open on pre-linked cache: succeeds before any guest remount.
+  FileAction action = FileAction::kDoesNotExist;
+  File* pre_file = nullptr;
+  expect(vfs.OpenFile(nullptr, "cache:\\replay_0.bin",
+                      FileDisposition::kCreate, FileAccess::kFileWriteData,
+                      false, false, &pre_file, &action) == X_STATUS_SUCCESS,
+         "create file directly on pre-linked cache:");
+  const std::vector<uint8_t> replay_bytes = {'F', 'N', 'C', '4'};
+  size_t io_bytes = 0;
+  expect(pre_file->WriteSync(replay_bytes, 0, &io_bytes) == X_STATUS_SUCCESS,
+         "write file on pre-linked cache:");
+  pre_file->Destroy();
+
+  // Simulate ObCreateSymbolicLink_entry cache: replacement logic.
+  auto create_or_relink_cache_symlink = [&](const std::string_view path,
+                                            const std::string_view raw_target) {
+    std::string target(raw_target);
+    if (xe::utf8::equal_case(target, "\\Device\\Harddisk0\\Cache0")) {
+      target = "\\Device\\cache0";
+    } else if (xe::utf8::equal_case(target, "\\Device\\Harddisk0\\Cache1")) {
+      target = "\\Device\\cache1";
+    }
+    auto is_cache_target = [](const std::string_view t) {
+      return xe::utf8::equal_case(t, "\\Device\\cache0") ||
+             xe::utf8::equal_case(t, "\\Device\\cache1") ||
+             xe::utf8::equal_case(t, "\\CACHE");
+    };
+    std::string existing;
+    if (vfs.FindSymbolicLink(path, existing)) {
+      if (xe::utf8::equal_case(path, "cache:") && is_cache_target(existing) &&
+          is_cache_target(target)) {
+        if (!xe::utf8::equal_case(existing, target)) {
+          if (!vfs.UnregisterSymbolicLink(path) ||
+              !vfs.RegisterSymbolicLink(path, target)) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return true;
+    }
+    return vfs.RegisterSymbolicLink(path, target);
+  };
+
+  expect(create_or_relink_cache_symlink("cache:", "\\Device\\Harddisk0\\Cache0"),
+         "ObCreateSymbolicLink cache: -> Cache0 succeeds when pre-linked");
+  expect(create_or_relink_cache_symlink("cache:", "\\Device\\Harddisk0\\Cache1"),
+         "ObCreateSymbolicLink cache: -> Cache1 relinks cleanly");
+  std::string current_target;
+  expect(vfs.FindSymbolicLink("cache:", current_target) &&
+             current_target == "\\Device\\cache1",
+         "cache: now points to \\Device\\cache1");
+  Entry* resolved = vfs.ResolvePath("cache:\\replay_0.bin");
+  expect(resolved != nullptr && read_entry_bytes(resolved) == replay_bytes,
+         "file written via pre-linked cache: remains readable after relink");
+  expect(create_or_relink_cache_symlink("cache:", "\\Device\\Harddisk0\\Cache0"),
+         "ObCreateSymbolicLink cache: -> Cache0 relinks back cleanly");
+  expect(vfs.FindSymbolicLink("cache:", current_target) &&
+             current_target == "\\Device\\cache0",
+         "cache: now points back to \\Device\\cache0");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -310,6 +457,7 @@ int main(int argc, char** argv) {
 
   test_mass_effect_save_renames_and_overwrites(scratch);
   test_cache_partitions_and_utility_drive_remount(scratch);
+  test_host_path_invalid_and_prelinked_cache_relink(scratch);
 
   std::error_code ec;
   std::filesystem::remove_all(scratch, ec);

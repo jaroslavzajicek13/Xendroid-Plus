@@ -37,6 +37,12 @@ static_assert(offsetof(X_KPCR, current_irql) ==
 static_assert(offsetof(X_KPCR, prcb_data) +
                   offsetof(X_KPRCB, current_thread) ==
               cpu::backend::a64::kKpcrCurrentThreadOffset);
+static_assert(offsetof(X_KTHREAD, apc_lists) ==
+              cpu::backend::a64::kKthreadKernelApcListOffset);
+static_assert(offsetof(X_KTHREAD, suspend_count) ==
+              cpu::backend::a64::kKthreadSuspendCountOffset);
+static_assert(X_STATUS_NO_YIELD_PERFORMED ==
+              cpu::backend::a64::kStatusNoYieldPerformed);
 static_assert(offsetof(X_KSPINLOCK, prcb_of_owner) ==
               cpu::backend::a64::kSpinLockOwnerOffset);
 
@@ -386,12 +392,19 @@ void KeSetCurrentStackPointers_entry(lpvoid_t stack_ptr,
   pcr->stack_end_ptr = stack_limit.guest_address();
   context->r[1] = stack_ptr.guest_address();
 
-  // If a fiber is set, and the thread matches, reenter to avoid issues with
-  // host stack overflowing.
+  // If a fiber is set, and the thread matches, reenter only once consumed
+  // host stack depth reaches the 64 KB safety threshold (or when stack_top is
+  // uninitialized, e.g. off-Execute paths), preserving overflow protection
+  // while avoiding longjmp/exception unwinding on shallow fiber switches.
   if (thread->fiber_ptr &&
       current_thread->guest_object() == thread.guest_address()) {
-    context->processor->backend()->PrepareForReentry(context.value());
-    current_thread->Reenter(static_cast<uint32_t>(context->lr));
+    volatile uint8_t stack_probe = 0;
+    const uintptr_t current_sp = reinterpret_cast<uintptr_t>(&stack_probe);
+    if (ShouldReenterForFiberStackSwitch(
+            current_thread->reentry_host_stack_top(), current_sp)) {
+      context->processor->backend()->PrepareForReentry(context.value());
+      current_thread->Reenter(static_cast<uint32_t>(context->lr));
+    }
   }
 }
 DECLARE_XBOXKRNL_EXPORT2(KeSetCurrentStackPointers, kThreading, kImplemented,
@@ -542,21 +555,38 @@ dword_result_t KeDelayExecutionThread_entry(dword_t processor_mode,
 DECLARE_XBOXKRNL_EXPORT3(KeDelayExecutionThread, kThreading, kImplemented,
                          kBlocking, kHighFrequency);
 
-dword_result_t NtYieldExecution_entry() {
+dword_result_t NtYieldExecution_entry(const ppc_context_t& context) {
   SCOPE_profile_cpu_i("guestsync", "NtYieldExecution");
-  xeProcessKernelApcs(nullptr);
-  if (GuestScheduler::enabled() && XThread::GetCurrentFiberThread()) {
-    // NT reports whether anything else ran. Guests fall back to an alertable
-    // sleep on no-yield, which is where their pending APCs get pumped.
-    XThread::ScopedCheckpointYield yield_scope(
-        XThread::GetCurrentFiberThread(),
-        XThread::CheckpointYieldKind::kYieldExecution);
-    if (!kernel_state()->guest_scheduler()->YieldExecution()) {
-      return X_STATUS_NO_YIELD_PERFORMED;
+  if (GuestScheduler::enabled()) {
+    if (XThread* self = XThread::GetCurrentFiberThread()) {
+      auto* ctx = context.value();
+      auto* kpcr = ctx->TranslateVirtualGPR<X_KPCR*>(ctx->r[13]);
+      auto* kthread = ctx->TranslateVirtual(kpcr->prcb_data.current_thread);
+      const bool kernel_apc_deliverable =
+          kpcr->current_irql == 0 && !kthread->apc_disable_count &&
+          !kthread->executing_kernel_apc && !kthread->apc_lists[0].empty(ctx);
+      auto* scheduler = ctx->kernel_state->guest_scheduler();
+      // Fast-path: nothing runnable on this dispatch CPU, no deliverable
+      // kernel APC, no yield sleep, and no pending preempt/terminate/pause ->
+      // skip ScopedCheckpointYield (640B zero-init) and redundant TLS lookups.
+      if (scheduler->TryFastNoYieldExecution(self, kernel_apc_deliverable)) {
+        return X_STATUS_NO_YIELD_PERFORMED;
+      }
+      if (kernel_apc_deliverable) {
+        xeProcessKernelApcs(ctx);
+      }
+      // NT reports whether anything else ran. Guests fall back to an alertable
+      // sleep on no-yield, which is where their pending APCs get pumped.
+      XThread::ScopedCheckpointYield yield_scope(
+          self, XThread::CheckpointYieldKind::kYieldExecution);
+      if (!scheduler->YieldExecution()) {
+        return X_STATUS_NO_YIELD_PERFORMED;
+      }
+      return X_STATUS_SUCCESS;
     }
-  } else {
-    xe::threading::MaybeYield();
   }
+  xeProcessKernelApcs(context.value());
+  xe::threading::MaybeYield();
   return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT2(NtYieldExecution, kThreading, kImplemented,

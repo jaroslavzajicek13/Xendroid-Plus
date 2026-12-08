@@ -11,6 +11,7 @@
 #define XENIA_GPU_GRAPHICS_SYSTEM_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -120,6 +121,7 @@ class GraphicsSystem {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout);
   void RebindHostThreadHandle();
 
   bool CanSaveOrRestoreState(std::string* reject_reason = nullptr) const;

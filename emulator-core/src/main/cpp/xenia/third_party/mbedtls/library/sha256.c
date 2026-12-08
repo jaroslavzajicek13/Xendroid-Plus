@@ -60,6 +60,9 @@
 #include "mbedtls/error.h"
 
 #include <string.h>
+#if !defined(__STDC_NO_ATOMICS__) && !defined(_MSC_VER)
+#include <stdatomic.h>
+#endif
 
 #include "mbedtls/platform.h"
 
@@ -608,6 +611,18 @@ static size_t mbedtls_internal_sha256_process_many_c(
 
 static int mbedtls_a64_crypto_sha256_has_support(void)
 {
+#if !defined(__STDC_NO_ATOMICS__) && !defined(_MSC_VER)
+    /* Single atomic flag avoids both the ARM64 weak-memory ordering hazard
+     * between separate done/supported globals and C11/TSan data races (Guard D6).
+     */
+    static _Atomic signed char cached = -1;
+    signed char supported = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (supported < 0) {
+        supported = mbedtls_a64_crypto_sha256_determine_support() ? 1 : 0;
+        atomic_store_explicit(&cached, supported, memory_order_relaxed);
+    }
+    return (int)supported;
+#else
     static int done = 0;
     static int supported = 0;
 
@@ -617,6 +632,7 @@ static int mbedtls_a64_crypto_sha256_has_support(void)
     }
 
     return supported;
+#endif
 }
 
 static size_t mbedtls_internal_sha256_process_many(mbedtls_sha256_context *ctx,

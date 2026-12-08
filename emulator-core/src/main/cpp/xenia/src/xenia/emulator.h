@@ -930,8 +930,10 @@ class Emulator {
   // Tears down all subsystems. Called by the destructor and by RelaunchTitle.
   void Shutdown();
 
-  // Mounts scratch, cache, and devkit drives based on cvars.
-  void MountStandardDrives();
+  // Mounts scratch, cache, and devkit drives based on cvars. |cache_title_id|
+  // preserves per-title VFS cache isolation across Shutdown/Setup cycles
+  // (RelaunchTitle / ResetTitle) where title_id_ has already been cleared.
+  void MountStandardDrives(uint32_t cache_title_id = 0);
 
   // Terminates the currently running title.
   X_STATUS TerminateTitle();

@@ -8,6 +8,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -34,9 +35,7 @@ import xendroid.compose.ui.library.ACTION_LAUNCH_GAME
 import xendroid.compose.ui.library.EXTRA_GAME_URI
 import xendroid.compose.core.SessionLogs
 import xendroid.compose.saves.BackupSync
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import xendroid.compose.ui.AppNavHost
 import xendroid.compose.ui.theme.UiScale
 import xendroid.compose.ui.theme.UiScaleStore
@@ -233,7 +232,10 @@ class MainActivity : ComponentActivity() {
 
         val container = AppContainer(applicationContext)
 
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
 
        setContent {
             // Controller mode follows a controller connecting and disconnecting (Automatic).

@@ -395,9 +395,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
       return X_STATUS_FILE_IS_A_DIRECTORY;
     }
 
-    if (!(entry->attributes() & kFileAttributeDirectory) && is_directory) {
-      return X_STATUS_NOT_A_DIRECTORY;
-    }
+    // A directory open of a file succeeds on the console (Canary 6dca89834):
+    // XMountUtilityDrive opens the raw cache partition as
+    // \Device\Harddisk0\CacheN\ to read its volume's cluster size after
+    // formatting it.
 
     // If the entry does not exist on the host then remove the cached entry. A
     // device mounted there has its own folder.

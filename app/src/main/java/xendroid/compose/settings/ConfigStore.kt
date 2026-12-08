@@ -41,11 +41,14 @@ class ConfigStore(private val appContext: Context, private val fileOverride: Fil
 
     /** The core's own default changes applied to the live config and dated ([ConfigMigrations]).
      *  A missing file is left alone: it is seeded from the template, dated, later. */
-    fun applyCoreDefaultUpdates(updates: List<ConfigMigrations.Update>) {
+    fun applyCoreDefaultUpdates(
+        updates: List<ConfigMigrations.Update>,
+        removals: List<ConfigMigrations.Removal> = ConfigMigrations.ANDROID_LEGACY_REMOVALS,
+    ) {
         val file = globalConfigFile()
-        if (updates.isEmpty() || !file.exists()) return
+        if ((updates.isEmpty() && removals.isEmpty()) || !file.exists()) return
         ConfigFileTransaction.update(file) { original ->
-            original?.let { ConfigMigrations.migrate(it, updates) ?: it }
+            original?.let { ConfigMigrations.migrate(it, updates, removals) ?: it }
         }
     }
 

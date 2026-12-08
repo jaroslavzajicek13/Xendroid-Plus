@@ -761,3 +761,21 @@ DEFINE_OPCODE(
     "double_to_single_bits",
     OPCODE_SIG_V_V,
     OPCODE_FLAG_DISALLOW_CONSTANT_FOLDING)
+
+DEFINE_OPCODE(
+    OPCODE_IS_UNORDERED,
+    "is_unordered",
+    OPCODE_SIG_V_V_V,
+    0)
+
+DEFINE_OPCODE(
+    OPCODE_VECTOR_SHL_BITS,
+    "vector_shl_bits",
+    OPCODE_SIG_V_V_V,
+    0)
+
+DEFINE_OPCODE(
+    OPCODE_VECTOR_SHR_BITS,
+    "vector_shr_bits",
+    OPCODE_SIG_V_V_V,
+    0)

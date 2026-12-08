@@ -2188,6 +2188,11 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
     case ucode::AluScalarOpcode::kSetpClr:
       builder_->createStore(builder_->makeBoolConstant(false),
                             var_main_predicate_);
+      // Like every other predicate write (and the DXBC translator): later
+      // (p0) instructions and jumps in the same exec must re-check p0.
+      // Ported from dfdx047/Xenolith 25e19f1fb / TheCafeGuy/XDroid360
+      // 6e75cb2e2.
+      predicate_written = true;
       return builder_->makeFloatConstant(FLT_MAX);
     case ucode::AluScalarOpcode::kSetpRstr: {
       spv::Id a = GetOperandComponents(operand_storage[0],

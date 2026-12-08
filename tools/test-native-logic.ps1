@@ -124,7 +124,9 @@ foreach ($Pair in @(
   @("fiber_crash_dladdr_test", $Cpp),
   @("gpu_float24_sample_rate_test", $Cpp),
   @("gpu_spirv_const_oob_test", $Cpp),
-  @("gpu_tiling_band_merge_test", $Cpp)
+  @("gpu_tiling_band_merge_test", $Cpp),
+  @("in_pass_resolve_logic_test", $Cpp),
+  @("tiling_band_merge_logic_test", $Cpp)
 )) {
   $TName = $Pair[0]
   $TArg = $Pair[1]
@@ -193,6 +195,213 @@ foreach ($XmaSchedName in @("xma_context_concurrency_test", "guest_scheduler_fai
   }
 }
 
+# v0.5.1 Wave A (BUG-09/10 UMA read-watch & drained priming, BUG-16 ADPF deadline/active TIDs, BUG-20 2-bit SPIR-V non-finite analysis).
+$WaveASrc = Join-Path $TestDir "v051_wave_a_logic_test.cc"
+if (Test-Path $WaveASrc) {
+  $WaveAExe = Join-Path $BuildDir "v051_wave_a_logic_test.exe"
+  & $Compiler @CommonFlags "-pthread" $WaveASrc -o $WaveAExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_a_logic_test" }
+  & $WaveAExe $Root
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_a_logic_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave C CPU/Kernel (BUG-18 direct-ready WakeForSignal/WakeCpu/XEvent::Pulse, BUG-17 HLE fast-paths & A64 inline).
+$WaveCSrc = Join-Path $TestDir "v051_wave_c_cpu_test.cc"
+if (Test-Path $WaveCSrc) {
+  $WaveCExe = Join-Path $BuildDir "v051_wave_c_cpu_test.exe"
+  & $Compiler @CommonFlags "-pthread" $WaveCSrc -o $WaveCExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_c_cpu_test" }
+  & $WaveCExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_c_cpu_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave C GPU (BUG-19 strict ZPD on-demand lock-free physical read-watch).
+$ZpdWatchSrc = Join-Path $TestDir "zpd_strict_watch_logic_test.cc"
+if (Test-Path $ZpdWatchSrc) {
+  $ZpdWatchExe = Join-Path $BuildDir "zpd_strict_watch_logic_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $ZpdWatchSrc -o $ZpdWatchExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for zpd_strict_watch_logic_test" }
+  & $ZpdWatchExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: zpd_strict_watch_logic_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave D (BUG-14/15 resolve-dest promotion/columns/2D arrays).
+$WaveDResolveSrc = Join-Path $TestDir "v051_wave_d_resolve_dest_test.cc"
+if (Test-Path $WaveDResolveSrc) {
+  $WaveDResolveExe = Join-Path $BuildDir "v051_wave_d_resolve_dest_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDResolveSrc -o $WaveDResolveExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_resolve_dest_test" }
+  & $WaveDResolveExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_resolve_dest_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave D (BUG-13 split D24S8 precision probe & aliasing guard).
+$WaveDD24Src = Join-Path $TestDir "v051_wave_d_d24s8_probe_test.cc"
+if (Test-Path $WaveDD24Src) {
+  $WaveDD24Exe = Join-Path $BuildDir "v051_wave_d_d24s8_probe_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $WaveDD24Src -o $WaveDD24Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_d24s8_probe_test" }
+  & $WaveDD24Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_d24s8_probe_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave D (BUG-21 VK_EXT_sample_locations & depth_bias auto-fallback).
+$WaveDSlSrc = Join-Path $TestDir "v051_wave_d_sample_locations_test.cc"
+if (Test-Path $WaveDSlSrc) {
+  $WaveDSlExe = Join-Path $BuildDir "v051_wave_d_sample_locations_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDSlSrc -o $WaveDSlExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_sample_locations_test" }
+  & $WaveDSlExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_sample_locations_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave D (BUG-22 DrawReplacesArea multi-RT, depth/stencil aspect split & 4x->2x clear).
+$WaveDDrawSrc = Join-Path $TestDir "v051_wave_d_draw_replaces_test.cc"
+if (Test-Path $WaveDDrawSrc) {
+  $WaveDDrawExe = Join-Path $BuildDir "v051_wave_d_draw_replaces_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDDrawSrc -o $WaveDDrawExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_draw_replaces_test" }
+  & $WaveDDrawExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_draw_replaces_test" }
+  $Passed++
+}
+
+# v0.5.1 Wave D (BUG-23 VFS cache partition isolation, LRU quota & 6 GiB guard).
+$WaveDVfsSrc = Join-Path $TestDir "v051_wave_d_vfs_cache_test.cc"
+if (Test-Path $WaveDVfsSrc) {
+  $WaveDVfsExe = Join-Path $BuildDir "v051_wave_d_vfs_cache_test.exe"
+  & $Compiler @CommonFlags "-Werror" $WaveDVfsSrc -o $WaveDVfsExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for v051_wave_d_vfs_cache_test" }
+  & $WaveDVfsExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: v051_wave_d_vfs_cache_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 1 (A2: SPIR-V translator fixes + kLineLoop IB).
+$XenolithA2Src = Join-Path $TestDir "xenolith_spirv_lineloop_test.cc"
+if (Test-Path $XenolithA2Src) {
+  $XenolithA2Exe = Join-Path $BuildDir "xenolith_spirv_lineloop_test.exe"
+  & $Compiler @CommonFlags "-Werror" $XenolithA2Src -o $XenolithA2Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_spirv_lineloop_test" }
+  & $XenolithA2Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_spirv_lineloop_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 1 (A6: AAudio DrainWhileDisconnected deadlock fix + stall watchdog).
+$XenolithA6Src = Join-Path $TestDir "xenolith_aaudio_watchdog_test.cc"
+if (Test-Path $XenolithA6Src) {
+  $XenolithA6Exe = Join-Path $BuildDir "xenolith_aaudio_watchdog_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA6Src -o $XenolithA6Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_aaudio_watchdog_test" }
+  & $XenolithA6Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_aaudio_watchdog_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 1 (A7/B8/B9/B10/B15: Mali stability, acquire semaphore, held signals, CMake glob, CP Pause).
+$XenolithA7Src = Join-Path $TestDir "xenolith_mali_stability_cp_test.cc"
+if (Test-Path $XenolithA7Src) {
+  $XenolithA7Exe = Join-Path $BuildDir "xenolith_mali_stability_cp_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA7Src -o $XenolithA7Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_mali_stability_cp_test" }
+  & $XenolithA7Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_mali_stability_cp_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 1 (A1/A9/B14/B16/B17: Qualcomm zero-copy guard, submission budget, resolution scale, host_condition quirks, probe).
+$XenolithA1Src = Join-Path $TestDir "xenolith_gpu_quirks_budget_test.cc"
+if (Test-Path $XenolithA1Src) {
+  $XenolithA1Exe = Join-Path $BuildDir "xenolith_gpu_quirks_budget_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA1Src -o $XenolithA1Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_gpu_quirks_budget_test" }
+  & $XenolithA1Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_gpu_quirks_budget_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 1 (A8: bit_range::AnySetInRange, arm64_simd CopyAndSwap/scanners, Guard D3/D4).
+$XenolithA8Src = Join-Path $TestDir "xenolith_simd_bitrange_test.cc"
+if (Test-Path $XenolithA8Src) {
+  $XenolithA8Exe = Join-Path $BuildDir "xenolith_simd_bitrange_test.exe"
+  & $Compiler @CommonFlags "-Werror" $XenolithA8Src -o $XenolithA8Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_simd_bitrange_test" }
+  & $XenolithA8Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_simd_bitrange_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 2 (A8 LDAPR, A3 [membase, wN, uxtw]+FP swap, A4 cross-block FPCR + TryEmitInlineHleSync guard).
+$XenolithA4Src = Join-Path $TestDir "xenolith_a64_fpcr_codegen_test.cc"
+if (Test-Path $XenolithA4Src) {
+  $XenolithA4Exe = Join-Path $BuildDir "xenolith_a64_fpcr_codegen_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA4Src -o $XenolithA4Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_a64_fpcr_codegen_test" }
+  & $XenolithA4Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_a64_fpcr_codegen_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 2 (B1 vexptefp/vlogefp leaf helpers, B2 vmrghb/lb, B3 LoadV128Const, B5 A64/PPC opts & Guard D4).
+$XenolithB1Src = Join-Path $TestDir "xenolith_a64_b1_b5_test.cc"
+if (Test-Path $XenolithB1Src) {
+  $XenolithB1Exe = Join-Path $BuildDir "xenolith_a64_b1_b5_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithB1Src -o $XenolithB1Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_a64_b1_b5_test" }
+  & $XenolithB1Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_a64_b1_b5_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 2 (B4 Mbed TLS ARMv8 crypto + RtlComputeCrc32 HW + Guards D3/D6).
+$XenolithB4Src = Join-Path $TestDir "xenolith_crypto_crc32_test.cc"
+if (Test-Path $XenolithB4Src) {
+  $MbedDir = Join-Path $Xenia "third_party\mbedtls"
+  $MbedXeniaDir = Join-Path $Xenia "third_party\mbedtls-xenia"
+  $MbedInc = Join-Path $MbedDir "include"
+  $MbedLib = Join-Path $MbedDir "library"
+  $MbedCfgDef = '-DMBEDTLS_CONFIG_FILE=\"xenia_mbedtls_config.h\"'
+  $MbedCFiles = @(
+    (Join-Path $MbedLib "aes.c"),
+    (Join-Path $MbedLib "aesce.c"),
+    (Join-Path $MbedLib "sha1.c"),
+    (Join-Path $MbedLib "sha256.c"),
+    (Join-Path $MbedLib "platform_util.c"),
+    (Join-Path $MbedXeniaDir "sha1_armv8.c")
+  )
+  $MbedObjs = @()
+  foreach ($CFile in $MbedCFiles) {
+    $Obj = Join-Path $BuildDir ("mbedtls_" + [System.IO.Path]::GetFileNameWithoutExtension($CFile) + ".o")
+    & $Compiler -x c -std=c17 -O1 -Wall -Wextra -Wno-unused-parameter -DMBEDTLS_PLATFORM_C -I $MbedInc -I $MbedXeniaDir $MbedCfgDef -c $CFile -o $Obj
+    if ($LASTEXITCODE -ne 0) { throw "Compile failed for $CFile" }
+    $MbedObjs += $Obj
+  }
+  $XenolithB4Exe = Join-Path $BuildDir "xenolith_crypto_crc32_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" "-DMBEDTLS_PLATFORM_C" "-I" $MbedInc "-I" $MbedXeniaDir $MbedCfgDef $XenolithB4Src @MbedObjs -o $XenolithB4Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_crypto_crc32_test" }
+  & $XenolithB4Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_crypto_crc32_test" }
+  $Passed++
+}
+
+# v0.5.1 Xenolith Lote 2 (A5 VFS cache0/cache1 + Guards D5/D7, B6 XTimer ABBA, B7 Relaunch, B11 STFS save_xuid).
+$XenolithA5Src = Join-Path $TestDir "xenolith_vfs_xtimer_relaunch_test.cc"
+if (Test-Path $XenolithA5Src) {
+  $XenolithA5Exe = Join-Path $BuildDir "xenolith_vfs_xtimer_relaunch_test.exe"
+  & $Compiler @CommonFlags "-Werror" "-pthread" $XenolithA5Src -o $XenolithA5Exe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for xenolith_vfs_xtimer_relaunch_test" }
+  & $XenolithA5Exe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: xenolith_vfs_xtimer_relaunch_test" }
+  $Passed++
+}
+
 # XSAV v2/v3 logic & adversarial tests (links lz4.c + byte_stream.cc + xxhash header-only)
 foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
   $XsavSrc = Join-Path $TestDir "$XsavName.cc"
@@ -208,6 +417,17 @@ foreach ($XsavName in @("xsav_v2_logic_test", "xsav_v2_adversarial_test")) {
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $XsavName" }
     $Passed++
   }
+}
+
+# RC 0.5.1 #187: fiber TLS pin across RunBlockingIo/BlockCurrentThread & xe_global_mutex multi-thread stress.
+$FiberTlsSrc = Join-Path $TestDir "fiber_tls_migration_test.cc"
+if (Test-Path $FiberTlsSrc) {
+  $FiberTlsExe = Join-Path $BuildDir "fiber_tls_migration_test.exe"
+  & $Compiler @CommonFlags "-Wno-unused-function" "-Wno-sign-compare" "-Werror" "-pthread" $FiberTlsSrc (Join-Path $XeniaSrc "xenia\base\mutex.cc") -o $FiberTlsExe
+  if ($LASTEXITCODE -ne 0) { throw "Compile failed for fiber_tls_migration_test" }
+  & $FiberTlsExe $Cpp
+  if ($LASTEXITCODE -ne 0) { throw "Test failed: fiber_tls_migration_test" }
+  $Passed++
 }
 
 Write-Output "test-native-logic.ps1: PASS ($Passed suite(s) passed on Windows host via $Compiler)"

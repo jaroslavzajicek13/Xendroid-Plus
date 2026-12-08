@@ -1,0 +1,32 @@
+# stswi and stswx tests (Xenolith). Expected values follow the PowerPC books
+# and edge 1969607bb; not console captures.
+
+test_stswi_1:
+  #_ MEMORY_IN 10001000 00000000 00000000
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0xFFFFFFFF11223344
+  #_ REGISTER_IN r6 0x000000005566AABB
+  stswi r5, r4, 6
+  blr
+  #_ MEMORY_OUT 10001000 11223344 55660000
+
+test_stswx_1:
+  #_ MEMORY_IN 10001000 00000000 00000000
+  #_ REGISTER_IN r3 0x10000000
+  #_ REGISTER_IN r4 0x1000
+  #_ REGISTER_IN r5 0x00000000AABBCCDD
+  #_ REGISTER_IN r6 0x0000000011223344
+  #_ REGISTER_IN xer 0x00000007
+  stswx r5, r3, r4
+  blr
+  #_ MEMORY_OUT 10001000 AABBCCDD 11223300
+
+# A count of 0 stores nothing.
+test_stswx_zero:
+  #_ MEMORY_IN 10001000 00000000
+  #_ REGISTER_IN r4 0x10001000
+  #_ REGISTER_IN r5 0x00000000AABBCCDD
+  #_ REGISTER_IN xer 0x00000000
+  stswx r5, 0, r4
+  blr
+  #_ MEMORY_OUT 10001000 00000000

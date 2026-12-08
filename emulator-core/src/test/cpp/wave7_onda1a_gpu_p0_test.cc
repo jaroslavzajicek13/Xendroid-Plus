@@ -153,7 +153,7 @@ void TestPauseDrainConcurrencyAndDeadlockFreedom(const fs::path& xenia_gpu) {
   const std::string pause_body =
       ExtractFunctionBody(cp_cc, "void CommandProcessor::Pause()");
   const size_t pos_on_pause = pause_body.find("OnPause();");
-  const size_t pos_fence_sig = pause_body.find("fence.Signal();");
+  const size_t pos_fence_sig = pause_body.find("fence->Signal();");
   const size_t pos_wait_evt =
       pause_body.find("threading::Wait(pause_resume_event_.get()");
   W7_CHECK(pos_on_pause != std::string::npos);

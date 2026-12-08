@@ -21,10 +21,9 @@
     #error Direct host resolves into textures are unscaled SPIR-V only.
   #endif
 
-  #if XE_RESOLVE_HOST_TEXTURE_R11G11B10
-// k_10_11_11 destinations: the upload expands the packed pixels to 16 bits per
-// component, so the texture is stored that expansion, through the R32G32_UINT
-// alias of its R16G16B16A16_UNORM image.
+  #if XE_RESOLVE_HOST_TEXTURE_R11G11B10 || XE_RESOLVE_HOST_TEXTURE_64BPP
+// k_10_11_11 destinations (expanded to 16 bits per component) and 64bpp
+// destinations store through the R32G32_UINT alias of their 64-bit host image.
 layout(set = 3, binding = 0, rg32ui) uniform writeonly uimage2D
     xe_resolve_host_texture;
   #else
@@ -32,6 +31,27 @@ layout(set = 3, binding = 0, r32ui) uniform writeonly uimage2D
     xe_resolve_host_texture;
   #endif
 
+  #if XE_RESOLVE_HOST_TEXTURE_64BPP
+// Stores 4 64-bit texels (texels_01 = pixels 0, 1; texels_23 = pixels 2, 3)
+// at origin + pixel_index + (0...3, 0), none outside the texture (a strip may
+// overhang it).
+void XeResolveHostTextureStore4_64bpp(int2_xe origin, uint2_xe pixel_index,
+                                      uint4_xe texels_01, uint4_xe texels_23) {
+  int2_xe size = imageSize(xe_resolve_host_texture);
+  int2_xe position = origin + int2_xe(pixel_index);
+  if (position.y < 0 || position.y >= size.y) {
+    return;
+  }
+  for (int i = 0; i < 4; ++i) {
+    int x = position.x + i;
+    if (x >= 0 && x < size.x) {
+      uint4_xe pair = i < 2 ? texels_01 : texels_23;
+      imageStore(xe_resolve_host_texture, int2_xe(x, position.y),
+                 uint4_xe((i & 1) != 0 ? pair.zw : pair.xy, 0u, 0u));
+    }
+  }
+}
+  #else
 // Stores the texels at origin + pixel_index + (0...3, 0), none outside the
 // texture (a strip may overhang it).
 void XeResolveHostTextureStore4(int2_xe origin, uint2_xe pixel_index,
@@ -60,6 +80,7 @@ void XeResolveHostTextureStore4(int2_xe origin, uint2_xe pixel_index,
     }
   }
 }
+  #endif
 #endif
 
 #endif  // XENIA_GPU_SHADERS_RESOLVE_HOST_TEXTURE_XESLI_

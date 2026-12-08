@@ -10,15 +10,24 @@
 #include "xenia/vfs/devices/null_device.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/string.h"
 #include "xenia/base/utf8.h"
 #include "xenia/kernel/xfile.h"
 #include "xenia/vfs/devices/null_entry.h"
+
+#if XE_PLATFORM_WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace xe {
 namespace vfs {
@@ -167,15 +176,66 @@ void NullDevice::FormatCachePartition(const Entry* entry,
   }
 }
 
+// Atomic write through a temporary file with fflush + fsync(fd) + rename +
+// fsync(parent_dir) (Guard D7, XSAV durability pattern), so a full disk,
+// process kill, or power loss keeps the previous header instead of an empty or
+// truncated one, which would force the title to reformat its cache on next boot.
 void NullDevice::SaveCacheHeader() {
   std::error_code ec;
-  std::filesystem::create_directories(cache_header_path_.parent_path(), ec);
-  if (!xe::filesystem::WriteAllBytes(
-          cache_header_path_, {reinterpret_cast<const uint8_t*>(&cache_header_),
-                               sizeof(cache_header_)})) {
-    XELOGE("Unable to write the cache header {}",
-           xe::path_to_utf8(cache_header_path_));
+  const auto parent_dir = cache_header_path_.parent_path();
+  if (!parent_dir.empty()) {
+    std::filesystem::create_directories(parent_dir, ec);
   }
+  auto temp_path = cache_header_path_;
+  temp_path += ".tmp";
+
+  FILE* file = xe::filesystem::OpenFile(temp_path, "wb");
+  if (!file) {
+    XELOGE("Unable to open temporary cache header {}",
+           xe::path_to_utf8(temp_path));
+    return;
+  }
+
+  const size_t expected = sizeof(cache_header_);
+  const bool wrote_all =
+      std::fwrite(&cache_header_, 1, expected, file) == expected;
+  const bool flushed = wrote_all && (std::fflush(file) == 0);
+  bool synced = false;
+  if (flushed) {
+#if XE_PLATFORM_WIN32
+    const int fd = _fileno(file);
+    synced = (fd >= 0 && _commit(fd) == 0);
+#else
+    const int fd = fileno(file);
+    synced = (fd >= 0 && ::fsync(fd) == 0);
+#endif
+  }
+  const bool closed = (std::fclose(file) == 0);
+
+  if (!wrote_all || !flushed || !synced || !closed) {
+    std::filesystem::remove(temp_path, ec);
+    XELOGE("Unable to write and sync the cache header {}",
+           xe::path_to_utf8(cache_header_path_));
+    return;
+  }
+
+  std::filesystem::rename(temp_path, cache_header_path_, ec);
+  if (ec) {
+    std::filesystem::remove(temp_path, ec);
+    XELOGE("Unable to replace the cache header {}",
+           xe::path_to_utf8(cache_header_path_));
+    return;
+  }
+
+#if !XE_PLATFORM_WIN32
+  if (!parent_dir.empty()) {
+    const int dir_fd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd >= 0) {
+      (void)::fsync(dir_fd);
+      ::close(dir_fd);
+    }
+  }
+#endif
 }
 
 }  // namespace vfs

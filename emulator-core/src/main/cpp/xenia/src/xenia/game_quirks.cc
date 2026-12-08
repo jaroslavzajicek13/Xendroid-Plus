@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <variant>
 
 #include "xenia/base/cvar.h"
@@ -24,7 +26,13 @@ namespace {
 
 bool IsTurnipAdreno750OrNewer() {
 #if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
-  if (cvars::vulkan_lib_path.empty() || access("/dev/kgsl-3d0", F_OK) != 0) {
+  const RecordedVulkanDriverKind kind = GetRecordedVulkanDriverKind();
+  if (kind != RecordedVulkanDriverKind::kUnknown &&
+      kind != RecordedVulkanDriverKind::kMesaTurnip) {
+    return false;
+  }
+  if (kind == RecordedVulkanDriverKind::kUnknown &&
+      (cvars::vulkan_lib_path.empty() || access("/dev/kgsl-3d0", F_OK) != 0)) {
     return false;
   }
   const char* source = "none";
@@ -38,6 +46,43 @@ bool IsTurnipAdreno750OrNewer() {
 #endif
 }
 
+// Guard D9: clean Vulkan driver classification via
+// VkPhysicalDeviceDriverProperties::driverID (never probing device nodes so
+// Mesa PanVK never triggers proprietary Mali quirks).
+bool IsArmMaliProprietaryDriver() {
+  return GetRecordedVulkanDriverKind() ==
+         RecordedVulkanDriverKind::kArmProprietary;
+}
+
+// Guard D9: Qualcomm proprietary driver only (zero impact on Mesa Turnip).
+bool IsQualcommProprietaryDriver() {
+  return GetRecordedVulkanDriverKind() ==
+         RecordedVulkanDriverKind::kQualcommProprietary;
+}
+
+// Adreno 6xx and older (Snapdragon 865 and below): prefers Vulkan device
+// properties recorded at VulkanDevice init (Android 15/16 SELinux-safe) with
+// fallback to DetectAndroidAdrenoModel().
+bool IsAdrenoBelow700() {
+  int model = GetRecordedVulkanAdrenoModel();
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+  if (model == 0) {
+    model = DetectAndroidAdrenoModel();
+  }
+#endif
+  return IsAdrenoBelow700Model(model);
+}
+
+std::mutex& QuirkStateMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+uint32_t g_active_quirk_title_id = 0;
+std::unordered_set<std::string>& UserGameConfigKeys() {
+  static std::unordered_set<std::string> keys;
+  return keys;
+}
+
 }  // namespace
 
 using QuirkValue = std::variant<bool, int64_t, double, const char*>;
@@ -47,6 +92,8 @@ struct Quirk {
   const char* cvar;
   QuirkValue value;
   const char* note;
+  // Only on hosts where this returns true; every host when null.
+  bool (*host_condition)() = nullptr;
 };
 
 // Entries apply at per-game-config priority, so a user's own per-game config
@@ -120,16 +167,9 @@ static const Quirk kQuirks[] = {
     // fps with the POCO F7 cool; 2026-09-30).
     {0x4D5309C9, "vulkan_direct_host_resolve_to_texture", true,
      "resolves store straight into their textures"},
-    // Main pass -7% (AB5), measured with 3: also without the 21-bit rounding,
-    // gone for every title since 2026-10-30. No visible difference parked,
-    // over a 45 s drive and in the pause menu (2026-09-30); night, rain and
-    // tunnels unchecked.
-    {0x4D5309C9, "spirv_ps_relaxed_math", int64_t(1),
-     "no SM3 zero-multiply emulation in pixel shaders"},
-    // 55% of the main pass draws use alpha to coverage: main pass -7.5%, the
-    // same foliage parked and driving (only the dither pattern differs).
-    {0x4D5309C9, "host_alpha_to_coverage", true,
-     "alpha to coverage by the host's fixed function"},
+    // #65: spirv_ps_relaxed_math and host_alpha_to_coverage removed for Forza
+    // Horizon (0x4D5309C9) because they caused ground/under-car flicker on
+    // Adreno 740/750.
     // The shadow atlas is cleared by 4x depth-only quads read back as 1x: no
     // more 1x <-> 4x transfers of it, GPU time -1.1 ms (-3.4%), the same
     // shadows (depth at the double-resolution pixel centers instead of the 4x
@@ -220,6 +260,16 @@ static const Quirk kQuirks[] = {
     {0x4D5309C9, "a64_vmx_nan_fixup", false, "VMX NaNs by the host's rules"},
     {0x4D5309C9, "inline_leaf_max_instructions", int64_t(32),
      "leaves up to 32 instructions inlined"},
+    // Adreno 6xx and older (dfdx047/Xenolith 116c6a1e4): 4x render targets
+    // stored with 2 samples (+26% FPS on Adreno 650).
+    {0x4D5309C9, "msaa_4x_as_2x", true,
+     "4x MSAA stored as 2x on Adreno 6xx and older", IsAdrenoBelow700},
+    // Arm Mali proprietary driver only (dfdx047/Xenolith 3a872c930, Guard D9:
+    // VK_DRIVER_ID_ARM_PROPRIETARY, never PanVK): native HW 4x MSAA avoids
+    // 2560x1024 4x fragment cost (+23.8% FPS on Mali-G615).
+    {0x4D5309C9, "vulkan_msaa_4x_as_2x2", false,
+     "native hardware 4x MSAA avoids 2560x1024 4x fragment cost on Mali",
+     IsArmMaliProprietaryDriver},
     // Forza Horizon 2 (the same engine family) takes Forza Horizon's GPU
     // quirks: racing in its first race at full throttle, GPU time 41.1 / 36.4
     // -> 20.2 / 20.2 ms per frame, 24-27 -> 29.95 fps, frames over 37 ms
@@ -268,6 +318,10 @@ static const Quirk kQuirks[] = {
      "scalar FPU NaNs by the host's rules"},
     {0x4D530AA4, "a64_vmx_nan_fixup", false,
      "VMX NaNs by the host's rules"},
+    // Arm Mali proprietary driver only (dfdx047/Xenolith 3a872c930, Guard D9).
+    {0x4D530AA4, "vulkan_msaa_4x_as_2x2", false,
+     "native hardware 4x MSAA avoids 2x2 fragment cost on Mali",
+     IsArmMaliProprietaryDriver},
     // Gears of War 3 (Unreal Engine 3) draws the depth of each projected
     // shadow at 4x MSAA into EDRAM it then reads as 1x - 20 shadows a frame in
     // its first checkpoint, each a 4x -> 1x and a 1x -> 4x transfer: 96
@@ -534,9 +588,9 @@ static const Quirk kQuirks[] = {
     // FIFA 16: stadium shadow mask readback requires fast resolve copy to RAM.
     {0x454109EE, "readback_resolve", "fast", "half of the pitch black"},
     // FIFA Street (2012): indoor pitch surfaces render with green/black colors
-    // unless all resolves are copied back to guest RAM (#114).
-    {0x4541097B, "readback_resolve", "all",
-     "indoor pitch surface renders with green/black colors without full readback"},
+    // unless fast resolves are copied back to guest RAM (#114, #186).
+    {0x4541097B, "readback_resolve", "fast",
+     "indoor pitch surface requires fast resolve copy to RAM (#114, #186)"},
     // Halo 3: software round-toward-zero in vertex shaders causes tree foliage
     // and leaves to flicker between lit and dark shading every frame (#147).
     {0x4D5307E6, "alu_round_toward_zero", false,
@@ -566,6 +620,17 @@ static const Quirk kQuirks[] = {
      "white triangle artifacts resolved with host rounding (#149)"},
     {0x53450839, "spirv_nonfinite_safe_fmul", false,
      "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // End of Eternity (Resonance of Fate JP/AS) and regional demo: mirror
+    // 0x53450839 quirks until the BUG-20 soundness fix is verified on hardware
+    // (#149).
+    {0x53450832, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450832, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    {0x5345883C, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x5345883C, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
     // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
     // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
     // under default readback_resolve="uma" (POCO F7 hardware isolation,
@@ -580,11 +645,24 @@ static const Quirk kQuirks[] = {
      "VSM shadow maps (k_16_16, bias +10) resolve as signed integers"},
     {0x4156082F, "texture_integer_num_format", true,
      "VSM shadow maps sample depth moments as integers"},
+    // Left 4 Dead (GOTY): VGUI resolves small (< 64 KB) glyph textures and
+    // reads them back immediately on CPU; 'fast' avoids stale glyphs without
+    // any SIGSEGV-blocking hook (dfdx047/Xenolith f2703a878, Guard D1).
+    {0x45410830, "readback_resolve", "fast", "unreadable menu and HUD text"},
+    // Split/Second: on the Qualcomm proprietary driver, the host-mapped shared
+    // memory path breaks loading / geometry; keep zero-copy enabled there
+    // (dfdx047/Xenolith b1cbd0c49, Guard D9).
+    {0x425607E7, "shared_memory_zero_copy_qualcomm", true,
+     "the host-mapped shared memory path breaks it on Qualcomm proprietary",
+     IsQualcommProprietaryDriver},
 };
 
 // Same path/priority as a per-game config file.
 static bool ApplyOne(const Quirk& quirk) {
   if (!cvar::ConfigVars) {
+    return false;
+  }
+  if (quirk.host_condition && !quirk.host_condition()) {
     return false;
   }
   if (std::strcmp(quirk.cvar, "vulkan_texture_load_to_image") == 0 &&
@@ -618,6 +696,11 @@ static bool ApplyOne(const Quirk& quirk) {
 }
 
 size_t Apply(uint32_t title_id) {
+  {
+    std::lock_guard<std::mutex> lock(QuirkStateMutex());
+    g_active_quirk_title_id = title_id;
+    UserGameConfigKeys().clear();
+  }
   size_t applied = 0;
   for (const auto& quirk : kQuirks) {
     if (quirk.title_id != title_id) {
@@ -626,6 +709,45 @@ size_t Apply(uint32_t title_id) {
     if (ApplyOne(quirk)) {
       XELOGI("Game quirk for {:08X}: {} ({})", title_id, quirk.cvar,
              quirk.note);
+      ++applied;
+    }
+  }
+  return applied;
+}
+
+void RecordUserGameConfigOverride(const char* cvar_name) {
+  if (!cvar_name || !cvar_name[0]) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(QuirkStateMutex());
+  UserGameConfigKeys().insert(cvar_name);
+}
+
+size_t ApplyDeferredHostQuirks() {
+  uint32_t title_id = 0;
+  std::unordered_set<std::string> user_keys;
+  {
+    std::lock_guard<std::mutex> lock(QuirkStateMutex());
+    title_id = g_active_quirk_title_id;
+    user_keys = UserGameConfigKeys();
+  }
+  if (!title_id) {
+    return 0;
+  }
+  size_t applied = 0;
+  for (const auto& quirk : kQuirks) {
+    if (quirk.title_id != title_id || !quirk.host_condition) {
+      continue;
+    }
+    if (user_keys.count(quirk.cvar) > 0) {
+      XELOGI("Skipping deferred host quirk '{}' for {:08X}: overridden by "
+             "per-game config file",
+             quirk.cvar, title_id);
+      continue;
+    }
+    if (ApplyOne(quirk)) {
+      XELOGI("Deferred host game quirk for {:08X}: {} ({})", title_id,
+             quirk.cvar, quirk.note);
       ++applied;
     }
   }

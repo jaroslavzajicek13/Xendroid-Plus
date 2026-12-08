@@ -64,6 +64,7 @@ class IConfigVar : virtual public ICommandVar {
   // config set it - for the run's list of settings away from their defaults.
   virtual std::string effective_value() const = 0;
   virtual bool from_game_config() const = 0;
+  virtual bool has_explicit_value() const { return false; }
   // Save/restore mechanism for temporarily loading values without contaminating
   // config
   virtual void* SaveConfigValueState() const = 0;
@@ -126,6 +127,10 @@ class ConfigVar : public CommandVar<T>, virtual public IConfigVar {
   }
   bool from_game_config() const override {
     return game_config_value_ != nullptr;
+  }
+  bool has_explicit_value() const override {
+    return this->commandline_value_ != nullptr ||
+           game_config_value_ != nullptr || config_value_ != nullptr;
   }
 
  private:
@@ -671,7 +676,7 @@ class IConfigVarUpdate {
   // If you're reviewing a pull request with a change here, check if 1) has been
   // done by the submitter before merging.
   static constexpr uint32_t kLastCommittedUpdateDate =
-      MakeConfigVarUpdateDate(2026, 12, 5, 12);
+      MakeConfigVarUpdateDate(2026, 12, 6, 12);
 
   virtual ~IConfigVarUpdate() = default;
 

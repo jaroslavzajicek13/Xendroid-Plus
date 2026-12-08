@@ -45,6 +45,7 @@
 #include "xenia/cpu/backend/a64/a64_sequences.h"
 #include "xenia/cpu/backend/a64/a64_stack_layout.h"
 #include "xenia/cpu/backend/a64/a64_tracers.h"
+#include "xenia/cpu/backend/a64/a64_vmx_exp_log.h"
 #include "xenia/cpu/breakpoint.h"
 #include "xenia/cpu/mmio_handler.h"
 #include "xenia/cpu/ppc/ppc_context.h"
@@ -182,6 +183,8 @@ class A64HelperEmitter : public A64Emitter {
   void* EmitDynamicReturnSiteHelper();
   void* EmitVRsqrtefpHelper(void** out_vector_entry);
   void* EmitFrsqrteHelper();
+  void* EmitVmxPow2Helper();
+  void* EmitVmxLog2Helper();
   void* EmitTryAcquireReservationHelper();
   void* EmitReservedStoreHelper(bool bit64, ReservedStoreFaultSite& fault_site);
   ReservedStoreThunk EmitReservedStoreThunk(void* helper);
@@ -774,6 +777,11 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
 
   code_offsets.body = getSize();
 
+  // ResolveFunction is host code (it may compile): it runs in the host FPCR,
+  // and the resolved function is entered in the guest's Fpu mode, which the
+  // FPCR tracker assumes at every function entry (edge fc0ed6e81).
+  EmitEnterHostFpcr();
+
   // Call ResolveFunction(context, target_address).
   mov(x0, x20);  // x0 = PPCContext*
   mov(x1, x16);  // x1 = guest address (32-bit in w16)
@@ -782,6 +790,7 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
   blr(x9);
   // x0 now holds the resolved host machine code address.
   mov(x9, x0);
+  EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
@@ -841,6 +850,10 @@ void* A64HelperEmitter::EmitPatchDirectCallThunk() {
 
   code_offsets.body = getSize();
 
+  // PatchAndResolveDirectCall is host code (may compile); keep host FPCR
+  // while patching/compiling and enter the target in guest Fpu mode.
+  EmitEnterHostFpcr();
+
   // PatchAndResolveDirectCall(context, target_address, call_site_rx).
   mov(x0, x20);     // x0 = PPCContext*
   mov(w1, w16);     // x1 = guest address (zero-extended 32->64)
@@ -848,6 +861,7 @@ void* A64HelperEmitter::EmitPatchDirectCallThunk() {
   mov(x9, reinterpret_cast<uint64_t>(&PatchAndResolveDirectCall));
   blr(x9);
   mov(x9, x0);
+  EmitRestoreGuestFpcr();
 
   code_offsets.epilog = getSize();
 
@@ -1558,6 +1572,225 @@ void* A64HelperEmitter::EmitFrsqrteHelper() {
   return Emplace(func_info);
 }
 
+// --------------------------------------------------------------------------
+// vexptefp / vlogefp shared VMX leaf helpers (dfdx047/Xenolith c30f17bc8)
+// --------------------------------------------------------------------------
+// Called in FPCRMode::Vmx (FZ=1, RN=nearest, DN=0) via `blr x17` without
+// GuestToHostThunk, avoiding per-call-site polynomial and literal-pool bloat.
+// ABI: in/out v0 (4x float32); clobbers only v0-v3, x16, x30 (preserves v4 on
+// stack and leaves all allocatable GPRs/VECs untouched).
+void* A64HelperEmitter::EmitVmxPow2Helper() {
+  using namespace Xbyak_aarch64;
+  struct {
+    size_t prolog;
+    size_t prolog_stack_alloc;
+    size_t body;
+    size_t epilog;
+    size_t tail;
+  } code_offsets = {};
+
+  auto load_f64x2 = [this](int idx, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    vec128_t v;
+    v.u64[0] = bits;
+    v.u64[1] = bits;
+    ldr(QReg(idx), GetV128ConstLabel(v));
+  };
+  auto emit_horner = [&](int x, const double* c, int n) -> int {
+    int acc = 2;
+    load_f64x2(acc, c[n - 1]);
+    for (int k = n - 2; k >= 0; --k) {
+      const int next = 5 - acc;
+      load_f64x2(next, c[k]);
+      fmla(VReg(next).d2, VReg(acc).d2, VReg(x).d2);
+      acc = next;
+    }
+    return acc;
+  };
+  auto emit_half = [&](bool high) -> int {
+    if (high) {
+      fcvtl2(VReg(0).d2, VReg(4).s4);
+    } else {
+      fcvtl(VReg(0).d2, VReg(4).s2);
+    }
+    load_f64x2(3, kVmxPow2MaxInput);
+    fmin(VReg(0).d2, VReg(0).d2, VReg(3).d2);
+    load_f64x2(3, kVmxPow2MinInput);
+    fmax(VReg(0).d2, VReg(0).d2, VReg(3).d2);
+    frintn(VReg(1).d2, VReg(0).d2);
+    fsub(VReg(0).d2, VReg(0).d2, VReg(1).d2);
+    fcvtzs(VReg(1).d2, VReg(1).d2);
+    const int r = emit_horner(0, kVmxPow2Coeffs, 12);
+    shl(VReg(1).d2, VReg(1).d2, 52);
+    add(VReg(r).d2, VReg(r).d2, VReg(1).d2);
+    return r;
+  };
+
+  code_offsets.prolog = getSize();
+  sub(sp, sp, 16);
+  code_offsets.prolog_stack_alloc = getSize();
+  str(QReg(4), ptr(sp));
+  code_offsets.body = getSize();
+
+  mov(VReg(4).b16, VReg(0).b16);
+  // High half first, parked in x16, as narrowing the low half into v0 clears
+  // its upper 64 bits.
+  int r = emit_half(true);
+  fcvtn(VReg(r).s2, VReg(r).d2);
+  fmov(x16, DReg(r));
+  r = emit_half(false);
+  fcvtn(VReg(0).s2, VReg(r).d2);
+  ins(VReg(0).d2[1], x16);
+
+  code_offsets.epilog = getSize();
+  ldr(QReg(4), ptr(sp));
+  add(sp, sp, 16);
+  ret();
+
+  code_offsets.tail = getSize();
+  if (!FlushV128ConstPool(false)) {
+    ResetPerFunctionState();
+    return nullptr;
+  }
+
+  EmitFunctionInfo func_info = {};
+  func_info.code_size.total = getSize();
+  func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
+  func_info.code_size.body = code_offsets.epilog - code_offsets.body;
+  func_info.code_size.epilog = code_offsets.tail - code_offsets.epilog;
+  func_info.code_size.tail = getSize() - code_offsets.tail;
+  func_info.prolog_stack_alloc_offset =
+      code_offsets.prolog_stack_alloc - code_offsets.prolog;
+  func_info.stack_size = 16;
+
+  return Emplace(func_info);
+}
+
+void* A64HelperEmitter::EmitVmxLog2Helper() {
+  using namespace Xbyak_aarch64;
+  struct {
+    size_t prolog;
+    size_t prolog_stack_alloc;
+    size_t body;
+    size_t epilog;
+    size_t tail;
+  } code_offsets = {};
+
+  auto load_u64x2 = [this](int idx, uint64_t lo, uint64_t hi) {
+    vec128_t v;
+    v.u64[0] = lo;
+    v.u64[1] = hi;
+    ldr(QReg(idx), GetV128ConstLabel(v));
+  };
+  auto load_f64x2 = [&](int idx, double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    load_u64x2(idx, bits, bits);
+  };
+  auto emit_horner = [&](int x, const double* c, int n) -> int {
+    int acc = 2;
+    load_f64x2(acc, c[n - 1]);
+    for (int k = n - 2; k >= 0; --k) {
+      const int next = 5 - acc;
+      load_f64x2(next, c[k]);
+      fmla(VReg(next).d2, VReg(acc).d2, VReg(x).d2);
+      acc = next;
+    }
+    return acc;
+  };
+  auto emit_widen = [this](int dest, bool high) {
+    if (high) {
+      fcvtl2(VReg(dest).d2, VReg(4).s4);
+    } else {
+      fcvtl(VReg(dest).d2, VReg(4).s2);
+    }
+  };
+  auto emit_half = [&](bool high) {
+    emit_widen(0, high);
+    load_u64x2(3, kVmxLog2ReduceOffset, kVmxLog2ReduceOffset);
+    sub(VReg(1).d2, VReg(0).d2, VReg(3).d2);
+    ushr(VReg(1).d2, VReg(1).d2, 52);
+    shl(VReg(1).d2, VReg(1).d2, 52);
+    sub(VReg(0).d2, VReg(0).d2, VReg(1).d2);  // m
+    fmov(VReg(1).d2, 1.0);
+    fadd(VReg(3).d2, VReg(0).d2, VReg(1).d2);
+    fsub(VReg(0).d2, VReg(0).d2, VReg(1).d2);
+    fdiv(VReg(0).d2, VReg(0).d2, VReg(3).d2);  // t
+    fmul(VReg(1).d2, VReg(0).d2, VReg(0).d2);  // t^2
+    const int p = emit_horner(1, kVmxLog2Coeffs, 7);
+    const int other = 5 - p;
+    // k again from the input, now that t^2 is dead, then k + t * P.
+    emit_widen(1, high);
+    load_u64x2(other, kVmxLog2ReduceOffset, kVmxLog2ReduceOffset);
+    sub(VReg(1).d2, VReg(1).d2, VReg(other).d2);
+    sshr(VReg(1).d2, VReg(1).d2, 52);
+    scvtf(VReg(1).d2, VReg(1).d2);
+    fmla(VReg(1).d2, VReg(0).d2, VReg(p).d2);
+    fcvtn(VReg(1).s2, VReg(1).d2);
+  };
+
+  code_offsets.prolog = getSize();
+  sub(sp, sp, 16);
+  code_offsets.prolog_stack_alloc = getSize();
+  str(QReg(4), ptr(sp));
+  code_offsets.body = getSize();
+
+  mov(VReg(4).b16, VReg(0).b16);
+  emit_half(true);
+  fmov(x16, DReg(1));
+  emit_half(false);
+  ins(VReg(1).d2[1], x16);
+
+  // Fix up special lanes from the input bits in v4 (later fixup wins):
+  // negative -> default QNaN (0x7FC00000), zero or denormal (FZ) -> -inf
+  // (0xFF800000), +inf -> +inf (0x7F800000), NaN -> quieted input NaN.
+  cmlt(VReg(0).s4, VReg(4).s4, 0);
+  ldr(QReg(2), GetV128ConstLabel(vec128i(0x7FC00000u)));
+  bit(VReg(1).b16, VReg(2).b16, VReg(0).b16);
+
+  ldr(QReg(3), GetV128ConstLabel(vec128i(0x7F800000u)));
+  and_(VReg(0).b16, VReg(4).b16, VReg(3).b16);
+  cmeq(VReg(0).s4, VReg(0).s4, 0);
+  ldr(QReg(2), GetV128ConstLabel(vec128i(0xFF800000u)));
+  bit(VReg(1).b16, VReg(2).b16, VReg(0).b16);
+
+  cmeq(VReg(0).s4, VReg(4).s4, VReg(3).s4);
+  bit(VReg(1).b16, VReg(3).b16, VReg(0).b16);
+
+  shl(VReg(0).s4, VReg(4).s4, 1);
+  ldr(QReg(2), GetV128ConstLabel(vec128i(0xFF000000u)));
+  cmhi(VReg(0).s4, VReg(0).s4, VReg(2).s4);
+  mov(VReg(2).b16, VReg(4).b16);
+  orr(VReg(2).s4, 0x40, Xbyak_aarch64::LSL, 16);
+  bit(VReg(1).b16, VReg(2).b16, VReg(0).b16);
+
+  mov(VReg(0).b16, VReg(1).b16);
+
+  code_offsets.epilog = getSize();
+  ldr(QReg(4), ptr(sp));
+  add(sp, sp, 16);
+  ret();
+
+  code_offsets.tail = getSize();
+  if (!FlushV128ConstPool(false)) {
+    ResetPerFunctionState();
+    return nullptr;
+  }
+
+  EmitFunctionInfo func_info = {};
+  func_info.code_size.total = getSize();
+  func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
+  func_info.code_size.body = code_offsets.epilog - code_offsets.body;
+  func_info.code_size.epilog = code_offsets.tail - code_offsets.epilog;
+  func_info.code_size.tail = getSize() - code_offsets.tail;
+  func_info.prolog_stack_alloc_offset =
+      code_offsets.prolog_stack_alloc - code_offsets.prolog;
+  func_info.stack_size = 16;
+
+  return Emplace(func_info);
+}
+
 // GPR-only leaf helper for RESERVED_LOAD when inline native ops are off or on
 // possible MMIO instructions. Reached by plain BLR (no 448 B q4-q31 spill or
 // FPCR restore); only tail-calls AwaitReservation via GuestToHostThunk when a
@@ -1585,7 +1818,14 @@ void* A64HelperEmitter::EmitTryAcquireReservationHelper() {
   ldr(x8, bctx(offsetof(A64BackendContext, reserve_helper_)));
   ubfx(w9, w1, A64_RESERVE_GRANULE_SHIFT, A64_RESERVE_ENTRY_BITS);
   add(x8, x8, x9, LSL, 2);
-  ldar(w10, ptr(x8));
+  // LDAPR on FEAT_LRCPC, matching EmitTryAcquireReservation: reserve_helper_
+  // entries are always 4-byte aligned, so no SIGBUS risk and no stall behind
+  // an earlier STLR of another granule.
+  if (IsFeatureEnabled(kA64EmitLRCPC)) {
+    ldapr(w10, ptr(x8));
+  } else {
+    ldar(w10, ptr(x8));
+  }
   str(w1, bctx(offsetof(A64BackendContext, reserve_address)));
   ldr(w11, bctx(offsetof(A64BackendContext, flags)));
   orr(w11, w11, kReserveFlagBit);
@@ -2733,6 +2973,7 @@ bool A64Backend::Initialize(Processor* processor) {
 
   // Set up machine info for the register allocator.
   machine_info_.supports_extended_load_store = true;
+  machine_info_.supports_ordered_float_compare = true;
   // GPR set: x22-x28 (callee-saved) + x5-x13 (call-aware volatile GPRs).
   // x19=backend ctx, x20=context, x21=membase; x0-x4 and x14-x17 stay scratch.
   auto& gpr_set = machine_info_.register_sets[0];
@@ -2808,9 +3049,11 @@ bool A64Backend::Initialize(Processor* processor) {
   vrsqrtefp_scalar_helper_ =
       thunk_emitter.EmitVRsqrtefpHelper(&vrsqrtefp_vector_helper_);
   frsqrte_helper_ = thunk_emitter.EmitFrsqrteHelper();
+  vmx_pow2_helper_ = thunk_emitter.EmitVmxPow2Helper();
+  vmx_log2_helper_ = thunk_emitter.EmitVmxLog2Helper();
   if (!vrsqrtefp_scalar_helper_ || !vrsqrtefp_vector_helper_ ||
-      !frsqrte_helper_) {
-    XELOGE("A64Backend: Failed to generate the rsqrte helpers");
+      !frsqrte_helper_ || !vmx_pow2_helper_ || !vmx_log2_helper_) {
+    XELOGE("A64Backend: Failed to generate the math helpers");
     return false;
   }
 
@@ -2982,6 +3225,10 @@ void A64Backend::InitializeBackendContext(void* ctx) {
       reinterpret_cast<uint64_t>(reserved_store_32_helper);
   a64_ctx->reserved_store_64_helper_address =
       reinterpret_cast<uint64_t>(reserved_store_64_helper);
+  a64_ctx->vmx_pow2_helper_address =
+      reinterpret_cast<uint64_t>(vmx_pow2_helper_);
+  a64_ctx->vmx_log2_helper_address =
+      reinterpret_cast<uint64_t>(vmx_log2_helper_);
   if (code_cache_ && code_cache_->encoded_indirection()) {
     a64_ctx->indirection_table_base_bias =
         code_cache_->indirection_table_base_bias();
@@ -3261,7 +3508,8 @@ namespace {
 A64CodegenFingerprint CurrentA64CodegenFingerprint() {
   return MakeA64CodegenFingerprint(
       cvars::a64_dynamic_return_site_helper, cvars::a64_direct_calls,
-      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint);
+      cvars::a64_indirect_call_pic, cvars::a64_tail_branch_no_stackpoint,
+      /*guest_mem_uxtw_fp_swap=*/true, /*cross_block_fpcr=*/true);
 }
 }  // namespace
 
@@ -3626,23 +3874,10 @@ void A64Backend::set_trace_func_enabled(bool value) {
   SetTraceFuncEnabled(value);
 }
 
-// PPC rounding mode (3-bit) to ARM64 FPCR value.
-// Same table as in a64_sequences.cc SET_ROUNDING_MODE.
-static constexpr uint32_t fpcr_table[8] = {
-    (0b00 << 22),              // PPC 0: nearest, IEEE
-    (0b11 << 22),              // PPC 1: toward zero, IEEE
-    (0b01 << 22),              // PPC 2: toward +inf, IEEE
-    (0b10 << 22),              // PPC 3: toward -inf, IEEE
-    (0b00 << 22) | (1 << 24),  // PPC 4: nearest, flush-to-zero
-    (0b11 << 22) | (1 << 24),  // PPC 5: toward zero, flush-to-zero
-    (0b01 << 22) | (1 << 24),  // PPC 6: toward +inf, flush-to-zero
-    (0b10 << 22) | (1 << 24),  // PPC 7: toward -inf, flush-to-zero
-};
-
 void A64Backend::SetGuestRoundingMode(void* ctx, unsigned int mode) {
   A64BackendContext* bctx = BackendContextForGuestContext(ctx);
   uint32_t control = mode & 7;
-  uint32_t fpcr_val = fpcr_table[control];
+  uint32_t fpcr_val = kGuestFpcrTable[control];
 #if XE_COMPILER_MSVC
   // MSVC ARM64 intrinsic: ARM64_FPCR = register ID 0x5A20.
   _WriteStatusReg(0x5A20, static_cast<uint64_t>(fpcr_val));

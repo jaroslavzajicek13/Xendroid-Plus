@@ -177,8 +177,8 @@ uint32_t current_thread_system_id();
 // Gets a stable thread-specific ID that defaults to the same value as
 // current_thread_system_id but may be overridden.
 // Guest threads often change this to the guest thread handle.
-uint32_t current_thread_id();
-void set_current_thread_id(uint32_t id);
+XE_NOINLINE uint32_t current_thread_id();
+XE_NOINLINE void set_current_thread_id(uint32_t id);
 
 // Sets the current thread name.
 void set_name(const std::string_view name);
@@ -531,7 +531,7 @@ class Thread : public WaitHandle {
   // within that thread.
   static std::unique_ptr<Thread> Create(CreationParameters params,
                                         std::function<void()> start_routine);
-  static Thread* GetCurrentThread();
+  XE_NOINLINE static Thread* GetCurrentThread();
 
   // Ends the calling thread.
   // No destructors are called, and this function does not return.
@@ -617,7 +617,7 @@ class Fiber {
 
   // Returns the fiber currently executing on this host thread, or nullptr if
   // the thread has not been adopted via CreateFromThread()/a switch.
-  static Fiber* GetCurrentFiber();
+  XE_NOINLINE static Fiber* GetCurrentFiber();
 
   // True when |address| lies in a live fiber stack's floor page, meaning the
   // fault is a stack overflow. For crash handlers to label the failure.

@@ -532,6 +532,11 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
     // rasterizerDiscardEnable for memexport-only non-rasterizing draws.
     // Zero (VK_FALSE) in pipeline storages written before it.
     uint32_t rasterizer_discard : 1;  // 30
+    // BUG-11 Level 1: for depth-only draws (no guest PS), set when the real
+    // (pre-canonicalization) depth state does not need the float24 substitute
+    // fragment shader (!depth_write && (!depth_test || op in {Never, Always,
+    // Less, Greater})). Zero in older pipeline caches (conservative: bind it).
+    uint32_t depth_only_skip_float24 : 1;  // 31
     // spirv_texture_iscale_specialization: 32-bit per-slot bitmask of fetch
     // constants with non-zero integer resolution scale / point-snap bits.
     uint32_t texture_integer_scale_used;

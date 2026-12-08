@@ -18,10 +18,12 @@ import androidx.compose.ui.unit.dp
 import java.io.File
 import xendroid.compose.Emulator
 import xendroid.compose.R
+import xendroid.compose.ui.design.LocalSwapConfirm
 import xendroid.compose.ui.design.Xd
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdText
+import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.panel.GuestPanelFrame
 import xendroid.compose.ui.panel.GuestPanelOption
 import xendroid.compose.ui.panel.GuestPanelOptions
@@ -47,11 +49,15 @@ fun DiscSwapPanel(
     current: String? = null,
 ) {
     val c = Xd.colors
+    val swap = LocalSwapConfirm.current
     val labels = request.discLabels ?: emptyArray()
     val paths = request.discPaths ?: emptyArray()
     val count = minOf(labels.size, paths.size)
     GuestPanelFrame(request.id, stringResource(R.string.xd_gp_asks_disc), modifier, gameName, art,
-        hints = listOf(XdHint("A", stringResource(R.string.xd_gp_choose)), XdHint("B", stringResource(R.string.common_cancel)))) { compact ->
+        hints = listOf(
+            XdHint(if (swap) "B" else "A", stringResource(R.string.xd_gp_choose)),
+            XdHint(if (swap) "A" else "B", stringResource(R.string.common_cancel)),
+        )) { compact ->
         // The title stays; the discs scroll when they do not fit (a landscape phone with a controller).
         Column {
             Text(if (request.discNumber > 0) stringResource(R.string.disc_insert_n, request.discNumber) else stringResource(R.string.disc_insert),
@@ -62,7 +68,8 @@ fun DiscSwapPanel(
             if (count == 0) Text(stringResource(R.string.disc_none), style = XdText.body, color = c.fg2,
                 modifier = Modifier.padding(top = if (compact) 6.dp else 10.dp))
         }
-        if (count > 0) GuestPanelOptions(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        val listScroll = rememberScrollState()
+        if (count > 0) GuestPanelOptions(Modifier.weight(1f, fill = false).verticalScrollFade(listScroll).verticalScroll(listScroll)) {
             for (i in 0 until count) {
                 // The host moves the selection with the D-pad: keep it in view.
                 val view = remember { BringIntoViewRequester() }

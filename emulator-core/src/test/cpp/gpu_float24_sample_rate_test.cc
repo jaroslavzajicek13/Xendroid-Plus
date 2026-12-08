@@ -21,8 +21,10 @@
 namespace {
 
 namespace fs = std::filesystem;
+using xe::gpu::wave7_spirv::ShouldConvertDepthToFloat24ForDepthState;
 using xe::gpu::wave7_spirv::ShouldEmitFloat24DepthLessMode;
 using xe::gpu::wave7_spirv::ShouldEnableSampleRateShading;
+using xe::gpu::wave7_spirv::ShouldUseFloat24DepthOnlySubstitute;
 
 #define F24_CHECK(cond)                                                     \
   do {                                                                      \
@@ -201,6 +203,101 @@ void TestDepthLessEmissionGuard() {
       /*writes_depth=*/false, /*polygon_offset=*/false,
       /*is_float24_truncating=*/false, /*is_sample_rate=*/true,
       /*sample_rate_shading_supported=*/true));
+
+  // Sample-rate kFloat24Truncating with sample_shading_allowed == false -> FALSE.
+  F24_CHECK(!ShouldEmitFloat24DepthLessMode(
+      /*writes_depth=*/false, /*polygon_offset=*/false,
+      /*is_float24_truncating=*/true, /*is_sample_rate=*/true,
+      /*sample_rate_shading_supported=*/true,
+      /*sample_shading_allowed=*/false));
+}
+
+void TestBug11DepthStateFloat24AndSampleShadingMatrix() {
+  using namespace xe::gpu::wave7_spirv;
+  constexpr uint32_t kAllOps[] = {
+      kDepthCompareNever,        kDepthCompareLess,   kDepthCompareEqual,
+      kDepthCompareLessEqual,    kDepthCompareGreater, kDepthCompareNotEqual,
+      kDepthCompareGreaterEqual, kDepthCompareAlways,
+  };
+  for (bool depth_float24_round : {false, true}) {
+    for (bool depth_test : {false, true}) {
+      for (bool depth_write : {false, true}) {
+        for (uint32_t op : kAllOps) {
+          // P1-3: Only !depth_test, kNever, kAlways, and (kLess under
+          // truncating) are mathematically exact without float24 conversion.
+          // kGreater MUST always convert (avoids 87.5% coplanar reverse-Z
+          // leak under truncating), and kLess MUST convert under rounding.
+          const bool exact_read_only_skip =
+              !depth_test || op == kDepthCompareNever ||
+              op == kDepthCompareAlways ||
+              (op == kDepthCompareLess && !depth_float24_round);
+          const bool expected_f24 = depth_write || !exact_read_only_skip;
+          F24_CHECK(ShouldConvertDepthToFloat24ForDepthState(
+                        depth_test, depth_write, op, depth_float24_round) ==
+                    expected_f24);
+
+          // Verify full 1x / 2x / 4x MSAA matrix for guest PS + DepthLess:
+          for (uint32_t msaa_samples : {1u, 2u, 4u}) {
+            const bool is_msaa = msaa_samples > 1u;
+            const bool sample_shading = ShouldEnableSampleRateShading(
+                /*edram_fsi=*/false, is_msaa,
+                /*sample_rate_shading_supported=*/true, /*has_override=*/false,
+                /*has_ps=*/true, /*ps_writes_f24=*/expected_f24,
+                /*draw_samples_as_pixels=*/false, /*ps_writes_depth=*/false,
+                /*is_f24_sub=*/false,
+                /*depth_state_needs_float24=*/expected_f24);
+            F24_CHECK(sample_shading == (is_msaa && expected_f24));
+
+            // Even if an older cached PS had ps_writes_f24=true while non-EDS
+            // depth_state_needs_float24=false, sampleShadingEnable stays false.
+            if (!expected_f24) {
+              F24_CHECK(!ShouldEnableSampleRateShading(
+                  false, is_msaa, true, false, true, /*ps_writes_f24=*/true,
+                  false, false, false, /*depth_state_needs_float24=*/false));
+            }
+
+            // When Level 1 disables kFloat24*, SpirvShaderTranslator produces
+            // is_float24_truncating = false and IsSampleRate() = false ->
+            // ShouldEmitFloat24DepthLessMode receives is_sample_rate = false and
+            // returns false.
+            const bool is_sample_rate = expected_f24 && is_msaa;
+            const bool is_f24_truncating =
+                expected_f24 && !depth_float24_round;
+            const bool depth_less = ShouldEmitFloat24DepthLessMode(
+                /*writes_depth=*/false, /*polygon_offset=*/false,
+                /*is_float24_truncating=*/is_f24_truncating,
+                /*is_sample_rate=*/is_sample_rate,
+                /*sample_rate_shading_supported=*/true,
+                /*sample_shading_allowed=*/sample_shading);
+            F24_CHECK(depth_less == is_f24_truncating);
+          }
+
+          // Depth-only substitute shader: non-EDS evaluates exact depth state.
+          F24_CHECK(ShouldUseFloat24DepthOnlySubstitute(
+                        /*eds=*/false, /*skip_bit=*/false, depth_test,
+                        depth_write, op, depth_float24_round) == expected_f24);
+          // EDS: canonicalized fields (write=0, op=kNever) MUST NOT break
+          // Fable II R9 Z-prepass (skip_bit=0 -> true), while skip_bit=1 skips.
+          F24_CHECK(ShouldUseFloat24DepthOnlySubstitute(
+                        /*eds=*/true, /*skip_bit=*/!expected_f24,
+                        /*canonical_test=*/true, /*canonical_write=*/false,
+                        kDepthCompareNever, depth_float24_round) ==
+                    expected_f24);
+        }
+      }
+    }
+  }
+  // Explicit P1-3 regression checks:
+  // - Read-only kGreater MUST convert in BOTH truncating and rounding modes.
+  F24_CHECK(ShouldConvertDepthToFloat24ForDepthState(
+      true, false, kDepthCompareGreater, /*depth_float24_round=*/false));
+  F24_CHECK(ShouldConvertDepthToFloat24ForDepthState(
+      true, false, kDepthCompareGreater, /*depth_float24_round=*/true));
+  // - Read-only kLess skips ONLY under truncating, converts under rounding.
+  F24_CHECK(!ShouldConvertDepthToFloat24ForDepthState(
+      true, false, kDepthCompareLess, /*depth_float24_round=*/false));
+  F24_CHECK(ShouldConvertDepthToFloat24ForDepthState(
+      true, false, kDepthCompareLess, /*depth_float24_round=*/true));
 }
 
 void TestSourceContracts(const fs::path& cpp_dir) {
@@ -209,8 +306,12 @@ void TestSourceContracts(const fs::path& cpp_dir) {
       ReadNormalizedFile(gpu_dir / "spirv_shader_translator.cc");
   const std::string translator_rb =
       ReadNormalizedFile(gpu_dir / "spirv_shader_translator_rb.cc");
+  const std::string shader_cache_cc =
+      ReadNormalizedFile(gpu_dir / "guest_spirv_shader_cache.cc");
   const std::string pipeline_cache_cc =
       ReadNormalizedFile(gpu_dir / "vulkan/vulkan_pipeline_cache.cc");
+  const std::string pipeline_cache_h =
+      ReadNormalizedFile(gpu_dir / "vulkan/vulkan_pipeline_cache.h");
 
   // 1. BuiltIn::FragCoord must NEVER be decorated with spv::DecorationSample.
   F24_CHECK(translator_cc.find("spv::DecorationSample") == std::string::npos);
@@ -271,6 +372,22 @@ void TestSourceContracts(const fs::path& cpp_dir) {
             std::string::npos);
   F24_CHECK(fo_key_window.find("&multisample_state.minSampleShading") !=
             std::string::npos);
+
+  // 7. BUG-11 Level 1: GuestSpirvShaderCache and VulkanPipelineCache (both
+  //    VkPipeline and VK_EXT_shader_object depth-only paths) gate kFloat24* on
+  //    ShouldConvertDepthToFloat24ForDepthState / depth_only_skip_float24.
+  F24_CHECK(shader_cache_cc.find("ShouldConvertDepthToFloat24ForDepthState(") !=
+            std::string::npos);
+  F24_CHECK(shader_cache_cc.find("host_.depth_float24_round()") !=
+            std::string::npos);
+  F24_CHECK(pipeline_cache_h.find("depth_only_skip_float24 : 1;") !=
+            std::string::npos);
+  F24_CHECK(pipeline_cache_cc.find("ShouldUseFloat24DepthOnlySubstitute(") !=
+            std::string::npos);
+  F24_CHECK(pipeline_cache_cc.find("render_target_cache_.depth_float24_round()") !=
+            std::string::npos);
+  F24_CHECK(pipeline_cache_cc.find("depth_state_needs_f24") !=
+            std::string::npos);
 }
 
 }  // namespace
@@ -278,6 +395,7 @@ void TestSourceContracts(const fs::path& cpp_dir) {
 int main(int argc, char** argv) {
   TestSampleRateShadingMatrix();
   TestDepthLessEmissionGuard();
+  TestBug11DepthStateFloat24AndSampleShadingMatrix();
   TestSourceContracts(ResolveCppDir(argc, argv));
   std::puts("gpu_float24_sample_rate_test: PASS");
   return 0;

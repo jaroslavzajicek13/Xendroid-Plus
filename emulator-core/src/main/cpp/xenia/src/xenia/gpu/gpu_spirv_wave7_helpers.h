@@ -315,19 +315,84 @@ inline bool ShouldEvictTextureForMemoryBudget(
 // 6. MSAA float24 sample-rate shading & conservative DepthLess guards.
 // -----------------------------------------------------------------------------
 
+// CompareFunction numeric values matching xenos::CompareFunction (0..7).
+constexpr uint32_t kDepthCompareNever = 0u;
+constexpr uint32_t kDepthCompareLess = 1u;
+constexpr uint32_t kDepthCompareEqual = 2u;
+constexpr uint32_t kDepthCompareLessEqual = 3u;
+constexpr uint32_t kDepthCompareGreater = 4u;
+constexpr uint32_t kDepthCompareNotEqual = 5u;
+constexpr uint32_t kDepthCompareGreaterEqual = 6u;
+constexpr uint32_t kDepthCompareAlways = 7u;
+
+// BUG-11 Level 1 / P1-3: Determines whether converting raster depth to 20e4
+// float24 in the fragment shader (and enabling MSAA sample-rate shading) is
+// required for a draw's depth state:
+// - Kept whenever depth_write_enable is true (the stored D32F buffer must hold
+//   quantized float24 values for later equality tests and EDRAM aliasing).
+// - Skipped when !depth_test_enable or compare_op is {kNever, kAlways} (exact
+//   under both truncating and rounding).
+// - Skipped for read-only kLess ONLY under kFloat24Truncating
+//   (!depth_float24_round), where trunc_f24(z) <= z makes
+//   `z < g_m <=> trunc_f24(z) < g_m` exact for quantized float24 g_m.
+// - Kept for kGreater (under truncating, 7/8 of coplanar values have
+//   z > trunc_f24(z) and would leak in reverse-Z) and for kLess/kGreater under
+//   kFloat24Rounding (round_f24(z) can round either way across g_m), as well as
+//   all equality-bearing ops ({kEqual, kNotEqual, kLessEqual, kGreaterEqual}).
+inline constexpr bool ShouldConvertDepthToFloat24ForDepthState(
+    bool depth_test_enable, bool depth_write_enable,
+    uint32_t depth_compare_op, bool depth_float24_round = false) {
+  if (depth_write_enable) {
+    return true;
+  }
+  if (!depth_test_enable) {
+    return false;
+  }
+  if (depth_compare_op == kDepthCompareNever ||
+      depth_compare_op == kDepthCompareAlways) {
+    return false;
+  }
+  if (depth_compare_op == kDepthCompareLess && !depth_float24_round) {
+    return false;
+  }
+  return true;
+}
+
+// Helper for depth-only draws (no guest PS) when selecting the float24
+// substitute fragment shader. Under VK_EXT_extended_dynamic_state,
+// PipelineDescription canonicalizes depth_write_enable=0 and
+// depth_compare_op=kNever, so the decision must read the preserved
+// depth_only_skip_float24 key bit instead of the canonicalized fields.
+inline constexpr bool ShouldUseFloat24DepthOnlySubstitute(
+    bool extended_dynamic_state, bool depth_only_skip_float24,
+    bool depth_test_enable, bool depth_write_enable,
+    uint32_t depth_compare_op, bool depth_float24_round = false) {
+  if (depth_only_skip_float24) {
+    return false;
+  }
+  if (extended_dynamic_state) {
+    return true;
+  }
+  return ShouldConvertDepthToFloat24ForDepthState(
+      depth_test_enable, depth_write_enable, depth_compare_op,
+      depth_float24_round);
+}
+
 // Determines whether a Vulkan graphics pipeline must enable per-sample shading
 // (sampleShadingEnable = VK_TRUE, minSampleShading = 1.0f). Required whenever
 // an MSAA non-FSI pipeline converts raster depth to float24 in the fragment
 // shader (either a guest PS in kFloat24* mode that does not write oDepth and
 // is not drawing samples as pixels, or the float24_{truncate,round} substitute
-// depth-only fragment shader).
+// depth-only fragment shader) and the draw's depth state requires float24.
 inline bool ShouldEnableSampleRateShading(
     bool edram_fragment_shader_interlock, bool host_msaa_multisampled,
     bool sample_rate_shading_supported, bool has_fragment_shader_override,
     bool has_pixel_shader, bool ps_writes_float24, bool draw_samples_as_pixels,
-    bool ps_writes_depth, bool is_float24_substitute_fs) {
+    bool ps_writes_depth, bool is_float24_substitute_fs,
+    bool depth_state_needs_float24 = true) {
   if (edram_fragment_shader_interlock || !host_msaa_multisampled ||
-      !sample_rate_shading_supported || has_fragment_shader_override) {
+      !sample_rate_shading_supported || has_fragment_shader_override ||
+      !depth_state_needs_float24) {
     return false;
   }
   if (has_pixel_shader) {
@@ -346,12 +411,14 @@ inline bool ShouldEmitFloat24DepthLessMode(bool shader_writes_depth,
                                            bool applying_polygon_offset,
                                            bool is_float24_truncating,
                                            bool is_sample_rate,
-                                           bool sample_rate_shading_supported) {
+                                           bool sample_rate_shading_supported,
+                                           bool sample_shading_allowed = true) {
   if (shader_writes_depth || applying_polygon_offset ||
       !is_float24_truncating) {
     return false;
   }
-  return !is_sample_rate || sample_rate_shading_supported;
+  return !is_sample_rate ||
+         (sample_rate_shading_supported && sample_shading_allowed);
 }
 
 // -----------------------------------------------------------------------------
