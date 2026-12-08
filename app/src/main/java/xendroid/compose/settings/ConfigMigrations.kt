@@ -13,6 +13,19 @@ object ConfigMigrations {
     const val SECTION = "Config"
     const val DATE_KEY = "defaults_date"
 
+    /** A legacy key removed once when migrating past [date] if its current value equals [legacyValue]. */
+    data class Removal(
+        val date: Long,
+        val section: String,
+        val name: String,
+        val type: String,
+        val legacyValue: String,
+    )
+
+    val ANDROID_LEGACY_REMOVALS: List<Removal> = listOf(
+        Removal(2026120812L, "Storage", "mount_cache", "bool", "false"),
+    )
+
     /** One update, values as the config file holds them ("true"/"false", decimals, raw strings). */
     data class Update(
         val date: Long,
@@ -32,8 +45,12 @@ object ConfigMigrations {
         Update(date, f[1], f[2], f[3], f[4], f[5])
     }
 
-    /** What [plan] decided: the values to write, and the date the file gets. */
-    data class Plan(val writes: List<Update>, val date: Long)
+    /** What [plan] decided: the values to write, the legacy keys to remove, and the date the file gets. */
+    data class Plan(
+        val writes: List<Update>,
+        val date: Long,
+        val removals: List<Removal> = emptyList(),
+    )
 
     /**
      * The core's rule (cvar::IConfigVarUpdate::ApplyUpdates): a file without a date gets no
@@ -41,18 +58,33 @@ object ConfigMigrations {
      * the new one; an absent value already means the new default. [read] gives the value in the
      * file, or null. Null when nothing is to change.
      */
-    fun plan(updates: List<Update>, read: (section: String, name: String) -> String?): Plan? {
+    fun plan(
+        updates: List<Update>,
+        read: (section: String, name: String) -> String?,
+        removals: List<Removal> = emptyList(),
+    ): Plan? {
         val fileDate = read(SECTION, DATE_KEY)?.trim()?.toLongOrNull() ?: return null
         if (fileDate <= 0) return null
         val newer = updates.filter { it.date > fileDate }
-        if (newer.isEmpty()) return null
+        val newerRemovals = removals.filter { it.date > fileDate }
+        if (newer.isEmpty() && newerRemovals.isEmpty()) return null
         val writes = newer.filter { u ->
             val value = read(u.section, u.name) ?: return@filter false
             sameValue(u.type, value, u.oldDefault) && !sameValue(u.type, value, u.newDefault)
         }
         // Later updates of the same option win, as in the core (applied in date order).
         val last = writes.associateBy { it.section to it.name }.values.toList()
-        return Plan(last, maxOf(fileDate, newer.maxOf { it.date }))
+        val toRemove = newerRemovals.filter { r ->
+            val value = read(r.section, r.name) ?: return@filter false
+            sameValue(r.type, value, r.legacyValue) &&
+                last.none { u -> u.section == r.section && u.name == r.name && u.date >= r.date }
+        }
+        val nextDate = maxOf(
+            fileDate,
+            newer.maxOfOrNull { it.date } ?: 0L,
+            newerRemovals.maxOfOrNull { it.date } ?: 0L,
+        )
+        return Plan(last, nextDate, toRemove)
     }
 
     private fun sameValue(type: String, a: String, b: String): Boolean = when (type) {
@@ -76,11 +108,15 @@ object ConfigMigrations {
             !u.newDefault.matches(Regex("-?[0-9]+(\\.[0-9]*)?"))
     }
 
-    /** [text] with the updates applied and dated, or null when it needs no change. */
-    fun migrate(text: String, updates: List<Update>): String? {
+    /** [text] with the updates/removals applied and dated, or null when it needs no change. */
+    fun migrate(
+        text: String,
+        updates: List<Update>,
+        removals: List<Removal> = emptyList(),
+    ): String? {
         val handle = ConfigHandle.openString(text)
         try {
-            val plan = plan(updates) { section, name -> handle.getString(section, name) } ?: return null
+            val plan = plan(updates, { section, name -> handle.getString(section, name) }, removals) ?: return null
             if (plan.date > Int.MAX_VALUE || !plan.writes.all(::writable)) return null
             for (u in plan.writes) {
                 when (u.type) {
@@ -89,6 +125,9 @@ object ConfigMigrations {
                     "double" -> handle.putDouble(u.section, u.name, u.newDefault.trim().toDouble())
                     else -> handle.putString(u.section, u.name, u.newDefault)
                 }
+            }
+            for (r in plan.removals) {
+                handle.remove(r.section, r.name)
             }
             handle.putInt(SECTION, DATE_KEY, plan.date.toInt())
             return handle.closeString()

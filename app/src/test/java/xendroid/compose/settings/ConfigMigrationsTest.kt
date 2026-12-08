@@ -105,4 +105,35 @@ class ConfigMigrationsTest {
             "Config|defaults_date" to "2026111918",
             "HID|jit_frame_start" to "2")))
     }
+
+    @Test fun legacyMountCacheFalseIsRemovedOnUpgradeFrom050AndRc1() {
+        val upgrade050 = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120512",
+            "Storage|mount_cache" to "false"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertEquals(listOf(ConfigMigrations.Removal(2026120812L, "Storage", "mount_cache", "bool", "false")), upgrade050.removals)
+        assertEquals(2026120812L, upgrade050.date)
+
+        val upgradeRc1 = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120612",
+            "Storage|mount_cache" to "FALSE"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertEquals(1, upgradeRc1.removals.size)
+        assertEquals(2026120812L, upgradeRc1.date)
+    }
+
+    @Test fun explicitMountCacheTrueOrPostMigrationFalseAndAbsentArePreserved() {
+        val explicitTrue = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120512",
+            "Storage|mount_cache" to "true"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertTrue(explicitTrue.removals.isEmpty())
+        assertEquals(2026120812L, explicitTrue.date)
+
+        assertNull(ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120812",
+            "Storage|mount_cache" to "false"), ConfigMigrations.ANDROID_LEGACY_REMOVALS))
+
+        val cleanInstall = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026072714"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertTrue(cleanInstall.removals.isEmpty())
+        assertEquals(2026120812L, cleanInstall.date)
+    }
 }
