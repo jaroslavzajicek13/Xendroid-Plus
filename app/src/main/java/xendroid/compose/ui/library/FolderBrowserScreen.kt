@@ -7,7 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -35,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -99,7 +99,7 @@ fun FolderBrowserScreen(
     val subDirs = remember(current.absolutePath, refresh) {
         current.listFiles()?.filter { it.isDirectory && !it.isHidden }?.sortedBy { it.name.lowercase() } ?: emptyList()
     }
-    val files = remember(current.absolutePath) {
+    val files = remember(current.absolutePath, onFileChosen == null) {
         if (onFileChosen == null) emptyList()
         else current.listFiles()?.filter { it.isFile && !it.isHidden }?.sortedBy { it.name.lowercase() } ?: emptyList()
     }
@@ -140,7 +140,7 @@ fun FolderBrowserScreen(
                             .padding(horizontal = 8.dp, vertical = 6.dp))
                 }
             }
-            LazyColumn(Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(c.s1)) {
+            LazyColumn(Modifier.weight(1f).fillMaxWidth().heightIn(min = 120.dp).clip(RoundedCornerShape(16.dp)).background(c.s1)) {
                 if (!atRoot) item(key = "..") { BrowserRow(XdIcons.back, stringResource(R.string.browse_up), null, divider = true) { goUp() } }
                 items(subDirs, key = { it.absolutePath }) { dir ->
                     val count = folderGameCount(dir)
@@ -158,43 +158,77 @@ fun FolderBrowserScreen(
                         style = XdText.note, color = c.fg3, modifier = Modifier.padding(16.dp))
                 }
             }
-            val here = if (picksFile) null else folderGameCount(current)
-            val statusText: String? = if (picksFile) null else when {
-                here == null -> stringResource(R.string.xd_fd_counting)
-                here.games == 0 -> stringResource(R.string.xd_br_none_here)
-                else -> stringResource(R.string.xd_br_here, if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
-                    else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games))
-            }
-            val footerButtons: @Composable () -> Unit = {
-                // Round 2: a folder that does not exist yet, made here and opened.
-                if (onFolderChosen != null) XdButton(stringResource(R.string.xd_br_new_folder), { naming = true }, kind = XdButtonKind.GHOST,
-                    icon = XdIcons.plus, enabled = current.canWrite())
-                XdButton(stringResource(R.string.common_cancel), onCancel, kind = XdButtonKind.GHOST)
-                if (onFolderChosen != null) XdButton(stringResource(R.string.browse_use_folder), { onFolderChosen(current.absolutePath) },
-                    kind = XdButtonKind.PRIMARY, icon = XdIcons.check)
-            }
-            BoxWithConstraints(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-                if (maxWidth < 520.dp) {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3)
-                        FlowRow(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) { footerButtons() }
-                    }
-                } else {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
-                        else Box(Modifier.weight(1f))
-                        footerButtons()
-                    }
-                }
-            }
+            FolderBrowserFooter(
+                current = current,
+                picksFile = picksFile,
+                onFolderChosen = onFolderChosen,
+                onNewFolder = { naming = true },
+                onCancel = onCancel,
+            )
+        }
+    }
+}
+
+internal fun shouldStackFolderBrowserFooter(screenWidthDp: Int): Boolean = screenWidthDp < 520
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FolderBrowserFooter(
+    current: File,
+    picksFile: Boolean,
+    onFolderChosen: ((path: String) -> Unit)?,
+    onNewFolder: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val c = Xd.colors
+    val here = if (picksFile) null else folderGameCount(current)
+    val statusText: String? = if (picksFile) null else when {
+        here == null -> stringResource(R.string.xd_fd_counting)
+        here.games == 0 -> stringResource(R.string.xd_br_none_here)
+        else -> stringResource(
+            R.string.xd_br_here,
+            if (here.partial) stringResource(R.string.xd_fd_games_more, here.games)
+            else pluralStringResource(R.plurals.xd_cm_games, here.games, here.games),
+        )
+    }
+    val footerButtons: @Composable () -> Unit = {
+        // Round 2: a folder that does not exist yet, made here and opened.
+        if (onFolderChosen != null) XdButton(
+            stringResource(R.string.xd_br_new_folder),
+            onNewFolder,
+            kind = XdButtonKind.GHOST,
+            icon = XdIcons.plus,
+            enabled = current.canWrite(),
+        )
+        XdButton(stringResource(R.string.common_cancel), onCancel, kind = XdButtonKind.GHOST)
+        if (onFolderChosen != null) XdButton(
+            stringResource(R.string.browse_use_folder),
+            { onFolderChosen(current.absolutePath) },
+            kind = XdButtonKind.PRIMARY,
+            icon = XdIcons.check,
+        )
+    }
+    if (shouldStackFolderBrowserFooter(LocalConfiguration.current.screenWidthDp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3)
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) { footerButtons() }
+        }
+    } else {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (statusText != null) Text(statusText, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
+            else Box(Modifier.weight(1f))
+            footerButtons()
         }
     }
 }
